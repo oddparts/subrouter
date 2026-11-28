@@ -1214,6 +1214,8 @@ func codexStreamPeek(response *http.Response) (codexFailureClass, bool, *http.Re
 					decided, class, failurePayload = true, codexFailureQuota, payload
 				case turnClass == codexFailureServer:
 					decided, class, capacity, failurePayload = true, codexFailureServer, turnCapacity, payload
+				case turnClass == codexFailureThrottle:
+					decided, class, failurePayload = true, codexFailureThrottle, payload
 				case turnClass == codexFailureClient:
 					// Terminal, but every provider refuses it the same way:
 					// it passes through.

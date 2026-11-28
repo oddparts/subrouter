@@ -1372,7 +1372,7 @@ func TestCodexTurnFailureClass(t *testing.T) {
 		`{"type":"error","code":"usage_limit_reached"}`:                                                            codexFailureQuota,
 		`{"type":"response.failed","response":{"error":{"code":"insufficient_quota"}}}`:                            codexFailureQuota,
 		`{"type":"response.failed","response":{"error":{"code":"usage_not_included"}}}`:                            codexFailureQuota,
-		`{"error":{"code":"rate_limit_exceeded"}}`:                                                                 codexFailureQuota,
+		`{"error":{"code":"rate_limit_exceeded"}}`:                                                                 codexFailureThrottle,
 		`{"type":"response.failed","response":{"error":{"message":"You have hit your usage limit."}}}`:             codexFailureQuota,
 		`{"type":"response.failed","response":{"error":{"code":"context_length_exceeded"}}}`:                       codexFailureClient,
 		`{"type":"response.failed","response":{"error":{"message":"input exceeds the maximum context length"}}}`:   codexFailureClient,

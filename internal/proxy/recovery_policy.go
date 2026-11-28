@@ -1,0 +1,231 @@
+package proxy
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/manaflow-ai/subrouter/internal/accounts"
+	"github.com/manaflow-ai/subrouter/session"
+)
+
+// Recovery policy describes evidence and caller authority. The existing
+// upstreamAttempt still owns execution, bodies, admission and retry budgets.
+type recoveryKind string
+type recoveryScope string
+type recoveryAction string
+
+const (
+	recoveryNone            recoveryKind   = ""
+	recoveryAuth            recoveryKind   = "authentication"
+	recoveryCredit          recoveryKind   = "credit"
+	recoveryQuota           recoveryKind   = "quota"
+	recoveryThrottle        recoveryKind   = "throttle"
+	recoveryCapacity        recoveryKind   = "capacity"
+	recoveryModel           recoveryKind   = "model"
+	recoveryRequest         recoveryKind   = "request"
+	recoveryUnknown         recoveryKind   = "unknown"
+	recoveryCredentialScope recoveryScope  = "credential"
+	recoveryAccountScope    recoveryScope  = "account"
+	recoveryModelScope      recoveryScope  = "model"
+	recoveryRequestScope    recoveryScope  = "request"
+	recoveryProviderScope   recoveryScope  = "provider"
+	recoveryUnknownScope    recoveryScope  = "unknown"
+	recoveryPass            recoveryAction = "pass_through"
+	recoveryAlternate       recoveryAction = "alternate"
+)
+
+type recoveryDecision struct {
+	Kind     recoveryKind
+	Scope    recoveryScope
+	Action   recoveryAction
+	Evidence string
+	RetryAt  time.Time
+}
+
+func (d recoveryDecision) allowsAlternate() bool {
+	return d.Action == recoveryAlternate
+}
+
+type recoveryEligibility struct {
+	Allowed bool
+	Reason  string
+}
+
+// recoveryEligibilityFor keeps authority separate from provider failures. An
+// alternate account cannot expand a hard pin, lease or broker-owned capability.
+func recoveryEligibilityFor(provider accounts.Provider, mode accounts.AuthMode, req *http.Request, replayable, forced, leased, broker bool) recoveryEligibility {
+	switch {
+	case req == nil:
+		return recoveryEligibility{Reason: "missing_request"}
+	case subrouterNoRetryRequest(req):
+		return recoveryEligibility{Reason: "caller_no_retry"}
+	case forced:
+		return recoveryEligibility{Reason: "account_pinned"}
+	case leased:
+		return recoveryEligibility{Reason: "credential_lease"}
+	case broker:
+		return recoveryEligibility{Reason: "broker_owned"}
+	case !recoveryOperationSupported(provider, mode, req):
+		return recoveryEligibility{Reason: "operation_not_replayable"}
+	case !replayable:
+		return recoveryEligibility{Reason: "body_not_replayable"}
+	}
+	_, keyed := keyedProviderFor(provider)
+	if mode == accounts.AuthModeOAuth && (provider == accounts.ProviderCodex || provider == accounts.ProviderClaude || provider == accounts.ProviderAntigravity || keyed) || mode == accounts.AuthModeAPIKey && (provider == accounts.ProviderCodex || provider == accounts.ProviderClaude || keyed) {
+		return recoveryEligibility{Allowed: true}
+	}
+	return recoveryEligibility{Reason: "credential_mode_not_supported"}
+}
+
+func recoveryOperationSupported(provider accounts.Provider, mode accounts.AuthMode, r *http.Request) bool {
+	if r == nil || r.Method != http.MethodPost {
+		return false
+	}
+	// Platform's Chat Completions is independent of ChatGPT's Responses routes.
+	if provider == accounts.ProviderCodex && mode == accounts.AuthModeAPIKey && (r.URL.Path == "/v1/chat/completions" || r.URL.Path == "/chat/completions") {
+		return true
+	}
+	return retryableUpstreamPostRequest(provider, r)
+}
+
+// The logical/native frontend installs this state after authorization. Inner
+// handler re-entry shares the physical bound without sharing tried-set scopes.
+type recoveryContextKey struct{}
+type logicalRecovery struct {
+	budget    *attemptBudget
+	remaining atomic.Int64
+	mu        sync.Mutex
+	decision  recoveryDecision
+	observed  bool
+}
+
+var errRecoveryBudgetExhausted = errors.New("logical request attempt budget exhausted")
+
+func withRecoveryBudget(ctx context.Context, maxAttempts int) context.Context {
+	if recoveryState(ctx) != nil {
+		return ctx
+	}
+	if maxAttempts < 1 {
+		maxAttempts = 1
+	}
+	state := &logicalRecovery{budget: newAttemptBudgetWithQuota(maxAttempts-1, maxAttempts-1)}
+	state.remaining.Store(int64(maxAttempts))
+	return context.WithValue(ctx, recoveryContextKey{}, state)
+}
+func recoveryState(ctx context.Context) *logicalRecovery {
+	if ctx == nil {
+		return nil
+	}
+	state, _ := ctx.Value(recoveryContextKey{}).(*logicalRecovery)
+	return state
+}
+func requestAttemptBudget(ctx context.Context, retries, quotaRetries int) *attemptBudget {
+	if state := recoveryState(ctx); state != nil {
+		return state.budget
+	}
+	return newAttemptBudgetWithQuota(retries, quotaRetries)
+}
+func clearRecoveryOutcome(ctx context.Context) {
+	if state := recoveryState(ctx); state != nil {
+		state.mu.Lock()
+		state.decision = recoveryDecision{}
+		state.observed = false
+		state.mu.Unlock()
+	}
+}
+func recoveryOutcome(ctx context.Context) (recoveryDecision, bool) {
+	if state := recoveryState(ctx); state != nil {
+		state.mu.Lock()
+		defer state.mu.Unlock()
+		return state.decision, state.observed
+	}
+	return recoveryDecision{}, false
+}
+func noteRecoveryOutcome(ctx context.Context, decision recoveryDecision) {
+	if state := recoveryState(ctx); state != nil {
+		state.mu.Lock()
+		state.decision = decision
+		state.observed = true
+		state.mu.Unlock()
+	}
+}
+func recoveryMaySwitchRoute(r *http.Request) bool {
+	if r == nil || subrouterNoRetryRequest(r) || strings.TrimSpace(r.Header.Get("X-Subrouter-Lease")) != "" {
+		return false
+	}
+	_, forced, err := session.ExtractAccountIDWithPresence(r)
+	return err == nil && !forced
+}
+func consumeRecoverySend(ctx context.Context) bool {
+	state := recoveryState(ctx)
+	if state == nil {
+		return true
+	}
+	for {
+		remaining := state.remaining.Load()
+		if remaining <= 0 {
+			return false
+		}
+		if state.remaining.CompareAndSwap(remaining, remaining-1) {
+			return true
+		}
+	}
+}
+
+// recoveryPhysicalTransport is below admission and every retry layer. A native
+// adapter may re-enter the handler, but no re-entry can create another send budget.
+type recoveryPhysicalTransport struct {
+	base    http.RoundTripper
+	attempt *upstreamAttempt
+}
+
+func (t recoveryPhysicalTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	// Dynamic catalogs may re-enter the same handler while a native model
+	// request is prepared. Discovery neither spends inference retries nor
+	// supplies a provider failure decision for that inference request.
+	if req.Method != http.MethodPost {
+		return t.base.RoundTrip(req)
+	}
+	if !consumeRecoverySend(req.Context()) {
+		noteRecoveryOutcome(req.Context(), recoveryDecision{Kind: recoveryUnknown, Scope: recoveryRequestScope, Action: recoveryPass, Evidence: "attempt_budget_exhausted"})
+		return nil, errRecoveryBudgetExhausted
+	}
+	response, err := t.base.RoundTrip(req)
+	if recoveryState(req.Context()) == nil {
+		return response, err
+	}
+	if err != nil {
+		decision := recoveryDecision{Kind: recoveryUnknown, Scope: recoveryUnknownScope, Action: recoveryPass, Evidence: "transport_error"}
+		noteRecoveryOutcome(req.Context(), decision)
+		return response, err
+	}
+	a := t.attempt
+	account := a.current()
+	mode := account.AuthMode
+	if mode == "" && a.server != nil {
+		candidates, _ := a.server.accountListSnapshotContext(req.Context())
+		for _, candidate := range candidates {
+			if candidate.ID == account.ID && candidate.Provider == account.Provider {
+				mode = candidate.AuthMode
+				break
+			}
+		}
+	}
+	if mode == "" {
+		mode = a.account.AuthMode
+	}
+	decision, inspectErr := inspectProviderFailure(account.Provider, mode, a.poolModel, response)
+	if inspectErr != nil {
+		decision = recoveryDecision{Kind: recoveryUnknown, Scope: recoveryUnknownScope, Action: recoveryPass, Evidence: "error_body_unreadable"}
+	}
+	if a.server != nil && a.server.CredentialBroker != nil {
+		decision.Action = recoveryPass
+	}
+	noteRecoveryOutcome(req.Context(), decision)
+	return response, err
+}

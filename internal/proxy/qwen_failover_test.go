@@ -435,7 +435,7 @@ func TestAdditionalKeyedProvidersFailOverOn429AndCommitStickyAccount(t *testing.
 			if !ok || assignment.AccountID != secondaryID {
 				t.Fatalf("sticky assignment = %+v, want %s", assignment, secondaryID)
 			}
-			wantExhausted := provider != accounts.ProviderDeepSeek && provider != accounts.ProviderQwen
+			wantExhausted := false
 			if got := server.SchedulerRef.Get().Exhausted(provider, primaryID); got != wantExhausted {
 				t.Fatalf("primary exhausted = %v, want %v", got, wantExhausted)
 			}

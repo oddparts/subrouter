@@ -6655,7 +6655,7 @@ func (s Server) proxyHandler() http.Handler {
 		stripClientAcceptEncoding(proxyRequest.Header)
 		s.setDelegatedSessionHeaders(proxyRequest.Header, sessionAgentType, sessionID)
 		stripOutboundForwardingHeaders(proxyRequest.Header)
-		retryPost := retryableUpstreamPostRequest(requestProvider, proxyRequest)
+		retryPost := recoveryOperationSupported(requestProvider, account.AuthMode, proxyRequest)
 		postReplayable := false
 		if retryPost {
 			var replayErr error
@@ -6693,18 +6693,9 @@ func (s Server) proxyHandler() http.Handler {
 		// here, below every layer that tells a stream from a body by it.
 		transport := http.RoundTripper(sniffContentTypeTransport{base: s.transport()})
 		azureCodexFallbackReady := !noRetry && !autonomousRetry && azureCodexConfigured && retryPost && postReplayable
-		_, keyedRequestProvider := keyedProviderFor(requestProvider)
-		localUsageFailover := account.AuthMode == accounts.AuthModeOAuth &&
-			(requestProvider == accounts.ProviderCodex || requestProvider == accounts.ProviderClaude ||
-				requestProvider == accounts.ProviderAntigravity || keyedRequestProvider)
-		// OpenAI API keys share the Codex provider but bypass its OAuth path.
-		// Their independently funded accounts need the same quota failover.
-		localUsageFailover = localUsageFailover ||
-			(account.AuthMode == accounts.AuthModeAPIKey && (keyedRequestProvider ||
-				requestProvider == accounts.ProviderCodex || requestProvider == accounts.ProviderClaude))
 		usageRetryMaxAttempts := 0
-		installUsageFailover := !noRetry && !forcedAccountSelection && boundLease == nil && retryPost &&
-			postReplayable && localUsageFailover && s.CredentialBroker == nil
+		eligibility := recoveryEligibilityFor(requestProvider, account.AuthMode, proxyRequest, postReplayable, forcedAccountSelection, boundLease != nil, s.CredentialBroker != nil)
+		installUsageFailover := eligibility.Allowed
 		if installUsageFailover {
 			usageRetryMaxAttempts = s.usageLimitRetryMaxAttempts(r.Context(), requestProvider)
 		}
@@ -6718,7 +6709,7 @@ func (s Server) proxyHandler() http.Handler {
 					quotaRetryBudget = 0
 				}
 			}
-			requestRetryBudget := newAttemptBudgetWithQuota(requestMaxAttempts-1, quotaRetryBudget)
+			requestRetryBudget := requestAttemptBudget(r.Context(), requestMaxAttempts-1, quotaRetryBudget)
 			// Every layer below reads and updates this one per-request state:
 			// the account the request is addressed to, the shared retry budget
 			// and the buffered body.
@@ -7985,6 +7976,9 @@ func (s Server) copyWebSocketMessages(ctx context.Context, provider accounts.Pro
 						reportLeaseFailure(http.StatusTooManyRequests)
 					}
 					return errCodexWebSocketReroute
+				case codexFailureThrottle:
+					// The protocol keeps the provider's retryable turn failure.
+					// A request-rate limit is not evidence of spent account quota.
 				case codexFailureServer:
 					if provider == accounts.ProviderCodex && modelState.turnRetryable() &&
 						(modelState.sameAccountRetry == nil || codexCapacityFailureJSON(body)) {
@@ -8876,6 +8870,8 @@ const (
 	// codexFailureQuota: this account is out. Mark it exhausted and reroute
 	// so the next attempt lands on another account or the fallback.
 	codexFailureQuota
+	// Request-rate limits do not prove spent credit or account quota.
+	codexFailureThrottle
 	// codexFailureServer: the provider's fault, including every code this
 	// proxy has never seen. Codex treats an unrecognized failure as the end
 	// of the turn (or retries it into the same broken pool), so the default
@@ -8931,10 +8927,15 @@ func codexTurnFailure(body []byte) (codexFailureClass, bool) {
 		"invalid_encrypted_content", "invalid_request_error", "invalid_image",
 		"invalid_base64", "image_parse_error":
 		return codexFailureClient, false
-	// This account is out; another one (or the fallback) can still serve.
-	case "usage_limit_reached", "insufficient_quota", "credit_balance_exhausted", "usage_not_included",
-		"quota_exceeded", "rate_limit_exceeded":
+		// This account is out; another one (or the fallback) can still serve.
+
+	}
+	decision := classifyProviderFailure(accounts.ProviderCodex, accounts.AuthModeOAuth, "", http.StatusBadRequest, nil, body)
+	switch decision.Kind {
+	case recoveryCredit, recoveryQuota:
 		return codexFailureQuota, false
+	case recoveryThrottle:
+		return codexFailureThrottle, false
 	}
 	if strings.HasPrefix(code, "invalid_") || errorType == "invalid_request_error" {
 		return codexFailureClient, false
@@ -11969,19 +11970,35 @@ func (t usageLimitRetryTransport) responseUsageLimited(response *http.Response) 
 		limited, exhausted, err = responseKimiUsageLimit(response)
 		return limited, exhausted, false, err
 	case accounts.ProviderCodex:
-		// Codex can return a headerless 429 for a short request burst. Treat it
-		// as request-scoped failover, but do not poison the account scheduler;
-		// only an explicit usage_limit_reached payload marks exhaustion. The
-		// body must be read here: when failover succeeds, the passive response
-		// inspection never sees this 429, and without the mark the account
-		// keeps taking new sessions until its reset (often days).
-		if response.StatusCode == http.StatusTooManyRequests {
-			exhausted, err := responseUsageLimit(response)
-			return true, exhausted, false, err
+		mode := accounts.AuthModeOAuth
+		if t.attempt != nil {
+			mode = t.attempt.account.AuthMode
 		}
-		if response.StatusCode == http.StatusUnauthorized {
-			return true, true, true, nil
+		if t.server != nil {
+			candidates, _ := t.server.accountListSnapshotContext(context.Background())
+			for _, account := range candidates {
+				if account.ID == t.account && account.Provider == accounts.ProviderCodex {
+					mode = account.AuthMode
+					break
+				}
+			}
 		}
+		var decision recoveryDecision
+		var err error
+		if mode == accounts.AuthModeAPIKey && (t.path == "/responses" || t.path == "/v1/responses") && response.StatusCode >= 200 && response.StatusCode < 300 && codexEventStream(response) {
+			_, _, response = codexStreamPeek(response)
+			if peeked, ok := response.Body.(*codexPeekedBody); ok && len(peeked.payload) > 0 {
+				decision = classifyProviderFailure(t.provider, mode, t.poolModel, response.StatusCode, response.Header, peeked.payload)
+			}
+		} else {
+			decision, err = inspectProviderFailure(t.provider, mode, t.poolModel, response)
+		}
+		// API-key 5xx recovery is bounded by this request's normal account
+		// budget. OAuth retains the existing capacity/region executor.
+		if decision.Kind == recoveryCapacity && mode != accounts.AuthModeAPIKey {
+			return false, false, false, err
+		}
+		return decision.allowsAlternate(), decision.holdsCredential(), decision.Kind == recoveryAuth, err
 	case accounts.ProviderAntigravity:
 		// Cloud Code uses 429 for both account quota exhaustion and short-lived
 		// allocation throttles. Either way another OAuth account is a safe
@@ -11998,14 +12015,10 @@ func (t usageLimitRetryTransport) responseUsageLimited(response *http.Response) 
 		}
 		return false, false, false, nil
 	}
-	// API-key providers commonly use a plain 429 for either account credit
-	// exhaustion or a temporary key-specific allocation throttle. In both cases
-	// another separately funded key may still work, so fail over immediately.
-	// The scheduler mark uses Retry-After when present and otherwise self-expires
-	// after its short default TTL.
 	_, keyedProvider := keyedProviderFor(t.provider)
-	if keyedProvider && response.StatusCode == http.StatusTooManyRequests {
-		return true, true, false, nil
+	if keyedProvider {
+		decision, err := inspectProviderFailure(t.provider, accounts.AuthModeAPIKey, t.poolModel, response)
+		return decision.allowsAlternate(), decision.holdsCredential(), decision.Kind == recoveryAuth, err
 	}
 	limited, err = responseUsageLimit(response)
 	return limited, limited, false, err
@@ -12447,6 +12460,7 @@ func (t usageLimitRetryTransport) RoundTrip(req *http.Request) (*http.Response, 
 		tried[accountID] = struct{}{}
 	}
 	overloadRetries := 0
+	capacityFailedOver := false
 	claudeHold := a.budget.claudeOverloadHold()
 	if t.provider == accounts.ProviderClaude {
 		claudeHold.begin(t.clock())
@@ -13027,6 +13041,10 @@ func (t usageLimitRetryTransport) RoundTrip(req *http.Request) (*http.Response, 
 			attempt--
 			continue
 		}
+		apiCapacity := usageLimited && !exhausted && !credentialFailure && response.StatusCode >= 500 && t.provider != accounts.ProviderClaude && t.provider != accounts.ProviderKimi
+		if apiCapacity && capacityFailedOver {
+			return response, nil
+		}
 		if !usageLimited && !modelUnsupported {
 			if overloadRerouted && !quotaFailedOver && !t.commitFirstSuccess {
 				// Served by the one-shot overload reroute: the sticky account is
@@ -13243,6 +13261,9 @@ func (t usageLimitRetryTransport) RoundTrip(req *http.Request) (*http.Response, 
 			if a.budget != nil {
 				a.budget.claudeTransient429Rerouted.Store(true)
 			}
+		}
+		if apiCapacity {
+			capacityFailedOver = true
 		}
 		quotaFailedOver = true
 		failoverReason = accountMoveUsageLimit

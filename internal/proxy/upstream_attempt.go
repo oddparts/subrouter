@@ -175,6 +175,9 @@ func (t inflightAttemptTransport) RoundTrip(req *http.Request) (*http.Response, 
 	if base == nil {
 		base = http.DefaultTransport
 	}
+	if t.attempt != nil {
+		base = recoveryPhysicalTransport{base: base, attempt: t.attempt}
+	}
 	if t.attempt != nil && t.attempt.uploadLimiter != nil {
 		base = uploadLimitedTransport{base: base, limiter: t.attempt.uploadLimiter}
 	}

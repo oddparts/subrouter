@@ -6330,6 +6330,8 @@ func (s Server) proxyHandler() http.Handler {
 				return
 			}
 		}
+		r = r.WithContext(captureRecoveryAuthority(r.Context(), noRetry, forcedAccountSelection, boundLease != nil, s.CredentialBroker != nil))
+		noRetry = noRetry || recoveryAuthorityFrom(r.Context()).noRetry
 		preferredAccountID := ""
 		if !forcedAccountSelection {
 			preferredAccountID = session.NormalizeAccountID(routingRequest.Header.Get("X-Subrouter-Preferred-Account-ID"))

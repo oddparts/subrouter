@@ -56,14 +56,67 @@ type recoveryEligibility struct {
 	Reason  string
 }
 
+// recoveryAuthority is a local authorization fact, never an upstream header.
+// Internal re-entry can narrow it, but cannot replenish caller authority.
+type recoveryAuthority struct {
+	noRetry bool
+	blocked string
+}
+type recoveryAuthorityKey struct{}
+
+func recoveryAuthorityFrom(ctx context.Context) recoveryAuthority {
+	authority, _ := ctx.Value(recoveryAuthorityKey{}).(recoveryAuthority)
+	if state := recoveryState(ctx); state != nil {
+		state.mu.Lock()
+		if state.authority.noRetry {
+			authority.noRetry = true
+		}
+		if state.authority.blocked != "" {
+			authority.blocked = state.authority.blocked
+		}
+		state.mu.Unlock()
+	}
+	return authority
+}
+func captureRecoveryAuthority(ctx context.Context, noRetry, forced, leased, broker bool) context.Context {
+	authority := recoveryAuthorityFrom(ctx)
+	authority.noRetry = authority.noRetry || noRetry
+	if authority.blocked == "" {
+		switch {
+		case forced:
+			authority.blocked = "account_pinned"
+		case leased:
+			authority.blocked = "credential_lease"
+		case broker:
+			authority.blocked = "broker_owned"
+		}
+	}
+	if state := recoveryState(ctx); state != nil {
+		state.mu.Lock()
+		authority.noRetry = authority.noRetry || state.authority.noRetry
+		if state.authority.blocked != "" {
+			authority.blocked = state.authority.blocked
+		}
+		state.authority = authority
+		state.mu.Unlock()
+	}
+	return context.WithValue(ctx, recoveryAuthorityKey{}, authority)
+}
+
 // recoveryEligibilityFor keeps authority separate from provider failures. An
 // alternate account cannot expand a hard pin, lease or broker-owned capability.
 func recoveryEligibilityFor(provider accounts.Provider, mode accounts.AuthMode, req *http.Request, replayable, forced, leased, broker bool) recoveryEligibility {
+	authority := recoveryAuthority{}
+	if req != nil {
+		authority = recoveryAuthorityFrom(req.Context())
+	}
 	switch {
 	case req == nil:
 		return recoveryEligibility{Reason: "missing_request"}
-	case subrouterNoRetryRequest(req):
+	case subrouterNoRetryRequest(req) || authority.noRetry:
 		return recoveryEligibility{Reason: "caller_no_retry"}
+	case authority.blocked != "":
+		return recoveryEligibility{Reason: authority.blocked}
 	case forced:
 		return recoveryEligibility{Reason: "account_pinned"}
 	case leased:
@@ -99,6 +152,8 @@ type recoveryContextKey struct{}
 type logicalRecovery struct {
 	budget    *attemptBudget
 	remaining atomic.Int64
+	started   atomic.Bool
+	authority recoveryAuthority
 	mu        sync.Mutex
 	decision  recoveryDecision
 	observed  bool
@@ -158,6 +213,9 @@ func recoveryMaySwitchRoute(r *http.Request) bool {
 	if r == nil || subrouterNoRetryRequest(r) || strings.TrimSpace(r.Header.Get("X-Subrouter-Lease")) != "" {
 		return false
 	}
+	if authority := recoveryAuthorityFrom(r.Context()); authority.noRetry || authority.blocked != "" {
+		return false
+	}
 	_, forced, err := session.ExtractAccountIDWithPresence(r)
 	return err == nil && !forced
 }
@@ -166,12 +224,16 @@ func consumeRecoverySend(ctx context.Context) bool {
 	if state == nil {
 		return true
 	}
+	if recoveryAuthorityFrom(ctx).noRetry && !state.started.CompareAndSwap(false, true) {
+		return false
+	}
 	for {
 		remaining := state.remaining.Load()
 		if remaining <= 0 {
 			return false
 		}
 		if state.remaining.CompareAndSwap(remaining, remaining-1) {
+			state.started.Store(true)
 			return true
 		}
 	}

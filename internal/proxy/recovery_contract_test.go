@@ -393,3 +393,84 @@ func TestAPIBillingFailureCannotHoldReplacementCredential(t *testing.T) {
 		})
 	}
 }
+
+func TestHandlerNoRetryAuthoritySurvivesOutboundHeaderScrubbing(t *testing.T) {
+	calls := 0
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if r.Header.Get(subrouterNoRetryHeader) != "" {
+			t.Error("local retry control leaked upstream")
+		}
+		if calls == 1 {
+			w.WriteHeader(429)
+			io.WriteString(w, `{"error":{"type":"insufficient_quota","code":"credit_balance_exhausted"}}`)
+			return
+		}
+		io.WriteString(w, `{"status":"completed"}`)
+	}))
+	defer up.Close()
+	server := Server{Accounts: []accounts.Account{{ID: "apikey:a", Provider: accounts.ProviderCodex, AuthMode: accounts.AuthModeAPIKey, Token: "a"}, {ID: "apikey:b", Provider: accounts.ProviderCodex, AuthMode: accounts.AuthModeAPIKey, Token: "b"}}, Sessions: newSessionStore(t), SchedulerRef: selectacct.NewSchedulerRef(selectacct.NewScheduler(nil)), APIUpstream: mustParseURL(t, up.URL), MaxBodyBytes: 4096}
+	req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"gpt-test","messages":[]}`))
+	req.Header.Set(subrouterNoRetryHeader, "1")
+	rec := httptest.NewRecorder()
+	server.Handler().ServeHTTP(rec, req)
+	if calls != 1 || rec.Code != 429 {
+		t.Fatalf("no-retry request made%d calls, status=%d body=%s", calls, rec.Code, rec.Body.String())
+	}
+}
+
+func TestLogicalRecoveryKeepsNoRetryAfterInnerReentry(t *testing.T) {
+	calls := 0
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if r.Header.Get(subrouterNoRetryHeader) != "" {
+			t.Error("retry authority forwarded upstream")
+		}
+		io.WriteString(w, `{"status":"completed"}`)
+	}))
+	defer up.Close()
+	server := Server{Accounts: []accounts.Account{{ID: "apikey:a", Provider: accounts.ProviderCodex, AuthMode: accounts.AuthModeAPIKey, Token: "a"}}, Sessions: newSessionStore(t), APIUpstream: mustParseURL(t, up.URL), MaxBodyBytes: 4096}
+	shared := withRecoveryBudget(t.Context(), 6)
+	for i := 0; i < 2; i++ {
+		req := httptest.NewRequest("POST", "/v1/responses", strings.NewReader(`{"model":"gpt-test","input":"Reply OK."}`)).WithContext(shared)
+		if i == 0 {
+			req.Header.Set(subrouterNoRetryHeader, "1")
+		}
+		rec := httptest.NewRecorder()
+		server.Handler().ServeHTTP(rec, req)
+		if i == 0 && rec.Code != 200 {
+			t.Fatalf("initialsend=%d", rec.Code)
+		}
+		if i == 1 && rec.Code != 502 {
+			t.Fatalf("reentrysend=%d", rec.Code)
+		}
+	}
+	if calls != 1 {
+		t.Fatalf("logical NoRetry made%d physical sends", calls)
+	}
+	outer := httptest.NewRequest("POST", "/v1/messages", nil).WithContext(shared)
+	if recoveryMaySwitchRoute(outer) {
+		t.Fatal("header-free adapter reentry regained alternate authority")
+	}
+}
+
+func TestCapturedRecoveryAuthorityCannotBeWidened(t *testing.T) {
+	for _, tc := range []struct {
+		name                   string
+		forced, leased, broker bool
+	}{
+		{name: "pin", forced: true}, {name: "lease", leased: true}, {name: "broker", broker: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := captureRecoveryAuthority(withRecoveryBudget(t.Context(), 6), false, tc.forced, tc.leased, tc.broker)
+			ctx = captureRecoveryAuthority(ctx, false, false, false, false)
+			req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{}`)).WithContext(ctx)
+			if d := recoveryEligibilityFor(accounts.ProviderCodex, accounts.AuthModeAPIKey, req, true, false, false, false); d.Allowed {
+				t.Fatalf("captured %s authority widened", tc.name)
+			}
+			if recoveryMaySwitchRoute(req) {
+				t.Fatalf("captured %s allowed a route switch", tc.name)
+			}
+		})
+	}
+}

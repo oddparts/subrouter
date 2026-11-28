@@ -117,3 +117,21 @@ func TestClaudeBillingGiveUpPreservesProviderResponse(t *testing.T) {
 		})
 	}
 }
+
+func TestClaudeKnownCreditHoldsRejectBeforeUpstream(t *testing.T) {
+	calls := 0
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		t.Error("known-held credential reached upstream")
+		w.WriteHeader(400)
+	}))
+	defer up.Close()
+	server := Server{Accounts: []accounts.Account{{ID: "claude:a", Provider: accounts.ProviderClaude, AuthMode: accounts.AuthModeAPIKey, Token: "a"}}, Sessions: newSessionStore(t), SchedulerRef: selectacct.NewSchedulerRef(selectacct.NewScheduler(nil)), ClaudeUpstream: mustParseURL(t, up.URL), MaxBodyBytes: 4096}
+	server.markClaudeCreditExhausted("claude:a")
+	req := httptest.NewRequest("POST", "/v1/messages", strings.NewReader(`{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"Reply OK."}]}`))
+	rec := httptest.NewRecorder()
+	server.Handler().ServeHTTP(rec, req)
+	if calls != 0 || rec.Code != 503 {
+		t.Fatalf("known-held pool made%d calls, status=%d body=%s", calls, rec.Code, rec.Body.String())
+	}
+}

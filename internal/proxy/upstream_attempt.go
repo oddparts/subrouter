@@ -141,6 +141,44 @@ func (a *upstreamAttempt) current() accounts.Account {
 	return a.account
 }
 
+// currentAuthMode uses physical-attempt metadata. Response classification must
+// not reload credentials or wait on account publication after a request ended.
+func (a *upstreamAttempt) currentAuthMode() accounts.AuthMode {
+	if a == nil {
+		return ""
+	}
+	selected := a.current()
+	if selected.AuthMode != "" {
+		return selected.AuthMode
+	}
+	if selected.ID == a.account.ID && a.account.AuthMode != "" {
+		return a.account.AuthMode
+	}
+	if a.server != nil {
+		return a.server.credentialModeForAttempt(selected)
+	}
+	return ""
+}
+
+func (s Server) credentialModeForAttempt(selected accounts.Account) accounts.AuthMode {
+	if selected.AuthMode != "" {
+		return selected.AuthMode
+	}
+	if s.AccountRef != nil {
+		current := s.AccountRef.credentialSnapshot(accountProviderOrCodex(selected), selected.ID)
+		if selected.CredentialIdentity() != "" && current.CredentialIdentity() != selected.CredentialIdentity() {
+			return ""
+		}
+		return current.AuthMode
+	}
+	for _, current := range s.Accounts {
+		if current.ID == selected.ID && sameCredentialProvider(current.Provider, selected.Provider) {
+			return current.AuthMode
+		}
+	}
+	return ""
+}
+
 func (a *upstreamAttempt) capacityRetryStart(now time.Time) time.Time {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -156,6 +194,17 @@ func (a *upstreamAttempt) capacityRetryStart(now time.Time) time.Time {
 // layer replays its own input after a lower layer had moved elsewhere.
 func (a *upstreamAttempt) send(base http.RoundTripper, req *http.Request, account accounts.Account) (*http.Response, error) {
 	a.releaseOtherReservation(account.ID)
+	if account.AuthMode == "" {
+		if prepared, ok := attemptAccount(req.Context()); ok && prepared.ID == account.ID && sameCredentialProvider(prepared.Provider, account.Provider) && prepared.CredentialIdentity() == account.CredentialIdentity() {
+			account.AuthMode = prepared.AuthMode
+		}
+		if account.AuthMode == "" && account.ID == a.account.ID {
+			account.AuthMode = a.account.AuthMode
+		}
+		if account.AuthMode == "" && a.server != nil {
+			account.AuthMode = a.server.credentialModeForAttempt(account)
+		}
+	}
 	a.mu.Lock()
 	a.addressed = account
 	a.mu.Unlock()
@@ -345,6 +394,9 @@ func (a *upstreamAttempt) replay(req *http.Request, account *accounts.Account) (
 			next.URL.RawPath = ""
 		}
 	}
+	// Preserve immutable credential provenance with the prepared request. A
+	// concurrent publication may replace this label before the physical send.
+	next = next.WithContext(withAttemptAccount(next.Context(), *account))
 	setAccountAuthHeaders(next.Header, *account, a.poolModel)
 	a.releaseOtherReservation(account.ID)
 	return next, nil

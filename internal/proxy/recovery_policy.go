@@ -268,19 +268,7 @@ func (t recoveryPhysicalTransport) RoundTrip(req *http.Request) (*http.Response,
 	}
 	a := t.attempt
 	account := a.current()
-	mode := account.AuthMode
-	if mode == "" && a.server != nil {
-		candidates, _ := a.server.accountListSnapshotContext(req.Context())
-		for _, candidate := range candidates {
-			if candidate.ID == account.ID && candidate.Provider == account.Provider {
-				mode = candidate.AuthMode
-				break
-			}
-		}
-	}
-	if mode == "" {
-		mode = a.account.AuthMode
-	}
+	mode := a.currentAuthMode()
 	decision, inspectErr := inspectProviderFailure(account.Provider, mode, a.poolModel, response)
 	if inspectErr != nil {
 		decision = recoveryDecision{Kind: recoveryUnknown, Scope: recoveryUnknownScope, Action: recoveryPass, Evidence: "error_body_unreadable"}

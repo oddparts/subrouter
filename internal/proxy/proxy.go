@@ -11972,18 +11972,14 @@ func (t usageLimitRetryTransport) responseUsageLimited(response *http.Response) 
 		limited, exhausted, err = responseKimiUsageLimit(response)
 		return limited, exhausted, false, err
 	case accounts.ProviderCodex:
-		mode := accounts.AuthModeOAuth
+		mode := accounts.AuthMode("")
 		if t.attempt != nil {
-			mode = t.attempt.account.AuthMode
+			mode = t.attempt.currentAuthMode()
+		} else if t.server != nil {
+			mode = t.server.credentialModeForAttempt(accounts.Account{ID: t.account, Provider: t.provider, CredentialVersion: t.accountCredential})
 		}
-		if t.server != nil {
-			candidates, _ := t.server.accountListSnapshotContext(context.Background())
-			for _, account := range candidates {
-				if account.ID == t.account && account.Provider == accounts.ProviderCodex {
-					mode = account.AuthMode
-					break
-				}
-			}
+		if mode == "" {
+			mode = accounts.AuthModeOAuth
 		}
 		var decision recoveryDecision
 		var err error

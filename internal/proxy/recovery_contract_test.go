@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -472,5 +473,87 @@ func TestCapturedRecoveryAuthorityCannotBeWidened(t *testing.T) {
 				t.Fatalf("captured %s allowed a route switch", tc.name)
 			}
 		})
+	}
+}
+
+func TestFailureClassificationUsesCapturedModeDuringPublication(t *testing.T) {
+	acct := accounts.Account{ID: "apikey:one", Provider: accounts.ProviderCodex, AuthMode: accounts.AuthModeAPIKey, Token: "fixture"}
+	store := accounts.CodexStore{Dir: t.TempDir()}
+	ref := NewAccountRef(store, []accounts.Account{acct}, nil)
+	server := Server{AccountRef: ref}
+	guard, err := lockAccountImportTransaction(t.Context(), store.StoreDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer guard.Close()
+	if err := advanceAccountDiskGeneration(store.StoreDir()); err != nil {
+		t.Fatal(err)
+	}
+	ref.installMu.Lock()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	req := httptest.NewRequest("POST", "/v1/chat/completions", nil).WithContext(ctx)
+	resp := &http.Response{StatusCode: 429, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"error":{"code":"insufficient_quota"}}`)), Request: req}
+	retry := usageLimitRetryTransport{server: &server, provider: acct.Provider, account: acct.ID, path: "/v1/chat/completions", attempt: &upstreamAttempt{account: acct}}
+	done := make(chan struct{})
+	go func() { retry.responseUsageLimited(resp); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(200 * time.Millisecond):
+		t.Error("cancelled error classification blocked on credential reload despite known attempt auth mode")
+	}
+	ref.installMu.Unlock()
+	guard.Close()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Error("classification did not finish after releasing fixture lock")
+	}
+}
+
+func TestFailureClassificationUsesAddressedAuthModeAfterMixedRetry(t *testing.T) {
+	for _, tc := range []struct {
+		initial, current accounts.AuthMode
+		want             bool
+	}{{accounts.AuthModeOAuth, accounts.AuthModeAPIKey, true}, {accounts.AuthModeAPIKey, accounts.AuthModeOAuth, false}} {
+		t.Run(string(tc.initial)+"-to-"+string(tc.current), func(t *testing.T) {
+			initial := accounts.Account{ID: "initial", Provider: accounts.ProviderCodex, AuthMode: tc.initial, Token: "first"}
+			current := accounts.Account{ID: "current", Provider: accounts.ProviderCodex, AuthMode: tc.current, Token: "second"}
+			server := Server{Accounts: []accounts.Account{initial, current}}
+			attempt := &upstreamAttempt{server: &server, account: initial, addressed: current}
+			retry := usageLimitRetryTransport{server: &server, provider: accounts.ProviderCodex, account: initial.ID, path: "/v1/responses", attempt: attempt}
+			response := &http.Response{StatusCode: 503, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"error":{"type":"server_error"}}`))}
+			limited, exhausted, credentialFailure, err := retry.responseUsageLimited(response)
+			if err != nil || limited != tc.want || exhausted || credentialFailure {
+				t.Fatalf("limited=%v exhausted=%v credentialFailure=%v err=%v", limited, exhausted, credentialFailure, err)
+			}
+		})
+	}
+}
+
+func TestAttemptKeepsPreparedModeWhenAccountChangesBeforeSend(t *testing.T) {
+	original := accounts.Account{ID: "oauth", Provider: accounts.ProviderCodex, AuthMode: accounts.AuthModeOAuth, Token: "oauth-token"}
+	selected := accounts.Account{ID: "api", Provider: accounts.ProviderCodex, AuthMode: accounts.AuthModeAPIKey, Token: "selected-key"}
+	replacement := selected
+	replacement.AuthMode = accounts.AuthModeOAuth
+	replacement.Token = "replacement-grant"
+	ref := NewAccountRef(accounts.CodexStore{Dir: t.TempDir()}, []accounts.Account{original, replacement}, nil)
+	server := Server{AccountRef: ref, APIUpstream: mustParseURL(t, "http://127.0.0.1"), Upstream: mustParseURL(t, "http://127.0.0.1")}
+	req := httptest.NewRequest("POST", "http://127.0.0.1/v1/responses", strings.NewReader(`{}`))
+	req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(strings.NewReader(`{}`)), nil }
+	a := &upstreamAttempt{server: &server, provider: accounts.ProviderCodex, account: original, path: "/v1/responses", getBody: req.GetBody}
+	prepared, err := a.replay(req, &selected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := a.send(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 503, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"error":{"type":"server_error"}}`)), Request: r}, nil
+	}), prepared, accounts.Account{ID: selected.ID, Provider: selected.Provider, CredentialVersion: selected.CredentialIdentity()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if got := a.currentAuthMode(); got != accounts.AuthModeAPIKey {
+		t.Fatalf("prepared key classified using mode=%s after replacement", got)
 	}
 }

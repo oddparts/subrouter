@@ -6919,6 +6919,7 @@ func (s Server) proxyHandler() http.Handler {
 					response.Header,
 				)
 			}
+			clarifyClaudeAccountFailure(response, responseAccount)
 			return nil
 		}
 		if s.Logger != nil {
@@ -11651,6 +11652,12 @@ func tagRoutedResponseAccount(response *http.Response, routed accounts.Account) 
 	request := response.Request
 	if request == nil {
 		request = &http.Request{}
+	}
+	if routed.AuthMode == "" {
+		if sent, ok := attemptAccount(request.Context()); ok && sent.ID == routed.ID &&
+			sameCredentialProvider(sent.Provider, routed.Provider) && sent.CredentialIdentity() == routed.CredentialIdentity() {
+			routed.AuthMode = sent.AuthMode
+		}
 	}
 	response.Request = request.WithContext(context.WithValue(request.Context(), routedResponseAccountKey{}, routed))
 	return response

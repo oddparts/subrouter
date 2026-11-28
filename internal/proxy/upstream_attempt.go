@@ -211,7 +211,12 @@ func (a *upstreamAttempt) send(base http.RoundTripper, req *http.Request, accoun
 	if base == nil {
 		base = http.DefaultTransport
 	}
-	return base.RoundTrip(req)
+	req = req.WithContext(withAttemptAccount(req.Context(), account))
+	response, err := base.RoundTrip(req)
+	if response != nil && response.Request == nil {
+		response.Request = req
+	}
+	return response, err
 }
 
 type inflightAttemptTransport struct {

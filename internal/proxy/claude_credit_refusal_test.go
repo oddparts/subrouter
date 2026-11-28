@@ -1,7 +1,6 @@
 package proxy
 
 import (
-	"encoding/json"
 	"io"
 	"net/http"
 	"strings"
@@ -25,73 +24,29 @@ func claudeCreditRefusalRequest(t *testing.T, apiKey, body string) *http.Request
 	return req
 }
 
-// On 2026-11-23 eight funded keys refused, with "credit balance is too low",
-// every request whose system prompt was the Claude Code identity line, and
-// accepted it without the line. Failover walked each such request through
-// every key and cooled them all. A second refusal of the same request must
-// stop the walk, return the first key to routing, and explain the refusal.
-func TestClaudeCreditRefusalThatFollowsTheRequestStopsFailover(t *testing.T) {
-	server := Server{
-		Accounts: []accounts.Account{
-			{ID: "claude:a", Provider: accounts.ProviderClaude, AuthMode: accounts.AuthModeAPIKey, Token: "tok-a"},
-			{ID: "claude:b", Provider: accounts.ProviderClaude, AuthMode: accounts.AuthModeAPIKey, Token: "tok-b"},
-			{ID: "claude:c", Provider: accounts.ProviderClaude, AuthMode: accounts.AuthModeAPIKey, Token: "tok-c"},
-		},
-		Sessions:     newSessionStore(t),
-		SchedulerRef: selectacct.NewSchedulerRef(selectacct.NewScheduler(nil)),
-	}
-	hits := map[string]int{}
+// An explicit request-policy refusal is final and cannot prove a key's balance.
+func TestClaudeRequestPolicyRefusalDoesNotPoisonCredentials(t *testing.T) {
+	server := Server{Accounts: []accounts.Account{{ID: "claude:a", Provider: accounts.ProviderClaude, AuthMode: accounts.AuthModeAPIKey, Token: "tok-a"}, {ID: "claude:b", Provider: accounts.ProviderClaude, AuthMode: accounts.AuthModeAPIKey, Token: "tok-b"}}, Sessions: newSessionStore(t), SchedulerRef: selectacct.NewSchedulerRef(selectacct.NewScheduler(nil))}
+	calls := 0
+	const refusal = `{"error":{"type":"invalid_request_error","code":"request_policy_violation","message":"This request is not supported."}}`
 	stub := &stubRoundTripper{responses: func(req *http.Request) *http.Response {
-		hits[req.Header.Get("X-Api-Key")]++
-		body, _ := io.ReadAll(req.Body)
-		if claudeSystemIdentified(body) {
-			header := http.Header{}
-			header.Set("Request-Id", "req_refused")
-			return &http.Response{StatusCode: http.StatusBadRequest, Header: header,
-				Body: io.NopCloser(strings.NewReader(anthropicCreditBalanceBody))}
-		}
-		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"id":"ok"}`))}
+		calls++
+		return &http.Response{StatusCode: 400, Header: http.Header{"Request-Id": []string{"req_policy"}}, Body: io.NopCloser(strings.NewReader(refusal))}
 	}}
-	transport := usageLimitRetryTransport{
-		base: stub, server: &server, provider: accounts.ProviderClaude,
-		agent: "claude", session: "session-identity", account: "claude:a",
-		method: http.MethodPost, path: "/v1/messages", maxAttempts: 6,
-		budget: newAttemptBudget(5),
-	}
+	transport := usageLimitRetryTransport{base: stub, server: &server, provider: accounts.ProviderClaude, agent: "claude", session: "policy", account: "claude:a", method: "POST", path: "/v1/messages", maxAttempts: 6, budget: newAttemptBudget(5)}
 	response, err := transport.RoundTrip(claudeCreditRefusalRequest(t, "tok-a", claudeCodeIdentityBody))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer response.Body.Close()
-	raw, _ := io.ReadAll(response.Body)
-	var envelope struct {
-		Error struct{ Type, Message string }
+	body, _ := io.ReadAll(response.Body)
+	if calls != 1 || response.StatusCode != 400 || string(body) != refusal || response.Header.Get("Request-Id") != "req_policy" {
+		t.Fatalf("calls=%d response=%d %s", calls, response.StatusCode, body)
 	}
-	_ = json.Unmarshal(raw, &envelope)
-	if response.StatusCode != http.StatusBadRequest || response.Header.Get("X-Subrouter-Error") != "claude_request_credit_refusal" ||
-		response.Header.Get("X-Should-Retry") != "false" || response.Header.Get("Request-Id") != "req_refused" ||
-		!strings.Contains(envelope.Error.Message, "identifies itself as Claude Code") {
-		t.Fatalf("response = %d %v %s, want subrouter's non-retryable identity explanation", response.StatusCode, response.Header, raw)
-	}
-	if total := hits["tok-a"] + hits["tok-b"] + hits["tok-c"]; total != 2 {
-		t.Fatalf("hits = %v, want the walk to stop after the second key", hits)
-	}
-	for _, id := range []string{"claude:a", "claude:b", "claude:c"} {
+	for _, id := range []string{"claude:a", "claude:b"} {
 		if _, held := server.SchedulerRef.CreditExhaustedUntil(accounts.ProviderClaude, id, time.Now()); held {
-			t.Fatalf("%s is cooled down by a refusal the request caused", id)
+			t.Errorf("request policy refusal poisoned %s", id)
 		}
-	}
-
-	// The keys stay usable for requests their credit covers.
-	plain := `{"model":"claude-sonnet-5-5","max_tokens":20,"messages":[{"role":"user","content":"Say ok"}]}`
-	transport.budget = newAttemptBudget(5)
-	ok, err := transport.RoundTrip(claudeCreditRefusalRequest(t, "tok-a", plain))
-	if err != nil {
-		t.Fatal(err)
-	}
-	ok.Body.Close()
-	if ok.StatusCode != http.StatusOK {
-		t.Fatalf("plain request after the refusal = %d, want 200", ok.StatusCode)
 	}
 }
 

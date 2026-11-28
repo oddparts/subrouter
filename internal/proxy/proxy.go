@@ -9443,7 +9443,7 @@ func (s Server) captureResponseBodyForRequest(response *http.Response, clientCtx
 				s.markPersistentAuthorizationDenial(account)
 			}
 			if inspectClaudeCredit && claudeCreditExhaustedMessage(body) {
-				s.markClaudeCreditExhausted(accountID)
+				s.markClaudeCreditExhaustedForAccount(account)
 			}
 			if inspectKimiUnauthorized {
 				if kimiModelCapabilityErrorJSON(body) {
@@ -13087,10 +13087,9 @@ func (t usageLimitRetryTransport) RoundTrip(req *http.Request) (*http.Response, 
 				exhaustionPool = ""
 			}
 		}
-		// A spent credit balance gives up like a confirmed quota 429: the
-		// client must see the pool-exhausted 503 (which `cr claude` turns into
-		// its Bedrock fallback), never Anthropic's billing 400.
-		quota429 := t.headerConfirmedClaudeQuota429(response) || claudeCreditExhausted
+		// Quota headers can describe a pool reset. A billing refusal describes
+		// only this key; preserve its original error when bounded retries end.
+		quota429 := t.headerConfirmedClaudeQuota429(response)
 		var compatibilityNext accounts.Account
 		var compatibilityPickErr error
 		if modelUnsupported && t.server != nil {
@@ -13098,26 +13097,8 @@ func (t usageLimitRetryTransport) RoundTrip(req *http.Request) (*http.Response, 
 				req.Context(), t.provider, t.agent, t.session, t.userEmail, accountID, exhaustionPool, tried,
 			)
 		}
-		if claudeCreditExhausted && a.budget != nil {
-			if first := a.budget.claudeCreditRefusedBy.Load(); first != nil && *first != accountID {
-				// A second key refused the same request for its credit balance:
-				// the refusal follows the request, not the keys. Stop here, give
-				// the first key back to routing, and say so.
-				if t.server != nil {
-					t.server.releaseClaudeCreditCooldown(*first)
-				}
-				if t.logger != nil {
-					t.logger.Warn("claude credit refusal follows the request; not failing over",
-						"agent", t.agent, "session", t.session, "first_account", *first, "account", accountID,
-						"claude_code_identity", claudeCodeIdentified(req))
-				}
-				return claudeRequestCreditRefusalResponse(response, attemptReq, claudeCodeIdentified(req)), nil
-			}
-			refused := accountID
-			a.budget.claudeCreditRefusedBy.CompareAndSwap(nil, &refused)
-		}
 		if t.server != nil && claudeCreditExhausted {
-			t.server.markClaudeCreditExhausted(accountID)
+			t.server.markClaudeCreditExhaustedForAccount(accounts.Account{ID: accountID, Provider: accountProvider, CredentialVersion: accountCredential})
 		} else if t.server != nil && persistentAuthorizationDenial && !modelUnsupported {
 			t.server.markPersistentAuthorizationDenial(accounts.Account{
 				ID: accountID, Provider: accountProvider, CredentialVersion: accountCredential,
@@ -13211,7 +13192,7 @@ func (t usageLimitRetryTransport) RoundTrip(req *http.Request) (*http.Response, 
 				return claudeThirdPartyExtraUsageResponse(response, attemptReq), nil
 			}
 			var poolErr *poolExhaustedError
-			if (quota429 && errors.As(pickErr, &poolErr)) || claudeCreditExhausted {
+			if quota429 && errors.As(pickErr, &poolErr) {
 				if poolResponse, ok := t.claudePoolExhaustedResponse(response, attemptReq, accountID, "no_alternate_account"); ok {
 					return poolResponse, nil
 				}

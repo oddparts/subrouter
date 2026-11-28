@@ -225,9 +225,9 @@ func TestClaudeSpentCreditConcurrentCallersSkipHeldKey(t *testing.T) {
 	}
 }
 
-// With every tier spent the client must get subrouter's 503, which `cr
-// claude` turns into its Bedrock route, never Anthropic's billing 400.
-func TestClaudeAllCreditKeysSpentAnswersPoolExhausted(t *testing.T) {
+// A provider billing refusal is evidence about this attempt. Bounded retry
+// give-up preserves that response instead of manufacturing a fallback signal.
+func TestClaudeCreditRetryGiveUpPreservesBillingError(t *testing.T) {
 	server := Server{
 		Accounts: []accounts.Account{
 			{ID: "claude:only", Provider: accounts.ProviderClaude, AuthMode: accounts.AuthModeAPIKey, Token: "tok-only"},
@@ -235,7 +235,7 @@ func TestClaudeAllCreditKeysSpentAnswersPoolExhausted(t *testing.T) {
 		SchedulerRef: selectacct.NewSchedulerRef(selectacct.NewScheduler(nil)),
 	}
 	stub := &stubRoundTripper{responses: func(*http.Request) *http.Response {
-		return &http.Response{StatusCode: http.StatusBadRequest, Header: http.Header{},
+		return &http.Response{StatusCode: http.StatusBadRequest, Header: http.Header{"Request-Id": []string{"req_billing_original"}},
 			Body: io.NopCloser(strings.NewReader(anthropicCreditBalanceBody))}
 	}}
 	transport := usageLimitRetryTransport{
@@ -249,8 +249,9 @@ func TestClaudeAllCreditKeysSpentAnswersPoolExhausted(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer response.Body.Close()
-	if response.StatusCode != http.StatusServiceUnavailable {
-		t.Fatalf("status = %d, want the pool-exhausted 503", response.StatusCode)
+	body, readErr := io.ReadAll(response.Body)
+	if readErr != nil || response.StatusCode != http.StatusBadRequest || string(body) != anthropicCreditBalanceBody || response.Header.Get("Request-Id") != "req_billing_original" {
+		t.Fatalf("status=%d body=%s requestID=%s err=%v", response.StatusCode, body, response.Header.Get("Request-Id"), readErr)
 	}
 }
 

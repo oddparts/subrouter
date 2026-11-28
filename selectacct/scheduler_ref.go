@@ -1178,35 +1178,14 @@ func (r *SchedulerRef) MarkCredentialExhaustedForSnapshot(
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if accountGeneration < r.accountGeneration ||
-		(accountGeneration == r.accountGeneration && credentialRevision < r.credentialRevision) {
-		return false
-	}
-	publishesSnapshot := accountGeneration > r.accountGeneration
-	if accountGeneration > r.accountGeneration {
-		r.advanceAccountGenerationLocked(accountGeneration)
-	}
-	if credentialRevision > r.credentialRevision || r.credentialFingerprints == nil {
-		publishesSnapshot = true
-		r.credentialRevision = credentialRevision
-		r.credentialFingerprints = make(map[string]string, len(accounts))
-		for _, candidate := range accounts {
-			r.credentialFingerprints[ScoreKey(candidate.Provider, candidate.ID)] = credentialFingerprint(candidate.CredentialIdentity())
-		}
-	}
-	if publishesSnapshot {
-		r.pruneExhaustedMarksForAccountsLocked(accounts)
-	}
-
-	fingerprint := credentialFingerprint(credentialIdentity)
-	scoreKey := ScoreKey(provider, accountID)
-	if current, tracked := r.credentialFingerprints[scoreKey]; !tracked || current != fingerprint {
+	key, current := r.currentCredentialSnapshotLocked(provider, accountID, credentialIdentity, accountGeneration, credentialRevision, accounts)
+	if !current {
 		return false
 	}
 	if r.credentialExhaustedUntil == nil {
 		r.credentialExhaustedUntil = make(map[string]time.Time)
 	}
-	r.credentialExhaustedUntil[scoreKey+"\x00"+fingerprint] = until
+	r.credentialExhaustedUntil[key] = until
 	r.updatedAt = time.Now()
 	return true
 }
@@ -1228,9 +1207,24 @@ func (r *SchedulerRef) MarkCredentialUnavailableForSnapshot(
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	key, current := r.currentCredentialSnapshotLocked(provider, accountID, credentialIdentity, accountGeneration, credentialRevision, accounts)
+	if !current {
+		return false
+	}
+	if r.credentialUnavailable == nil {
+		r.credentialUnavailable = make(map[string]struct{})
+	}
+	r.credentialUnavailable[key] = struct{}{}
+	r.updatedAt = time.Now()
+	return true
+}
+
+// currentCredentialSnapshotLocked publishes a coherent credential snapshot and
+// rejects responses from a superseded login. Callers hold r.mu.
+func (r *SchedulerRef) currentCredentialSnapshotLocked(provider account.Provider, accountID, credentialIdentity string, accountGeneration, credentialRevision uint64, accounts []account.Account) (string, bool) {
 	if accountGeneration < r.accountGeneration ||
 		(accountGeneration == r.accountGeneration && credentialRevision < r.credentialRevision) {
-		return false
+		return "", false
 	}
 	publishesSnapshot := accountGeneration > r.accountGeneration
 	if accountGeneration > r.accountGeneration {
@@ -1247,17 +1241,13 @@ func (r *SchedulerRef) MarkCredentialUnavailableForSnapshot(
 	if publishesSnapshot {
 		r.pruneExhaustedMarksForAccountsLocked(accounts)
 	}
+
 	fingerprint := credentialFingerprint(credentialIdentity)
 	scoreKey := ScoreKey(provider, accountID)
 	if current, tracked := r.credentialFingerprints[scoreKey]; !tracked || current != fingerprint {
-		return false
+		return "", false
 	}
-	if r.credentialUnavailable == nil {
-		r.credentialUnavailable = make(map[string]struct{})
-	}
-	r.credentialUnavailable[scoreKey+"\x00"+fingerprint] = struct{}{}
-	r.updatedAt = time.Now()
-	return true
+	return scoreKey + "\x00" + fingerprint, true
 }
 
 func credentialFingerprint(token string) string {
@@ -1267,16 +1257,21 @@ func credentialFingerprint(token string) string {
 
 func (r *SchedulerRef) activeCredentialExhaustionLocked() map[string]time.Time {
 	active := make(map[string]time.Time)
-	for key, until := range r.credentialExhaustedUntil {
-		parts := strings.SplitN(key, "\x00", 3)
-		if len(parts) != 3 {
-			continue
+	for _, marks := range []map[string]time.Time{r.credentialExhaustedUntil, r.creditExhaustedUntil} {
+		for key, until := range marks {
+			parts := strings.SplitN(key, "\x00", 3)
+			if len(parts) != 3 || parts[2] == "" {
+				continue
+			}
+			scoreKey := ScoreKey(account.Provider(parts[0]), parts[1])
+			if current, tracked := r.credentialFingerprints[scoreKey]; tracked && current != parts[2] {
+				continue
+			}
+			key := poolScopedExhaustionKey(account.Provider(parts[0]), parts[1], "")
+			if until.After(active[key]) {
+				active[key] = until
+			}
 		}
-		scoreKey := ScoreKey(account.Provider(parts[0]), parts[1])
-		if current, tracked := r.credentialFingerprints[scoreKey]; tracked && current != parts[2] {
-			continue
-		}
-		active[poolScopedExhaustionKey(account.Provider(parts[0]), parts[1], "")] = until
 	}
 	return active
 }
@@ -1334,6 +1329,32 @@ func (r *SchedulerRef) MarkCreditExhaustedUntil(provider account.Provider, accou
 		r.creditExhaustedUntil = make(map[string]time.Time)
 	}
 	r.creditExhaustedUntil[poolScopedExhaustionKey(provider, accountID, "")] = until
+	if !until.After(time.Now()) {
+		delete(r.creditExhaustedUntil, ScoreKey(provider, accountID)+"\x00"+r.credentialFingerprints[ScoreKey(provider, accountID)])
+	}
+}
+
+// MarkCreditExhaustedForSnapshot records a billing refusal for the credential
+// that produced it. An account label may be re-enrolled with another funding
+// source, so a late refusal must not hold that replacement out of routing.
+func (r *SchedulerRef) MarkCreditExhaustedForSnapshot(provider account.Provider, accountID, credentialIdentity string, until time.Time, accountGeneration, credentialRevision uint64, accounts []account.Account) bool {
+	if r == nil || accountID == "" {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	key, current := r.currentCredentialSnapshotLocked(provider, accountID, credentialIdentity, accountGeneration, credentialRevision, accounts)
+	if !current {
+		return false
+	}
+	if r.creditExhaustedUntil == nil {
+		r.creditExhaustedUntil = make(map[string]time.Time)
+	}
+	if until.After(r.creditExhaustedUntil[key]) {
+		r.creditExhaustedUntil[key] = until
+	}
+	r.updatedAt = time.Now()
+	return true
 }
 
 // CreditExhaustedUntil reports a live MarkCreditExhaustedUntil hold.
@@ -1345,10 +1366,15 @@ func (r *SchedulerRef) CreditExhaustedUntil(provider account.Provider, accountID
 	defer r.mu.RUnlock()
 	key := poolScopedExhaustionKey(provider, accountID, "")
 	until := r.creditExhaustedUntil[key]
-	if !until.After(now) || !r.accountUnavailableUntil[key].After(now) {
-		return time.Time{}, false
+	if !r.accountUnavailableUntil[key].After(now) {
+		until = time.Time{}
 	}
-	return until, true
+	if fingerprint := r.credentialFingerprints[ScoreKey(provider, accountID)]; fingerprint != "" {
+		if versioned := r.creditExhaustedUntil[ScoreKey(provider, accountID)+"\x00"+fingerprint]; versioned.After(until) {
+			until = versioned
+		}
+	}
+	return until, until.After(now)
 }
 
 // MarkModelIncompatibleUntil excludes one account from one model until the

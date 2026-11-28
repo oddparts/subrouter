@@ -129,16 +129,24 @@ func responseClaudeCreditExhausted(response *http.Response) (bool, error) {
 // answered with a spent-balance error, for claudeCreditRefusalCooldown. The
 // key itself is never logged, only its account ID.
 func (s Server) markClaudeCreditExhausted(accountID string) {
-	if accountID == "" {
+	s.markClaudeCreditExhaustedForAccount(s.AccountRef.credentialSnapshot(accounts.ProviderClaude, accountID))
+}
+
+func (s Server) markClaudeCreditExhaustedForAccount(account accounts.Account) {
+	if account.ID == "" || s.SchedulerRef == nil {
 		return
 	}
 	until := time.Now().Add(claudeCreditRefusalCooldown)
-	if s.SchedulerRef != nil {
-		s.SchedulerRef.MarkCreditExhaustedUntil(schedulerAccountProvider(accounts.ProviderClaude), accountID, until)
+	if s.AccountRef == nil {
+		s.SchedulerRef.MarkCreditExhaustedUntil(schedulerAccountProvider(accounts.ProviderClaude), account.ID, until)
+	} else {
+		loaded, generation, revision := s.AccountRef.CredentialSnapshot()
+		if !s.SchedulerRef.MarkCreditExhaustedForSnapshot(schedulerAccountProvider(accounts.ProviderClaude), account.ID, account.CredentialIdentity(), until, generation, revision, SchedulerAccounts(loaded)) {
+			return
+		}
 	}
 	if s.Logger != nil {
-		s.Logger.Warn("claude API key refused for credit balance; cooling it down",
-			"account", accountID, "until", until.UTC().Format(time.RFC3339))
+		s.Logger.Warn("claude API key refused for credit balance; cooling it down", "account", account.ID, "until", until.UTC().Format(time.RFC3339))
 	}
 }
 

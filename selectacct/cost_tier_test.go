@@ -71,3 +71,36 @@ func TestAPIKeyWithUnknownModelSupportStaysRoutableInModelPool(t *testing.T) {
 		t.Fatalf("got %q, want the API key while the plan's opus pool is exhausted", got.ID)
 	}
 }
+
+func TestCreditHoldUsesCurrentCredentialSnapshot(t *testing.T) {
+	now := time.Now()
+	ref := NewSchedulerRef(NewScheduler(nil))
+	old := account.Account{ID: "claude:key", Provider: account.ProviderClaude, AuthMode: account.AuthModeAPIKey, Token: "old"}
+	if !ref.MarkCreditExhaustedForSnapshot(old.Provider, old.ID, old.CredentialIdentity(), now.Add(time.Hour), 1, 1, []account.Account{old}) {
+		t.Fatal("current refusal rejected")
+	}
+	if !ref.Get().Exhausted(old.Provider, old.ID) {
+		t.Fatal("credit hold did not affect routing")
+	}
+	replacement := old
+	replacement.Token = "new"
+	ref.AdvanceAccountGenerationWithAccounts(1, 2, []account.Account{replacement})
+	if _, held := ref.CreditExhaustedUntil(old.Provider, old.ID, now); held || ref.Get().Exhausted(old.Provider, old.ID) {
+		t.Fatal("replacement inherited old credit refusal")
+	}
+	if ref.MarkCreditExhaustedForSnapshot(old.Provider, old.ID, old.CredentialIdentity(), now.Add(2*time.Hour), 1, 1, []account.Account{old}) {
+		t.Fatal("late old snapshot published")
+	}
+	until := now.Add(time.Hour)
+	if !ref.MarkCreditExhaustedForSnapshot(replacement.Provider, replacement.ID, replacement.CredentialIdentity(), until, 1, 2, []account.Account{replacement}) {
+		t.Fatal("replacement refusal rejected")
+	}
+	ref.MarkCreditExhaustedForSnapshot(replacement.Provider, replacement.ID, replacement.CredentialIdentity(), now.Add(time.Minute), 1, 2, []account.Account{replacement})
+	if got, _ := ref.CreditExhaustedUntil(old.Provider, old.ID, now); !got.Equal(until) {
+		t.Fatal("shorter observation truncated newer hold")
+	}
+	ref.MarkCreditExhaustedUntil(old.Provider, old.ID, now.Add(-time.Second))
+	if _, held := ref.CreditExhaustedUntil(old.Provider, old.ID, now); held {
+		t.Fatal("explicit credit update did not release hold")
+	}
+}

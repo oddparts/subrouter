@@ -19,8 +19,7 @@ func classifyProviderFailure(provider accounts.Provider, mode accounts.AuthMode,
 	if len(body) > int(usageLimitInspectMaxBytes) {
 		body = nil
 	}
-	var event map[string]any
-	_ = json.Unmarshal(body, &event)
+	event := providerFailureEvent(body)
 	code, _ := codexFailureCodeAndMessage(event)
 	if code == "" {
 		code = codexFailureErrorType(event)
@@ -124,4 +123,36 @@ func inspectProviderFailure(provider accounts.Provider, mode accounts.AuthMode, 
 
 func (d recoveryDecision) holdsCredential() bool {
 	return d.Kind == recoveryAuth || d.Kind == recoveryCredit || d.Kind == recoveryQuota
+}
+
+// providerFailureEvent accepts both an error envelope and the exact JSON data
+// of a bounded failed SSE event. Ordinary output text is never an error code.
+func providerFailureEvent(body []byte) map[string]any {
+	var event map[string]any
+	if json.Unmarshal(body, &event) == nil {
+		return event
+	}
+	for _, line := range bytes.Split(body, []byte("\n")) {
+		data, found := bytes.CutPrefix(bytes.TrimSpace(line), []byte("data:"))
+		if !found {
+			continue
+		}
+		var next map[string]any
+		if json.Unmarshal(bytes.TrimSpace(data), &next) == nil && (stringField(next, "type") == "error" || stringField(next, "type") == "response.failed") {
+			return next
+		}
+	}
+	return nil
+}
+
+func (s Server) markCreditRefusalForAccount(account accounts.Account, until time.Time) bool {
+	if account.ID == "" || s.SchedulerRef == nil {
+		return false
+	}
+	if s.AccountRef == nil {
+		s.SchedulerRef.MarkCreditExhaustedUntil(schedulerAccountProvider(account.Provider), account.ID, until)
+		return true
+	}
+	loaded, generation, revision := s.AccountRef.CredentialSnapshot()
+	return s.SchedulerRef.MarkCreditExhaustedForSnapshot(schedulerAccountProvider(account.Provider), account.ID, account.CredentialIdentity(), until, generation, revision, SchedulerAccounts(loaded))
 }

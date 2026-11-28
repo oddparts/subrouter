@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/manaflow-ai/subrouter/internal/accounts"
 	"github.com/manaflow-ai/subrouter/selectacct"
@@ -364,5 +365,31 @@ func TestLogicalRecoveryCatalogDoesNotSpendInferenceBudget(t *testing.T) {
 	}
 	if _, err := transport.RoundTrip(req); err != errRecoveryBudgetExhausted {
 		t.Fatalf("second inference error=%v", err)
+	}
+}
+
+func TestAPIBillingFailureCannotHoldReplacementCredential(t *testing.T) {
+	for _, provider := range []accounts.Provider{accounts.ProviderCodex, accounts.ProviderOpenRouter, accounts.ProviderDeepSeek} {
+		t.Run(string(provider), func(t *testing.T) {
+			old := accounts.Account{ID: "key:a", Provider: provider, AuthMode: accounts.AuthModeAPIKey, Token: "old"}
+			replacement := old
+			replacement.Token = "replacement"
+			ref := NewAccountRef(accounts.CodexStore{Dir: t.TempDir()}, []accounts.Account{replacement}, nil)
+			scheduler := selectacct.NewSchedulerRef(selectacct.NewScheduler(nil))
+			server := Server{AccountRef: ref, SchedulerRef: scheduler}
+			status := 429
+			if provider == accounts.ProviderDeepSeek {
+				status = 402
+			}
+			body := []byte(`{"error":{"code":"credit_balance_exhausted","type":"insufficient_quota"}}`)
+			server.markAccountExhaustedFromResponseBodyForAccount(old, "gpt-test", status, make(http.Header), body)
+			if scheduler.Get().ForModel("gpt-test").Exhausted(provider, old.ID) {
+				t.Fatal("late billing refusal held replacement")
+			}
+			server.markAccountExhaustedFromResponseBodyForAccount(replacement, "gpt-test", status, make(http.Header), body)
+			if _, held := scheduler.CreditExhaustedUntil(provider, old.ID, time.Now()); !held {
+				t.Fatal("current billing refusal did not retain a credit-specific hold")
+			}
+		})
 	}
 }

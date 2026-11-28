@@ -154,6 +154,36 @@ func (s Server) markAccountExhaustedFromResponseBodyForAccount(account accounts.
 	if s.SchedulerRef == nil {
 		return
 	}
+	mode := account.AuthMode
+	if s.AccountRef != nil {
+		current := s.AccountRef.credentialSnapshot(account.Provider, account.ID)
+		if current.CredentialIdentity() != account.CredentialIdentity() {
+			return
+		}
+		mode = current.AuthMode
+	} else if mode == "" {
+		for _, candidate := range s.Accounts {
+			if candidate.ID == account.ID && candidate.Provider == account.Provider {
+				mode = candidate.AuthMode
+				break
+			}
+		}
+	}
+	if mode == accounts.AuthModeAPIKey {
+		decision := classifyProviderFailure(account.Provider, mode, poolKey, status, header, body)
+		if decision.Kind == recoveryCredit {
+			until := time.Now().Add(claudeCreditRefusalCooldown)
+			if hinted, ok := codexUsageLimitExpiry(body, time.Now()); ok {
+				until = hinted
+			}
+			if decision.RetryAt.After(until) {
+				until = decision.RetryAt
+			}
+			s.markCreditRefusalForAccount(account, until)
+			return
+		}
+	}
+
 	if account.Provider.Family() == accounts.ProviderQwen {
 		if until, ok := qwenQuotaExpiry(account.Provider, body, time.Now()); ok {
 			var qwenError qwenErrorEnvelope

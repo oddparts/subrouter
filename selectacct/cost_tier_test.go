@@ -1,6 +1,7 @@
 package selectacct
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -102,5 +103,25 @@ func TestCreditHoldUsesCurrentCredentialSnapshot(t *testing.T) {
 	ref.MarkCreditExhaustedUntil(old.Provider, old.ID, now.Add(-time.Second))
 	if _, held := ref.CreditExhaustedUntil(old.Provider, old.ID, now); held {
 		t.Fatal("explicit credit update did not release hold")
+	}
+}
+
+func TestExpiredVersionedCreditHoldsArePrunedWithoutOtherExpiries(t *testing.T) {
+	ref := NewSchedulerRef(NewScheduler(nil))
+	var pool []account.Account
+	for i := 0; i < 100; i++ {
+		pool = append(pool, account.Account{ID: fmt.Sprint("apikey:", i), Provider: account.ProviderCodex, AuthMode: account.AuthModeAPIKey, Token: fmt.Sprint("key-", i)})
+	}
+	for _, entry := range pool {
+		if !ref.MarkCreditExhaustedForSnapshot(entry.Provider, entry.ID, entry.CredentialIdentity(), time.Now().Add(-time.Second), 1, 1, pool) {
+			t.Fatal("valid snapshot rejected")
+		}
+	}
+	if len(ref.creditExhaustedUntil) != 100 {
+		t.Fatalf("hold count=%d", len(ref.creditExhaustedUntil))
+	}
+	ref.Get()
+	if len(ref.creditExhaustedUntil) != 0 {
+		t.Fatalf("expired versioned credit holds retained=%d", len(ref.creditExhaustedUntil))
 	}
 }

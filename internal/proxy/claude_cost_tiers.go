@@ -133,17 +133,9 @@ func (s Server) markClaudeCreditExhausted(accountID string) {
 }
 
 func (s Server) markClaudeCreditExhaustedForAccount(account accounts.Account) {
-	if account.ID == "" || s.SchedulerRef == nil {
-		return
-	}
 	until := time.Now().Add(claudeCreditRefusalCooldown)
-	if s.AccountRef == nil {
-		s.SchedulerRef.MarkCreditExhaustedUntil(schedulerAccountProvider(accounts.ProviderClaude), account.ID, until)
-	} else {
-		loaded, generation, revision := s.AccountRef.CredentialSnapshot()
-		if !s.SchedulerRef.MarkCreditExhaustedForSnapshot(schedulerAccountProvider(accounts.ProviderClaude), account.ID, account.CredentialIdentity(), until, generation, revision, SchedulerAccounts(loaded)) {
-			return
-		}
+	if !s.markCreditRefusalForAccount(account, until) {
+		return
 	}
 	if s.Logger != nil {
 		s.Logger.Warn("claude API key refused for credit balance; cooling it down", "account", account.ID, "until", until.UTC().Format(time.RFC3339))

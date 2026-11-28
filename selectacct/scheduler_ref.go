@@ -550,6 +550,14 @@ func (r *SchedulerRef) pruneExpired(now time.Time) {
 			}
 		}
 	}
+	if !anyExpired {
+		for _, until := range r.creditExhaustedUntil {
+			if !until.After(now) {
+				anyExpired = true
+				break
+			}
+		}
+	}
 	r.mu.RUnlock()
 	if !anyExpired {
 		return

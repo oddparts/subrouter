@@ -113,16 +113,9 @@ func TestRecoveryEligibilityCoversCredentialModesAndOperations(t *testing.T) {
 		{accounts.ProviderClaude, accounts.AuthModeOAuth, "/v1/messages", true},
 		{accounts.ProviderAntigravity, accounts.AuthModeOAuth, "/v1internal:streamGenerateContent", true},
 	}
-	for _, entry := range keyedProviders() {
-		for _, path := range []string{"/v1/chat/completions", "/v1/messages", "/v1/responses"} {
-			cases = append(cases, struct {
-				provider accounts.Provider
-				mode     accounts.AuthMode
-				path     string
-				want     bool
-			}{entry.Provider, accounts.AuthModeAPIKey, path, true})
-		}
-	}
+	// Real registry route/auth/failure coverage lives in
+	// TestRegisteredProviderRecoveryThroughHandler, with independent fixtures.
+
 	for _, tc := range cases {
 		t.Run(fmt.Sprintf("%s/%s/%s", tc.provider, tc.mode, tc.path), func(t *testing.T) {
 			req := httptest.NewRequest("POST", tc.path, strings.NewReader(`{}`))

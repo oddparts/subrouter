@@ -557,3 +557,26 @@ func TestAttemptKeepsPreparedModeWhenAccountChangesBeforeSend(t *testing.T) {
 		t.Fatalf("prepared key classified using mode=%s after replacement", got)
 	}
 }
+
+type recoveryObservedBody struct {
+	io.Reader
+	closed bool
+}
+
+func (b *recoveryObservedBody) Close() error { b.closed = true; return nil }
+
+func TestRecoveryBudgetRefusalClosesPreparedBody(t *testing.T) {
+	ctx := withRecoveryBudget(t.Context(), 1)
+	if !consumeRecoverySend(ctx) {
+		t.Fatal("initial send budget missing")
+	}
+	body := &recoveryObservedBody{Reader: strings.NewReader(`{}`)}
+	req := httptest.NewRequest("POST", "/v1/responses", nil).WithContext(ctx)
+	req.Body = body
+	calls := 0
+	transport := recoveryPhysicalTransport{base: roundTripFunc(func(*http.Request) (*http.Response, error) { calls++; return nil, nil }), attempt: &upstreamAttempt{}}
+	_, err := transport.RoundTrip(req)
+	if err != errRecoveryBudgetExhausted || calls != 0 || !body.closed {
+		t.Fatalf("err=%v calls=%d bodyclosed=%v", err, calls, body.closed)
+	}
+}

@@ -254,6 +254,9 @@ func (t recoveryPhysicalTransport) RoundTrip(req *http.Request) (*http.Response,
 		return t.base.RoundTrip(req)
 	}
 	if !consumeRecoverySend(req.Context()) {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
 		noteRecoveryOutcome(req.Context(), recoveryDecision{Kind: recoveryUnknown, Scope: recoveryRequestScope, Action: recoveryPass, Evidence: "attempt_budget_exhausted"})
 		return nil, errRecoveryBudgetExhausted
 	}

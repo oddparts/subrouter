@@ -164,7 +164,7 @@ func installLaunchdWithConfig(config launchdConfig, runner commandRunner, out io
 	}
 	if _, err := os.Stat(plist); err != nil {
 		return fmt.Errorf(
-			"no LaunchDaemon at %s; build the host first with deploy/macos/migrate-launchdaemon-to-supervisor.sh, then rerun: %w",
+			"no LaunchDaemon at %s; shared servers are deployed as containers with Ansible: %w",
 			plist, err,
 		)
 	}

@@ -1,45 +1,10 @@
 package main
 
 import (
-	"bytes"
-	"context"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
-
-	"oddparts.dev/subrouter/internal/accounts"
 )
-
-func TestSRServerInstallUsesIAPWithoutTailscale(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("TAILSCALE_AUTH_KEY", "tailscale-auth-test-secret")
-	store := accounts.DefaultCodexStore()
-	fake := &recordingSRCommandRunner{}
-	var out bytes.Buffer
-	runner := srRunner{store: store, out: &out, errOut: &out, cmd: fake}
-
-	if err := runner.run(context.Background(), []string{
-		"server", "add", "community",
-		"--url", "http://100.64.0.1:31415",
-		"--gcp-instance", "subrouter-community",
-		"--gcp-zone", "us-central1-a",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := runner.run(context.Background(), []string{"server", "install", "community"}); err != nil {
-		t.Fatal(err)
-	}
-
-	installCommand := strings.Join(fake.commands[len(fake.commands)-1], " ")
-	if !strings.Contains(installCommand, "--tunnel-through-iap") {
-		t.Fatalf("server install did not require IAP:\n%s", installCommand)
-	}
-	if strings.Contains(strings.ToLower(installCommand), "tailscale") {
-		t.Fatalf("server install retained a Tailscale dependency:\n%s", installCommand)
-	}
-}
 
 func TestSRServerStoreTightensStaleTemporaryFilePermissions(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "servers.json")

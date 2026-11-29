@@ -100,7 +100,7 @@ func TestDoctorReportsTeamAutoupdatePin(t *testing.T) {
 	if !strings.Contains(out, "ai.manaflow.subrouter-team installs new releases") {
 		t.Fatalf("doctor did not report unpinned autoupdate:\n%s", out)
 	}
-	if !strings.Contains(out, "subrouter-deploy.sh install-release") {
+	if !strings.Contains(out, "Ansible-managed container") {
 		t.Fatalf("team host skew should point at the deploy script:\n%s", out)
 	}
 

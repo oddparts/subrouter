@@ -29,7 +29,7 @@ func trafficErrorClass(err error) string {
 
 // TrafficStats counts client request outcomes for this worker process.
 //
-// It exists for the post-upgrade bake gate in deploy/macos/subrouter-guard.sh:
+// It exists for post-upgrade comparison:
 // a release that answers /_subrouter/health but breaks routing passes every
 // readiness check, and only the outcome rates of real traffic show it. The
 // counters are process-local and never reset, so a reader derives rates as

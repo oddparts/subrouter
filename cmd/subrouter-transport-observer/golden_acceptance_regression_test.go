@@ -76,7 +76,7 @@ func TestGoldenMigrationRejectsListenerRetirementAtProofTimestamp(t *testing.T) 
 	evidence := validGoldenMigrationTransitionEvidence(
 		"final-cutover", "front-migration-preparation", strings.Repeat("1", 64), strings.Repeat("2", 64),
 	)
-	validator := filepath.Join("..", "..", "deploy", "gcp", "validate-deploy-evidence.py")
+	validator := filepath.Join("testdata", "golden_evidence_validator.py")
 	requirePythonGoldenMigrationValidation(t, validator, evidence, true)
 	evidence.Timestamps.SourceListenerRetiredAt = evidence.Timestamps.ActivatedAt
 	if err := validateGoldenMigrationTransition(evidence, "front-migration-cutover"); err == nil {
@@ -89,7 +89,7 @@ func TestGoldenMigrationRejectsZeroSocketInode(t *testing.T) {
 	evidence := validGoldenMigrationTransitionEvidence(
 		"final-cutover", "front-migration-preparation", strings.Repeat("1", 64), strings.Repeat("2", 64),
 	)
-	validator := filepath.Join("..", "..", "deploy", "gcp", "validate-deploy-evidence.py")
+	validator := filepath.Join("testdata", "golden_evidence_validator.py")
 	requirePythonGoldenMigrationValidation(t, validator, evidence, true)
 	evidence.Listener.SourceInode = "socket:[0]"
 	evidence.Listener.DestinationInode = "socket:[0]"
@@ -177,7 +177,7 @@ func TestGoldenMigrationAllowsConcurrentDestinationConnectionDrain(t *testing.T)
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	validator := filepath.Join("..", "..", "deploy", "gcp", "validate-deploy-evidence.py")
+	validator := filepath.Join("testdata", "golden_evidence_validator.py")
 	if output, err := exec.Command("python3", validator, "--expect", "front-migration-cutover", path).CombinedOutput(); err != nil {
 		t.Fatalf("Python validator rejected journal-correlated destination proof after concurrent drains: %v: %s", err, output)
 	}
@@ -231,7 +231,7 @@ func TestGoldenMigrationRejectsMissingPostSnapshotConnectionLiveness(t *testing.
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	validator := filepath.Join("..", "..", "deploy", "gcp", "validate-deploy-evidence.py")
+	validator := filepath.Join("testdata", "golden_evidence_validator.py")
 	if output, err := exec.Command("python3", validator, "--expect", "front-migration-cutover", path).CombinedOutput(); err == nil {
 		t.Fatalf("Python validator accepted migration evidence without exact post-snapshot connection liveness: %s", output)
 	}
@@ -392,7 +392,7 @@ func TestGoldenMigrationTransitionRejectsRetargetedRoutingSelectors(t *testing.T
 		if err := os.WriteFile(path, data, 0o600); err != nil {
 			return err
 		}
-		validator := filepath.Join("..", "..", "deploy", "gcp", "validate-deploy-evidence.py")
+		validator := filepath.Join("testdata", "golden_evidence_validator.py")
 		output, err := exec.Command("python3", validator, "--expect", "front-migration-cutover", path).CombinedOutput()
 		if err != nil {
 			return fmt.Errorf("%w: %s", err, output)
@@ -494,7 +494,7 @@ func TestGoldenMigrationPreparationRequiresCompatibleBootstrapAndStableBackendHe
 		if err := os.WriteFile(path, encoded, 0o600); err != nil {
 			return err
 		}
-		validator := filepath.Join("..", "..", "deploy", "gcp", "validate-deploy-evidence.py")
+		validator := filepath.Join("testdata", "golden_evidence_validator.py")
 		output, err := exec.Command("python3", validator, "--expect", "front-migration-preparation", path).CombinedOutput()
 		if err != nil {
 			return fmt.Errorf("%w: %s", err, output)
@@ -1684,7 +1684,7 @@ func TestGoldenLegacyRetirementRejectsActiveBackendMismatch(t *testing.T) {
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	validator := filepath.Join("..", "..", "deploy", "gcp", "validate-deploy-evidence.py")
+	validator := filepath.Join("testdata", "golden_evidence_validator.py")
 	if output, err := exec.Command("python3", validator, "--expect", "legacy-retirement", path).CombinedOutput(); err == nil {
 		t.Fatalf("Python validator accepted retirement on a non-legacy backend: %s", output)
 	}

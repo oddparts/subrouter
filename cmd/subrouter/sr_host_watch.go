@@ -157,7 +157,7 @@ func renderHostWatch(w io.Writer, checks []hostCheck, now time.Time, interval ti
 	}
 	fmt.Fprintln(w, heading)
 	if len(checks) == 0 {
-		fmt.Fprintln(w, "No hosts attached. Run: sr host attach <ssh-host>")
+		fmt.Fprintln(w, "No hosts attached.")
 		return
 	}
 	for _, c := range checks {

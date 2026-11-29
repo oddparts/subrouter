@@ -1039,7 +1039,7 @@ func serve(args []string) error {
 	if !*multiTenant && server.AccountImportState() == proxy.AccountImportDisabled {
 		slog.Warn(
 			"account import is disabled: no admin or account-import credential is configured, so this server rejects every sr add",
-			"fix", "set SUBROUTER_ACCOUNT_IMPORT_TOKEN_FILE and SUBROUTER_ADMIN_TOKEN_FILE, or run sr server install <name>",
+			"fix", "set SUBROUTER_ACCOUNT_IMPORT_TOKEN_FILE and SUBROUTER_ADMIN_TOKEN_FILE in the server configuration",
 		)
 	}
 

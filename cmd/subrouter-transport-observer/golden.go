@@ -1967,7 +1967,7 @@ func acquireReleasedClient(ctx context.Context, options goldenOptions, privateRo
 	}
 	httpClient := &http.Client{Timeout: 30 * time.Second}
 	latestURL := "https://api.github.com/repos/manaflow-ai/subrouter/releases/latest"
-	downloadRoot := "https://github.com/manaflow-ai/subrouter/releases/download"
+	downloadRoot := "https://github.com/oddparts/subrouter/releases/download"
 	if testMode {
 		if override := strings.TrimSpace(goldenTestHooks.releaseAPI); override != "" {
 			latestURL = override

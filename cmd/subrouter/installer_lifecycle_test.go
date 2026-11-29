@@ -1,15 +1,11 @@
 package main
 
 import (
-	"bytes"
-	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"oddparts.dev/subrouter/internal/accounts"
 )
 
 // useTempSystemdEtc points the systemd installer and controller at a scratch
@@ -230,86 +226,5 @@ func TestInstallWindowsTaskInstallsExecutable(t *testing.T) {
 	}
 	if info.Size() == 0 {
 		t.Fatal("task executable is empty")
-	}
-}
-
-func saveGCPServer(t *testing.T) accounts.CodexStore {
-	t.Helper()
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	store := accounts.DefaultCodexStore()
-	if err := defaultSRServerStore(store).save(srServerFile{
-		Servers: []srServerConfig{{
-			Name:        "prod",
-			URL:         "http://100.64.0.1:31415",
-			GCPInstance: "subrouter-prod",
-			GCPZone:     "us-central1-a",
-		}},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	return store
-}
-
-// Only flags the operator passed are forwarded to install-systemd, so a
-// credential rotation keeps the host's configured address and interval.
-func TestServerInstallGCPForwardsOnlyExplicitFlags(t *testing.T) {
-	store := saveGCPServer(t)
-	var out bytes.Buffer
-	fake := &stdinCapturingRunner{}
-	runner := srRunner{program: "sr", store: store, in: strings.NewReader(""), out: &out, errOut: &out, cmd: fake}
-	if err := runner.run(context.Background(), []string{"server", "install", "prod"}); err != nil {
-		t.Fatal(err)
-	}
-	script := fake.commands[0][len(fake.commands[0])-1]
-	for _, flag := range []string{"--addr", "switch-interval", "--extra-args"} {
-		if strings.Contains(script, flag) {
-			t.Fatalf("unrequested %s forwarded; it would override the host's config:\n%s", flag, script)
-		}
-	}
-
-	fake = &stdinCapturingRunner{}
-	runner.cmd = fake
-	if err := runner.run(context.Background(), []string{
-		"server", "install", "prod",
-		"--addr", "10.0.0.5:31415", "--sr-switch-interval", "0", "--extra-args", "--fetch-usage=false",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	script = fake.commands[0][len(fake.commands[0])-1]
-	for _, want := range []string{"--addr '10.0.0.5:31415'", "--sr-switch-interval '0'", "--extra-args '--fetch-usage=false'"} {
-		if !strings.Contains(script, want) {
-			t.Fatalf("explicit flag %q not forwarded:\n%s", want, script)
-		}
-	}
-}
-
-// The SSH install path cannot honor --addr and friends on every platform it
-// supports, so it must refuse them rather than silently drop them.
-func TestServerInstallOverSSHRejectsUnforwardedFlags(t *testing.T) {
-	for _, args := range [][]string{
-		{"--addr", "127.0.0.1:4000"},
-		{"--sr-switch-interval", "0"},
-		{"--cx-switch-interval", "0"},
-		{"--extra-args", "--fetch-usage=false"},
-	} {
-		home := t.TempDir()
-		t.Setenv("HOME", home)
-		store := accounts.DefaultCodexStore()
-		if err := defaultSRServerStore(store).save(srServerFile{
-			Servers: []srServerConfig{{Name: "mac-mini", URL: "http://100.64.0.9:31415", SSHHost: "worker@mac-mini"}},
-		}); err != nil {
-			t.Fatal(err)
-		}
-		var out bytes.Buffer
-		fake := &stdinCapturingRunner{}
-		runner := srRunner{program: "sr", store: store, in: strings.NewReader(""), out: &out, errOut: &out, cmd: fake}
-		err := runner.run(context.Background(), append([]string{"server", "install", "mac-mini"}, args...))
-		if err == nil {
-			t.Fatalf("%v was silently ignored on the SSH path", args)
-		}
-		if len(fake.commands) != 0 {
-			t.Fatalf("%v: ran %v despite rejecting the flag", args, fake.commands)
-		}
 	}
 }

@@ -24,7 +24,7 @@ func doctorVersionChecks(ctx context.Context, baseURL string) []doctorCheck {
 	teamPlists, _ := filepath.Glob(doctorTeamPlistGlob)
 	fix := fmt.Sprintf("run '%s update'", program)
 	if len(teamPlists) > 0 {
-		fix = "on this team host run 'sudo subrouter-deploy.sh install-release <version>' or let autoupdate catch up"
+		fix = "migrate this team host to an Ansible-managed container"
 	}
 
 	var checks []doctorCheck
@@ -56,7 +56,7 @@ func doctorVersionChecks(ctx context.Context, baseURL string) []doctorCheck {
 		status := "ok"
 		if health.Release.State == "rolled_back" {
 			status = "warn"
-			text += " ('sudo subrouter-deploy.sh status' shows details; 'sudo subrouter-deploy.sh unpin' resumes autoupdate)"
+			text += ""
 		}
 		if health.Release.State == "aborted" {
 			// A canary the supervisor's gate stopped; the incumbent serves.
@@ -77,9 +77,9 @@ func doctorVersionChecks(ctx context.Context, baseURL string) []doctorCheck {
 		case strings.HasPrefix(reason, "pinned at "):
 			checks = append(checks, doctorCheck{"ok", "autoupdate", fmt.Sprintf("%s %s", label, strings.SplitN(reason, ";", 2)[0])})
 		case reason == "":
-			checks = append(checks, doctorCheck{"warn", "autoupdate", fmt.Sprintf("%s paused by %s; 'sudo subrouter-deploy.sh list' shows why", label, sentinel)})
+			checks = append(checks, doctorCheck{"warn", "autoupdate", fmt.Sprintf("%s paused by %s", label, sentinel)})
 		default:
-			checks = append(checks, doctorCheck{"warn", "autoupdate", fmt.Sprintf("%s paused: %s ('sudo subrouter-deploy.sh unpin' resumes it)", label, reason)})
+			checks = append(checks, doctorCheck{"warn", "autoupdate", fmt.Sprintf("%s paused: %s", label, reason)})
 		}
 	}
 	return checks

@@ -13,136 +13,16 @@ Subrouter is a local AI coding-agent proxy. It routes traffic across Codex accou
 
 ## Install
 
-### Keeping the CLI current on macOS
+With Go installed:
 
-A shared server autoupdates its worker. A laptop does not, so clients drift behind the servers they talk to and hit failures nobody can reproduce. Install the per-user updater once:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/manaflow-ai/subrouter/main/deploy/macos/install-cli-autoupdate.sh | bash
+```sh
+go install oddparts.dev/subrouter/cmd/subrouter@latest
 ```
 
-It installs a LaunchAgent that checks daily, compares the release tag against `~/.subrouter/cli-version`, and exits without downloading when they match. Updates go through `install.sh`, so the release checksum is verified, and a missing binary forces a reinstall even when the marker looks current. Once the installed `sr` has `sr update --auto`, the LaunchAgent hands each run to it instead (same checksum, plus a backup, an idle check, a health check and automatic restore; details in `~/.subrouter/logs/auto-update.log`); install.sh remains the path for older CLIs and for a daemon LaunchAgent that runs a different binary than `~/bin/subrouter`. A Mac that installed the LaunchAgent before this runs its own copy of the updater; rerun the command above to pick up the hand-over. Logs land in `~/Library/Logs/subrouter-cli-autoupdate.log`. Remove it with `launchctl bootout gui/$(id -u)/ai.manaflow.subrouter-cli-autoupdate`.
-
-### GCP setup prompt
-
-Paste this into Claude, Codex, or another coding agent with GCP operator access and a local browser for OAuth:
-
-```text
-Set up Subrouter as a shared production service.
-
-Inputs:
-- GCP project, zone, and instance: <project> <zone> <instance>
-- Public server URL: http://ROUTER_HOST:31415
-- Local server nickname: team
-
-Rules:
-- Do not copy ~/.codex/auth.json or local ~/.subrouter/codex/accounts/*.json to the server.
-- Server OAuth accounts must be created with fresh server-owned login flows.
-- Do not print access tokens, refresh tokens, API keys, id tokens, or admin tokens.
-- Never use SSH, SCP, or gcloud to transfer account credentials.
-- Accept port 31415 only from Google load-balancer ranges and SSH only through IAP.
-- End-user authentication and proxy traffic must use the public HTTPS hostname.
-- Use the released Subrouter binary unless I explicitly ask you to build from source.
-
-Steps:
-1. Configure the GCP project and publish the released service with deploy/gcp/publish-subrouter.sh. The installer must generate and provision its protected account-import token without printing it.
-2. Verify from this client machine:
-   sr server status team
-   curl -fsS http://ROUTER_HOST:31415/_subrouter/health
-   curl -fsS http://ROUTER_HOST:31415/_subrouter/ready
-3. Create server-owned Codex OAuth chains:
-   sr server sync team
-   Follow each OAuth flow. Do not upload local refresh tokens.
-4. Verify:
-   sr server status team
-   curl -fsS http://ROUTER_HOST:31415/_subrouter/health
-   curl -fsS http://ROUTER_HOST:31415/_subrouter/ready
-5. Report:
-   - systemd active/running status
-   - health and readiness result
-   - number of registered Codex OAuth accounts
-   - the exact command I should use for Codex through Subrouter
-```
-
-For local-only use on macOS, paste this instead:
-
-```text
-Set up Subrouter locally for Codex.
-
-Rules:
-- Do not print tokens.
-- Do not edit Codex config by hand unless Subrouter docs say so.
-
-Steps:
-1. Install:
-   curl -fsSL https://github.com/manaflow-ai/subrouter/releases/latest/download/install.sh | sh
-2. Install and verify the LaunchAgent:
-   sr install-daemon
-   curl -fsS http://127.0.0.1:31415/_subrouter/health
-   curl -fsS http://127.0.0.1:31415/_subrouter/ready
-3. Add Codex accounts:
-   sr add
-   Repeat as needed.
-4. Verify:
-   sr status
-5. Report the command I should use:
-   sr codex
-```
-
-### Manual install
-
-Install the released Go binary directly:
-
-```bash
-curl -fsSL https://github.com/manaflow-ai/subrouter/releases/latest/download/install.sh | sh
-```
-
-On a Linux server, install to `/usr/local/bin`:
-
-```bash
-curl -fsSL https://github.com/manaflow-ai/subrouter/releases/latest/download/install.sh | sudo sh
-```
-
-Install with npm:
-
-```bash
-npm install -g subrouter
-```
-
-Install with Python:
-
-```bash
-pipx install subrouter
-```
-
-All install paths provide `subrouter`, `sr`, and `cx`. The npm and Python wrappers download the matching Go release binary for macOS, Linux, Windows, FreeBSD, OpenBSD, or NetBSD on amd64, arm64, or supported 32-bit variants. Set `SUBROUTER_BIN` to use a local binary instead.
-
-### Updating and rolling back
-
-On a laptop or a self-managed Linux/Windows install (a `sr setup` LaunchAgent, a user or system systemd unit, the Windows scheduled task, or a plain binary on `PATH`):
-
-```bash
-sr update --check          # installed, running and available versions; changes nothing
-sr update                  # install the latest release (asks first; --yes skips the prompt)
-sr update --version v0.1.140
-sr rollback                # put the binary the last update replaced back
-sr rollback --list         # kept backups
-sr rollback --to v0.1.139
-```
-
-`sr update` downloads the release asset and `SHA256SUMS` from the GitHub release (the same source and check as `install.sh`), keeps the replaced binary in `.subrouter-backups/` next to it (the last three), swaps it in atomically along with the `sr`/`cx` aliases, restarts the daemon, and waits for `/_subrouter/health` to report the new version. If health or the version check fails within 45 seconds it restores the previous binary and restarts again. A system-wide install needs `sudo sr update`. `sr doctor` warns when the CLI and the daemon report different versions.
-
-It refuses where something else owns the binary: npm and pip installs upgrade with `npm install -g subrouter@latest` or `pip install --upgrade subrouter` (`pipx upgrade subrouter`), and team hosts use the deploy script instead.
-
-On a supervised team Mac (the `ai.manaflow.subrouter-team` LaunchDaemon), use [`subrouter-deploy.sh`](deploy/macos/DEPLOY.md):
-
-```bash
-sudo subrouter-deploy.sh install-release v0.1.140   # download, verify, hot-swap; reverts itself on failure
-sudo subrouter-deploy.sh pin v0.1.139               # install v0.1.139 and stop autoupdate replacing it
-sudo subrouter-deploy.sh unpin                      # let autoupdate move to the latest release again
-sudo subrouter-deploy.sh list                       # installed version, pin state, kept backups
-sudo subrouter-deploy.sh rollback [--to v0.1.139]   # last-good, or a kept release
-```
+Or download the macOS or Linux binary and its checksum from a published
+release. See [builds and releases](docs/releases.md) for installation,
+updates, and builds from a checkout. The `subrouter` executable accepts the
+commands documented here as `sr`. Existing `sr` and `cx` aliases also work.
 
 ### Local macOS daemon
 
@@ -163,24 +43,10 @@ Transcript recording is off by default. Enable it explicitly with `subrouter ins
 
 The 10 minute `sr` auto-switch interval is the default. Override it with `subrouter install-daemon --sr-switch-interval 5m`, or disable it with `--sr-switch-interval 0`. The old `--cx-switch-interval` flag remains a compatibility alias.
 
-### Linux systemd service
+### Shared server
 
-On a Linux server, install the binary and service:
-
-```bash
-curl -fsSL https://github.com/manaflow-ai/subrouter/releases/latest/download/install.sh | sudo sh
-sudo sr install-systemd --addr 0.0.0.0:31415
-```
-
-This creates a `subrouter` system user, stores state under `/var/lib/subrouter`, writes `/etc/systemd/system/subrouter.service`, installs `subrouter`, `sr`, and `cx` in `/usr/local/bin`, and starts:
-
-```bash
-/usr/local/bin/subrouter serve --addr 0.0.0.0:31415 --sessions /var/lib/subrouter/sessions.json --sr-switch-interval 10m
-```
-
-Transcript recording is off by default. Enable it explicitly with `sudo sr install-systemd --transcripts /var/lib/subrouter/transcripts`.
-
-If legacy `switchboard` or `gateway` services exist, `sr install-systemd` stops and disables them, merges their `/var/lib/...` state into `/var/lib/subrouter`, and preserves their extra service args.
+Ansible deploys the released container by digest. For local testing, see
+[the Docker Compose example](deploy/docker/README.md).
 
 Useful endpoints:
 
@@ -260,20 +126,8 @@ Identity comes from this machine's own tailscaled through `tailscale whois`, so 
 
 Enabling it closes the unsecured legacy default: a caller the tailnet does not recognize gets only the token path, never open access. Configured tokens keep working alongside it. It is refused together with `--multi-tenant`, because a shared cloud deployment authenticates tenants rather than network peers, and `/_subrouter/health` reports the active mode as `"auth": "tailnet" | "token" | "tenant" | "open"`.
 
-`sr server install <name>` provisions those credentials for you and keeps both sides in step. It reaches a GCP instance through gcloud, and any other machine through SSH:
-
-```bash
-sr server add mac-mini --url http://100.64.0.9:31415 --ssh-host worker@mac-mini
-sr server install mac-mini
-```
-
-On the host that resolves to `sudo sr install-systemd` on Linux and `sudo sr install-launchd` on macOS. `install-launchd` provisions credentials into an existing LaunchDaemon rather than creating the service: it writes the tokens to 0600 files owned by the service user, points `SUBROUTER_ADMIN_TOKEN_FILE` and `SUBROUTER_ACCOUNT_IMPORT_TOKEN_FILE` at them, and reloads the job. Every other key in the plist is left alone, so a host keeps its supervisor layout, service user, and per-host flags across a credential rotation. Build the service itself with [deploy/macos/migrate-launchdaemon-to-supervisor.sh](deploy/macos/migrate-launchdaemon-to-supervisor.sh) first.
-
-## GCP deployment
-
-See [deploy/gcp/README.md](deploy/gcp/README.md) for the small GCP + Tailscale Subrouter deployment flow.
-See [docs/production.md](docs/production.md) for the production checklist before running a shared server.
-See [deploy/docker/README.md](deploy/docker/README.md) for hardened local-account and cmux.com team containers.
+Provision shared server credentials through its Ansible role. Client commands
+use the registered URL and credentials over HTTP.
 
 Transcript recording is off by default. To persist raw Subrouter transcripts, pass a transcript directory:
 

@@ -24,8 +24,6 @@ credentials and store nothing but their Tailscale node state.
 ./fly-egress.sh build                 # image registry.fly.io/$FLY_EGRESS_APP:v1
 ./fly-egress.sh up                    # every region; or: ./fly-egress.sh up ams fra
 ./fly-egress.sh status
-./fly-egress.sh sync-router --dry-run
-./fly-egress.sh sync-router           # pf table, then a hot `subrouter-deploy.sh reconfigure`
 ./fly-egress.sh destroy REGION
 ```
 
@@ -68,5 +66,5 @@ ssh "$FLY_EGRESS_ROUTER_HOST" 'curl -sS http://127.0.0.1:31415/_subrouter/codex-
 Live test: `live-regions.py` sends real turns from loopback with
 `X-Subrouter-Test-Fault: capacity=<regions>`, which keeps those regions out of
 the request (nothing is synthesized and nothing is sent from them). Enable
-`SUBROUTER_CODEX_FAULT_INJECTION=1` with `subrouter-deploy.sh reconfigure`,
+Set `SUBROUTER_CODEX_FAULT_INJECTION=1` in the test container environment,
 run it on the router host, then reconfigure again without it.

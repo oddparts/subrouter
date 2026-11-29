@@ -1504,7 +1504,7 @@ def validate_vm_provision(document: dict[str, Any]) -> None:
 
     binary_asset = f"subrouter_{release['tag'][1:]}_linux_amd64"
     expected_assets = {
-        "SHA256SUMS", "SOURCE_PROVENANCE.json", "install.sh",
+        "SHA256SUMS", "SOURCE_PROVENANCE.json",
         "deployment-contract.py", "install-front-slots.sh", binary_asset,
     }
     artifacts = obj(field(document, "artifacts", "root"), "artifacts")

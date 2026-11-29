@@ -1160,7 +1160,7 @@ func TestGoldenReleasedClientRejectsChecksumMismatch(t *testing.T) {
 func enableGoldenTestMode(t *testing.T, releaseAPI, releaseDownloadRoot string) {
 	t.Helper()
 	previous := goldenTestHooks
-	validator, err := filepath.Abs(filepath.Join("..", "..", "deploy", "gcp", "validate-deploy-evidence.py"))
+	validator, err := filepath.Abs(filepath.Join("testdata", "golden_evidence_validator.py"))
 	if err != nil {
 		t.Fatal(err)
 	}

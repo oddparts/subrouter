@@ -436,7 +436,7 @@ func TestUpdateRefusesTeamLaunchDaemon(t *testing.T) {
 	}
 	for _, args := range [][]string{{"--yes"}, {"--check"}} {
 		err := f.u.runUpdateArgs(context.Background(), args)
-		if err == nil || !strings.Contains(err.Error(), "subrouter-deploy.sh install-release") {
+		if err == nil || !strings.Contains(err.Error(), "Ansible-managed container") {
 			t.Fatalf("update %v on a team host: err=%v", args, err)
 		}
 	}
@@ -619,6 +619,9 @@ func TestCompareReleaseVersions(t *testing.T) {
 		{"v0.1.134", "v0.1.133", 1, true},
 		{"v0.1.9", "v0.1.10", -1, true},
 		{"v1.0.0", "v0.99.99", 1, true},
+		{"v2026.11.28", "v2026.11.29", -1, true},
+		{"v2026.11.28-rc.1", "v2026.11.28", -1, true},
+		{"v2026.11.28-rc.9", "v2026.11.28-rc.10", -1, true},
 		{pseudo, "v0.1.133", 1, true},
 		{pseudo, "v0.1.134", -1, true},
 		{pseudo + "+dirty", "v0.1.133", 1, true},

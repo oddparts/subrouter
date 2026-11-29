@@ -12,7 +12,7 @@ import (
 
 // The canary gate compares the candidate worker generation with the
 // incumbent over the same window. It uses the thresholds and minimum-sample
-// rules of the post-upgrade bake gate in deploy/macos/release-bake-lib.sh,
+// rules of the original post-upgrade bake gate,
 // and reads the same SUBROUTER_BAKE_* overrides. Unlike the bake, the
 // comparison is against a generation serving at the same time, so an
 // upstream incident that hits both sides equally cannot trip it.
@@ -80,7 +80,7 @@ type gateThresholds struct {
 	MinErrors        uint64
 }
 
-// defaultGateThresholds mirrors release-bake-lib.sh's defaults.
+// defaultGateThresholds uses the default bake thresholds.
 func defaultGateThresholds() gateThresholds {
 	return gateThresholds{
 		Factor:           2,

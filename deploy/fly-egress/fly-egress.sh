@@ -15,7 +15,6 @@
 #   fly-egress.sh proxies                   SUBROUTER_CODEX_EGRESS_PROXIES value
 #                                           for every online fly-egress node
 #   fly-egress.sh pf-hosts                  tailnet IPv4 of every tag:egress node
-#   fly-egress.sh sync-router [--dry-run]   push the pf table and the worker's
 #                                           SUBROUTER_CODEX_EGRESS_PROXIES to
 #                                           the router host (hot reconfigure)
 #   fly-egress.sh destroy REGION            remove one region's machine + volume
@@ -101,42 +100,6 @@ all_proxies() {
     | join(",")'
 }
 
-cmd_sync_router() {
-  [ -n "$ROUTER_HOST" ] || die "set FLY_EGRESS_ROUTER_HOST to the router host"
-  local dry=0
-  [ "${1:-}" = "--dry-run" ] && dry=1
-  local hosts proxies current
-  ssh "$ROUTER_HOST" "sudo pfctl -a ai.manaflow.subrouter -sr 2>/dev/null" | grep -q '<subrouter_egress>' \
-    || die "the live pf anchor on $ROUTER_HOST does not use <subrouter_egress>; install deploy/macos/pf first"
-  current="$(ssh "$ROUTER_HOST" "sudo python3 -c 'import json; print(json.load(open(\"/var/lib/subrouter/worker-config.json\")).get(\"env\", {}).get(\"SUBROUTER_CODEX_EGRESS_PROXIES\", \"\"))'")"
-  hosts="$(cmd_pf_hosts)"
-  proxies="$(all_proxies "$current")"
-  [ -n "$hosts" ] && [ -n "$proxies" ] || die "no tag:egress nodes found"
-  echo "pf table:"; echo "$hosts" | sed 's/^/  /'
-  echo "SUBROUTER_CODEX_EGRESS_PROXIES=$proxies"
-  [ "$dry" -eq 1 ] && return 0
-  # pf first: a proxy the worker cannot reach only wastes an attempt, but a
-  # reachable proxy the worker does not list is harmless.
-  printf '%s\n' "$hosts" | ssh "$ROUTER_HOST" "sudo sh -c 'umask 022; cat >$PF_TABLE_FILE.new && mv $PF_TABLE_FILE.new $PF_TABLE_FILE' \
-    && sudo pfctl -a ai.manaflow.subrouter -t subrouter_egress -T replace -f $PF_TABLE_FILE"
-  if [ "$proxies" = "$current" ]; then
-    echo "fly-egress: worker config already lists these proxies"; return 0
-  fi
-  # The candidate is written by root into a fresh root-only directory, never a
-  # shared /tmp path another local user could pre-create.
-  ssh "$ROUTER_HOST" "dir=\$(sudo mktemp -d /var/lib/subrouter/.fly-egress.XXXXXX) || exit 1
-sudo env PROXIES='$proxies' OUT=\"\$dir/worker-config.json\" python3 - <<'PY' || { sudo rm -rf \"\$dir\"; exit 1; }
-import json, os
-doc = json.load(open('/var/lib/subrouter/worker-config.json'))
-doc.setdefault('env', {})['SUBROUTER_CODEX_EGRESS_PROXIES'] = os.environ['PROXIES']
-fd = os.open(os.environ['OUT'], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-with os.fdopen(fd, 'w') as out:
-    json.dump(doc, out, indent=2)
-PY
-sudo /usr/local/bin/subrouter-deploy.sh reconfigure \"\$dir/worker-config.json\"; rc=\$?
-sudo rm -rf \"\$dir\"; exit \$rc"
-}
-
 cmd_update() {
   [ "$#" -gt 0 ] || set -- $ALL_REGIONS
   for region in "$@"; do
@@ -157,7 +120,7 @@ cmd_destroy() {
 }
 
 case "${1:-}" in
-  build|up|update|status|proxies|pf-hosts|sync-router|destroy)
+  build|up|update|status|proxies|pf-hosts|destroy)
     [ -n "$APP" ] || die "set FLY_EGRESS_APP to the Fly app name" ;;
 esac
 
@@ -168,7 +131,6 @@ case "${1:-}" in
   status) shift; cmd_status "$@" ;;
   proxies) shift; cmd_proxies "$@" ;;
   pf-hosts) shift; cmd_pf_hosts "$@" ;;
-  sync-router) shift; cmd_sync_router "$@" ;;
   destroy) shift; cmd_destroy "$@" ;;
   *) sed -n '2,20p' "$0"; exit 2 ;;
 esac

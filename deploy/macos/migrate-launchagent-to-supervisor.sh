@@ -2,7 +2,7 @@
 # Put a per-user Subrouter LaunchAgent behind the supervisor, so upgrading the
 # binary stops cutting connections that coding agents are actively streaming on.
 #
-# The existing migrate-launchdaemon-to-supervisor.sh handles the system-wide
+# This migration handles the per-user service.
 # LaunchDaemon (/Library/LaunchDaemons, `system` domain, root). A developer
 # machine runs a per-user LaunchAgent instead (~/Library/LaunchAgents,
 # `gui/<uid>` domain, no sudo), which that script cannot touch.

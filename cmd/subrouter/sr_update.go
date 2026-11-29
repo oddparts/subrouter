@@ -27,8 +27,7 @@ import (
 )
 
 // `sr update` and `sr rollback` replace the binary a non-team install runs,
-// using the same release source, asset names and SHA256SUMS verification as
-// install.sh and the npm/pip wrappers. Every replacement keeps the outgoing
+// using the release asset names and SHA256SUMS verification. Every replacement keeps the outgoing
 // binary as a versioned backup and puts it back by itself when the restarted
 // daemon does not answer health with the version that was just installed.
 //
@@ -37,7 +36,6 @@ import (
 // refuse there and name the command that does own it.
 
 const (
-	updateReleaseRepo    = "manaflow-ai/subrouter"
 	updateBackupDirName  = ".subrouter-backups"
 	updateKeepBackups    = 3
 	updateMaxAssetBytes  = 512 << 20
@@ -70,8 +68,8 @@ rollback  Put the newest kept backup (or --to) back the same way. The last
           three replaced binaries are kept next to the installed binary in
           .subrouter-backups/. --list prints them.
 
-Team hosts are updated with subrouter-deploy.sh (install-release, pin,
-rollback); npm and pip installs are upgraded by their package manager.
+Ansible manages shared server updates. Package-managed installs are upgraded by
+their package manager.
 `
 
 type installKind string
@@ -125,10 +123,12 @@ type updater struct {
 	lookPath   func(string) (string, error)
 	environ    func(string) string
 
-	client       *http.Client
-	latestURL    string
-	apiLatestURL string
-	downloadBase func(tag string) string
+	client            *http.Client
+	latestURL         string
+	apiLatestURL      string
+	downloadBase      func(tag string) string
+	releaseTokenFile  string
+	releaseAuthOrigin string
 
 	healthBaseURL string
 	healthTimeout time.Duration
@@ -161,18 +161,22 @@ type updater struct {
 
 func newDefaultUpdater(in io.Reader, out io.Writer) *updater {
 	home, _ := os.UserHomeDir()
-	base := "https://github.com/" + updateReleaseRepo + "/releases"
+	repository := releaseRepository()
+	base := repository + "/releases"
+	readFile, readOrigin := releaseReadCredential(home, repository)
 	u := &updater{
-		goos:         runtime.GOOS,
-		goarch:       releaseArch(runtime.GOARCH),
-		home:         home,
-		localAppData: os.Getenv("LOCALAPPDATA"),
-		executable:   os.Executable,
-		lookPath:     exec.LookPath,
-		environ:      os.Getenv,
-		client:       &http.Client{Timeout: 10 * time.Minute},
-		latestURL:    envOrDefault("SUBROUTER_RELEASE_LATEST_URL", base+"/latest"),
-		apiLatestURL: envOrDefault("SUBROUTER_RELEASE_API_URL", "https://api.github.com/repos/"+updateReleaseRepo+"/releases/latest"),
+		goos:              runtime.GOOS,
+		goarch:            releaseArch(runtime.GOARCH),
+		home:              home,
+		localAppData:      os.Getenv("LOCALAPPDATA"),
+		executable:        os.Executable,
+		lookPath:          exec.LookPath,
+		environ:           os.Getenv,
+		client:            &http.Client{Timeout: 10 * time.Minute},
+		releaseTokenFile:  readFile,
+		releaseAuthOrigin: readOrigin,
+		latestURL:         envOrDefault("SUBROUTER_RELEASE_LATEST_URL", base+"/latest"),
+		apiLatestURL:      envOrDefault("SUBROUTER_RELEASE_API_URL", releaseAPIURL(repository)),
 		downloadBase: func(tag string) string {
 			if override := strings.TrimSpace(os.Getenv("SUBROUTER_DOWNLOAD_BASE")); override != "" {
 				return strings.TrimRight(override, "/")
@@ -204,7 +208,7 @@ func newDefaultUpdater(in io.Reader, out io.Writer) *updater {
 	return u
 }
 
-// releaseArch maps GOARCH to the architecture suffix build-release.sh uses.
+// releaseArch maps GOARCH to the architecture suffix in release assets.
 func releaseArch(goarch string) string {
 	if goarch != "arm" {
 		return goarch
@@ -472,14 +476,14 @@ func (u *updater) refuseTeamManaged(paths ...string) error {
 			}
 			for _, path := range paths {
 				if managed[path] {
-					return fmt.Errorf("%s is managed by the team LaunchDaemon %s; update it on the host with\n  sudo subrouter-deploy.sh install-release vX.Y.Z\nand roll back with 'sudo subrouter-deploy.sh rollback' (see deploy/macos/DEPLOY.md)", path, filepath.Base(plist))
+					return fmt.Errorf("%s is managed by the team LaunchDaemon %s. Migrate the server to an Ansible-managed container.", path, filepath.Base(plist))
 				}
 			}
 		}
 	case "linux":
 		for _, unit := range u.linuxTeamUnits {
 			if _, err := os.Stat(unit); err == nil {
-				return fmt.Errorf("this host is a team deployment (%s exists); its binary is replaced by the release pipeline and subrouter-autoupdate, not by '%s update' (see deploy/gcp/README.md)", unit, u.programName)
+				return fmt.Errorf("this host is a team deployment (%s exists). Migrate it to an Ansible-managed container before using %s update", unit, u.programName)
 			}
 		}
 	}
@@ -884,10 +888,10 @@ func (u *updater) resolveTag(ctx context.Context, requested string) (string, err
 		}
 		return tag, nil
 	}
-	// Same order as install.sh and the autoupdaters: the releases/latest
+	// Try the releases/latest
 	// redirect is not rate limited; the API is the fallback.
 	if request, err := http.NewRequestWithContext(ctx, http.MethodGet, u.latestURL, nil); err == nil {
-		if response, err := u.client.Do(request); err == nil {
+		if response, err := u.releaseDo(request); err == nil {
 			_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 1<<20))
 			response.Body.Close()
 			final := response.Request.URL.Path
@@ -903,8 +907,8 @@ func (u *updater) resolveTag(ctx context.Context, requested string) (string, err
 	if err != nil {
 		return "", err
 	}
-	request.Header.Set("Accept", "application/vnd.github+json")
-	response, err := u.client.Do(request)
+	request.Header.Set("Accept", "application/json")
+	response, err := u.releaseDo(request)
 	if err != nil {
 		return "", fmt.Errorf("resolve latest release: %w", err)
 	}
@@ -934,7 +938,7 @@ func (u *updater) assetName(tag string) string {
 }
 
 // download fetches the release asset into dir (so the final rename is atomic)
-// and verifies it against the release's SHA256SUMS exactly like install.sh:
+// and verifies it against the release's SHA256SUMS:
 // one and only one matching line, and a matching digest.
 func (u *updater) download(ctx context.Context, tag, dir string) (string, error) {
 	asset := u.assetName(tag)
@@ -958,7 +962,7 @@ func (u *updater) download(ctx context.Context, tag, dir string) (string, error)
 	if err != nil {
 		return "", err
 	}
-	response, err := u.client.Do(request)
+	response, err := u.releaseDo(request)
 	if err != nil {
 		return "", fmt.Errorf("download %s: %w", asset, err)
 	}
@@ -994,7 +998,7 @@ func (u *updater) fetch(ctx context.Context, url string, limit int64) ([]byte, e
 	if err != nil {
 		return nil, err
 	}
-	response, err := u.client.Do(request)
+	response, err := u.releaseDo(request)
 	if err != nil {
 		return nil, fmt.Errorf("download %s: %w", url, err)
 	}

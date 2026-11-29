@@ -4,8 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/rand"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -103,7 +101,6 @@ Named servers:
   %[1]s rename <old> <new>
   %[1]s remove <name>
   %[1]s status <name>            Usage for a named remote server
-  %[1]s install <name> [--version latest]   Install or rotate credentials over gcloud or --ssh-host
   %[1]s login <name> [--device-auth]
   %[1]s sync <name> [--device-auth] [--all] [--email <email>] [--dry-run] [--yes]
 
@@ -126,8 +123,6 @@ cmux and cmux-local are built in and become usable after 'sr login'.
 `, command)
 }
 
-const publicInstallScriptURL = "https://github.com/manaflow-ai/subrouter/releases/latest/download/install.sh"
-
 type srServerStore struct {
 	Path string
 }
@@ -146,10 +141,7 @@ type srServerConfig struct {
 	// AccountImportToken grants only protected HTTP account import. Keeping it
 	// separate prevents a self-service login from gaining administrator access.
 	AccountImportToken string `json:"accountImportToken,omitempty"`
-	// SSHHost installs and rotates credentials on a host that is reachable over
-	// plain SSH rather than through gcloud, such as a macOS worker on a
-	// Tailscale network. It is the install transport only; ordinary traffic and
-	// account import always go through URL.
+	// SSHHost preserves the target metadata from older configurations.
 	SSHHost string `json:"sshHost,omitempty"`
 	// TenantKey scopes this entry to one tenant on a multi-tenant server:
 	// base URLs gain a /t/<key> prefix, _subrouter reads go through the
@@ -211,7 +203,7 @@ func (r srRunner) server(ctx context.Context, args []string) error {
 		}
 		return r.serverStatus(ctx, store, args[1])
 	case "install":
-		return r.serverInstall(ctx, store, args[1:])
+		return fmt.Errorf("deploy the server as a container with Ansible, then register its URL with %s add", command)
 	case "login", "add-account", "add-auth":
 		return r.serverLogin(ctx, store, args[1:])
 	case "sync", "reconcile":
@@ -475,7 +467,7 @@ func (r srRunner) serverAdd(store srServerStore, args []string) error {
 	gcpProject := flags.String("gcp-project", "", "GCP project; defaults to current gcloud project")
 	gcpZone := flags.String("gcp-zone", "", "GCP zone")
 	gcpInstance := flags.String("gcp-instance", "", "GCP instance name")
-	sshHost := flags.String("ssh-host", "", "SSH destination used by server install for hosts that are not GCP instances, such as user@mac-mini")
+	sshHost := flags.String("ssh-host", "", "legacy SSH host metadata")
 	adminToken := flags.String("admin-token", "", "admin token for non-loopback _subrouter endpoints")
 	accountImportToken := flags.String("account-import-token", "", "token limited to protected HTTP account import")
 	tenantKey := flags.String("tenant-key", "", "tenant key (srt_...) scoping this entry to one tenant on a multi-tenant server")
@@ -2056,179 +2048,6 @@ func (r srRunner) pushClaudeWebBalances(ctx context.Context, server srServerConf
 	}
 }
 
-func (r srRunner) serverInstall(ctx context.Context, store srServerStore, args []string) error {
-	command := r.serverCommand()
-	usage := fmt.Errorf("usage: %s install <name> [--version latest]", command)
-	if len(args) == 0 {
-		return usage
-	}
-	flags := flag.NewFlagSet(command+" install", flag.ContinueOnError)
-	flags.SetOutput(r.errOut)
-	version := flags.String("version", "latest", "Subrouter release version to install")
-	addr := flags.String("addr", "0.0.0.0:31415", "server listen address")
-	srSwitchInterval := "10m"
-	flags.StringVar(&srSwitchInterval, "sr-switch-interval", "10m", "sr auto-switch interval; 0 disables")
-	flags.StringVar(&srSwitchInterval, "cx-switch-interval", "10m", "compatibility alias for --sr-switch-interval")
-	extraArgs := flags.String("extra-args", "", "extra arguments appended to subrouter serve")
-	name, err := parseFlagsOneName(flags, args, usage)
-	if err != nil {
-		return err
-	}
-	server, ok, err := store.find(name)
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return fmt.Errorf("server %q not found", name)
-	}
-	hasGCPTarget := server.GCPInstance != "" && server.GCPZone != ""
-	if !hasGCPTarget && strings.TrimSpace(server.SSHHost) == "" {
-		return fmt.Errorf(
-			"server %s has no install target; add a GCP instance, or an SSH host for a self-managed machine: %s add %s --url %s --ssh-host <user@host>",
-			server.Name, command, server.Name, server.URL,
-		)
-	}
-	// Forward only the serve flags the operator passed. install-systemd keeps
-	// the host's existing address, interval and extra args for anything not
-	// passed; forwarding this command's defaults would silently rebind a
-	// reinstall or credential rotation to 0.0.0.0:31415.
-	var serveFlags []string
-	flags.Visit(func(f *flag.Flag) {
-		switch f.Name {
-		case "addr":
-			serveFlags = append(serveFlags, "--addr "+shellQuote(*addr))
-		case "sr-switch-interval", "cx-switch-interval":
-			serveFlags = append(serveFlags, "--sr-switch-interval "+shellQuote(srSwitchInterval))
-		case "extra-args":
-			serveFlags = append(serveFlags, "--extra-args "+shellQuote(*extraArgs))
-		}
-	})
-	if !hasGCPTarget && len(serveFlags) > 0 {
-		// The SSH path may land on install-launchd, which has no such flags;
-		// refuse rather than drop them silently.
-		return fmt.Errorf(
-			"--addr, --sr-switch-interval and --extra-args are not supported when installing %s over SSH; configure them on the host (install-systemd keeps the existing values)",
-			server.Name,
-		)
-	}
-	server, err = ensureServerControlTokens(store, server)
-	if err != nil {
-		return err
-	}
-	if !hasGCPTarget {
-		return r.installServerOverSSH(ctx, server, *version)
-	}
-	remoteCommand := strings.Join([]string{
-		"set -eu",
-		"admin_token=''",
-		"account_import_token=''",
-		"read -r admin_token",
-		"read -r account_import_token",
-		"curl -fsSL " + shellQuote(publicInstallScriptURL) + " | sudo env SUBROUTER_VERSION=" + shellQuote(*version) + " sh",
-		"printf '%s\\n%s\\n' \"$admin_token\" \"$account_import_token\" | sudo /usr/local/bin/sr install-systemd " + strings.Join(append(serveFlags, "--admin-token-stdin", "--account-import-token-stdin"), " "),
-		"i=0; until curl -fsS http://127.0.0.1:31415/_subrouter/health >/dev/null 2>&1; do i=$((i+1)); if [ \"$i\" -ge 30 ]; then exit 1; fi; sleep 1; done",
-		"/usr/local/bin/sr --help >/dev/null",
-	}, "\n")
-	sshArgs := []string{"compute", "ssh", server.GCPInstance, "--zone", server.GCPZone, "--tunnel-through-iap", "--command", remoteCommand}
-	if server.GCPProject != "" {
-		sshArgs = append(sshArgs, "--project", server.GCPProject)
-	}
-	stdin := strings.NewReader(server.AdminToken + "\n" + server.AccountImportToken + "\n")
-	if err := r.commandRunner().Run(ctx, "gcloud", sshArgs, stdin, r.out, r.errOut); err != nil {
-		return fmt.Errorf("install server: %w", err)
-	}
-	fmt.Fprintf(r.out, "Installed Subrouter server: %s\n", server.Name)
-	return nil
-}
-
-// installServerOverSSH provisions a self-managed host, such as a macOS worker
-// on a Tailscale network, over plain SSH. The GCP path owns creating a machine;
-// this path owns the part that has to happen repeatedly on a machine that
-// already exists, which is updating the binary and rotating the credentials the
-// server needs before it will accept `sr add`.
-//
-// Both tokens go over stdin so they never appear in remote process arguments.
-func (r srRunner) installServerOverSSH(ctx context.Context, server srServerConfig, version string) error {
-	remoteCommand := serverSSHInstallScript(version)
-	stdin := strings.NewReader(server.AdminToken + "\n" + server.AccountImportToken + "\n")
-	sshArgs := []string{"-o", "BatchMode=yes", server.SSHHost, remoteCommand}
-	if err := r.commandRunner().Run(ctx, "ssh", sshArgs, stdin, r.out, r.errOut); err != nil {
-		return fmt.Errorf("install server %s over ssh: %w", server.Name, err)
-	}
-	fmt.Fprintf(r.out, "Installed Subrouter server: %s\n", server.Name)
-	return nil
-}
-
-// serverSSHInstallScript reads both tokens from stdin, installs the release
-// binary, and hands the tokens to the platform installer without ever writing
-// them to a remote file or argument list.
-func serverSSHInstallScript(version string) string {
-	return strings.Join([]string{
-		"set -eu",
-		"admin_token=''",
-		"account_import_token=''",
-		"read -r admin_token",
-		"read -r account_import_token",
-		"curl -fsSL " + shellQuote(publicInstallScriptURL) + " | sudo env SUBROUTER_VERSION=" + shellQuote(version) + " sh",
-		"case \"$(uname -s)\" in",
-		"Darwin) installer=install-launchd ;;",
-		"*) installer=install-systemd ;;",
-		"esac",
-		"printf '%s\\n%s\\n' \"$admin_token\" \"$account_import_token\" | sudo /usr/local/bin/sr \"$installer\" --admin-token-stdin --account-import-token-stdin",
-		"i=0; until curl -fsS http://127.0.0.1:31415/_subrouter/health >/dev/null 2>&1; do i=$((i+1)); if [ \"$i\" -ge 30 ]; then exit 1; fi; sleep 1; done",
-		"/usr/local/bin/sr --help >/dev/null",
-	}, "\n")
-}
-
-func ensureServerControlTokens(store srServerStore, server srServerConfig) (srServerConfig, error) {
-	if strings.TrimSpace(server.AdminToken) != "" && strings.TrimSpace(server.AccountImportToken) != "" {
-		return server, nil
-	}
-	err := store.update(func(file *srServerFile) error {
-		serverIndex := -1
-		for i := range file.Servers {
-			if file.Servers[i].Name == server.Name {
-				serverIndex = i
-				server.AdminToken = file.Servers[i].AdminToken
-				server.AccountImportToken = file.Servers[i].AccountImportToken
-				break
-			}
-		}
-		if serverIndex < 0 {
-			return fmt.Errorf("server %q not found", server.Name)
-		}
-		if strings.TrimSpace(server.AdminToken) == "" {
-			token, err := generateServerControlToken()
-			if err != nil {
-				return fmt.Errorf("generate server control token: %w", err)
-			}
-			server.AdminToken = token
-			file.Servers[serverIndex].AdminToken = token
-		}
-		if strings.TrimSpace(server.AccountImportToken) == "" {
-			token, err := generateServerControlToken()
-			if err != nil {
-				return fmt.Errorf("generate account import token: %w", err)
-			}
-			server.AccountImportToken = token
-			file.Servers[serverIndex].AccountImportToken = token
-		}
-		return nil
-	})
-	if err != nil {
-		return server, err
-	}
-	return server, nil
-}
-
-func generateServerControlToken() (string, error) {
-	raw := make([]byte, 32)
-	if _, err := rand.Read(raw); err != nil {
-		return "", err
-	}
-	return base64.RawURLEncoding.EncodeToString(raw), nil
-}
-
 func (r srRunner) serverLogin(ctx context.Context, store srServerStore, args []string) error {
 	command := r.serverCommand()
 	usage := fmt.Errorf("usage: %s login <name> [--device-auth]", command)
@@ -2331,7 +2150,7 @@ func (r srRunner) serverSync(ctx context.Context, store srServerStore, args []st
 
 	fmt.Fprintln(r.out, r.serverHeading(server))
 	if !statusAvailable {
-		fmt.Fprintln(r.out, "Account status: unavailable on this server version; run sr server install "+server.Name+" to enable refresh-token checks.")
+		fmt.Fprintln(r.out, "Account status: unavailable on this server version; upgrade the server container to enable refresh-token checks.")
 	}
 	printEmailGroup(r.out, "Missing on server", missing)
 	printEmailGroup(r.out, "Already on server", present)

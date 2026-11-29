@@ -6,7 +6,6 @@ import (
 	"errors"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -14,7 +13,6 @@ import (
 	"time"
 
 	"oddparts.dev/subrouter/internal/accounts"
-	"oddparts.dev/subrouter/internal/buildversion"
 )
 
 // hostFakeHost plays the SSH host and launchctl for sr host tests.
@@ -145,13 +143,11 @@ func setupHostTest(t *testing.T, serverURL string) (srRunner, *hostFakeHost, *by
 		t.Fatal(err)
 	}
 	agents := filepath.Join(home, "Library", "LaunchAgents")
-	oldAgents, oldLogs, oldGOOS, oldInfo := hostLaunchAgentsDir, hostLogsDir, hostGOOS, hostBuildInfo
+	oldAgents, oldGOOS := hostLaunchAgentsDir, hostGOOS
 	hostLaunchAgentsDir = func() (string, error) { return agents, nil }
-	hostLogsDir = func() (string, error) { return filepath.Join(home, "Library", "Logs"), nil }
 	hostGOOS = "darwin"
-	hostBuildInfo = func() buildversion.Info { return buildversion.Info{Version: "v0.1.133", Commit: "abc1234"} }
 	t.Cleanup(func() {
-		hostLaunchAgentsDir, hostLogsDir, hostGOOS, hostBuildInfo = oldAgents, oldLogs, oldGOOS, oldInfo
+		hostLaunchAgentsDir, hostGOOS = oldAgents, oldGOOS
 	})
 	fake := &hostFakeHost{reachable: map[string]bool{}}
 	var out bytes.Buffer
@@ -165,106 +161,28 @@ func TestParseHostVisibility(t *testing.T) {
 	}
 }
 
-func TestHostAttachFallsBackToTunnelForLoopbackPool(t *testing.T) {
-	runner, fake, out, agents := setupHostTest(t, "http://127.0.0.1:31415")
-	if err := runner.run(context.Background(), []string{"host", "attach", "devbox"}); err != nil {
-		t.Fatalf("attach: %v\n%s", err, out)
-	}
-	plist, err := os.ReadFile(filepath.Join(agents, "ai.manaflow.subrouter.host.devbox.plist"))
-	if err != nil {
+func seedAttachedTunnel(t *testing.T, runner srRunner, fake *hostFakeHost, agents string) {
+	t.Helper()
+	label := "ai.manaflow.subrouter.host.devbox"
+	if err := os.MkdirAll(agents, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"<string>127.0.0.1:31415:127.0.0.1:31415</string>", "<string>devbox</string>", "<string>ControlPath=none</string>"} {
-		if !strings.Contains(string(plist), want) {
-			t.Fatalf("plist missing %s:\n%s", want, plist)
-		}
-	}
-	if fake.commands("launchctl", "bootstrap") != 1 {
-		t.Fatalf("expected one bootstrap, calls: %v", fake.calls)
-	}
-	scripts := strings.Join(fake.sshScripts(), "\n---\n")
-	if !strings.Contains(scripts, "kind='\"'\"'release'\"'\"'") || !strings.Contains(scripts, "v0.1.133") {
-		t.Fatalf("install did not match this machine's release:\n%s", scripts)
-	}
-	if !strings.Contains(scripts, "server") || !strings.Contains(scripts, "http://127.0.0.1:31415") {
-		t.Fatalf("host server entry not written:\n%s", scripts)
-	}
-	state, err := runner.hostStore().load()
-	if err != nil {
+	if err := os.WriteFile(filepath.Join(agents, label+".plist"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	h, ok := state.find("devbox")
-	if !ok || h.Route != hostRouteTunnel || h.Server != "pool-a" || h.URL != "http://127.0.0.1:31415" {
-		t.Fatalf("state = %+v", state)
+	file := attachedHostsFile{Hosts: []attachedHost{{
+		SSHHost: "devbox", Route: hostRouteTunnel, Server: "pool-a",
+		URL: "http://127.0.0.1:31415", TunnelLabel: label,
+	}}}
+	if err := runner.hostStore().save(file); err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "reverse tunnel") {
-		t.Fatalf("output does not say it is a tunnel:\n%s", out)
-	}
-
-	// A second attach keeps the running tunnel.
-	if err := runner.run(context.Background(), []string{"host", "attach", "devbox"}); err != nil {
-		t.Fatalf("re-attach: %v\n%s", err, out)
-	}
-	if fake.commands("launchctl", "bootstrap") != 1 || fake.commands("launchctl", "bootout") != 0 {
-		t.Fatalf("re-attach reloaded the tunnel: %v", fake.calls)
-	}
-}
-
-func TestHostAttachPrefersDirectRoute(t *testing.T) {
-	runner, fake, out, agents := setupHostTest(t, "http://127.0.0.1:31415")
-	fake.reachable["http://100.64.0.10:31415"] = true
-	err := runner.run(context.Background(), []string{"host", "attach", "devbox", "--url", "http://10.0.0.9:31415", "--url", "http://100.64.0.10:31415/v1"})
-	if err != nil {
-		t.Fatalf("attach: %v\n%s", err, out)
-	}
-	if fake.commands("launchctl", "") != 0 {
-		t.Fatalf("direct route touched launchd: %v", fake.calls)
-	}
-	if _, err := os.Stat(agents); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("direct route wrote a LaunchAgent")
-	}
-	h, _ := mustLoadHosts(t, runner).find("devbox")
-	if h.Route != hostRouteDirect || h.URL != "http://100.64.0.10:31415" {
-		t.Fatalf("host = %+v", h)
-	}
-}
-
-func TestHostAttachDirectOnlyFailsWithoutRoute(t *testing.T) {
-	runner, fake, _, _ := setupHostTest(t, "http://127.0.0.1:31415")
-	err := runner.run(context.Background(), []string{"host", "attach", "devbox", "--route", "direct"})
-	if err == nil || !strings.Contains(err.Error(), "--url") {
-		t.Fatalf("err = %v", err)
-	}
-	if fake.commands("launchctl", "") != 0 {
-		t.Fatalf("direct-only attach fell back to a tunnel")
-	}
-}
-
-func TestHostAttachRefusesBusyHostPort(t *testing.T) {
-	runner, fake, _, _ := setupHostTest(t, "http://127.0.0.1:31415")
-	fake.portBusy = true
-	err := runner.run(context.Background(), []string{"host", "attach", "devbox"})
-	if err == nil || !strings.Contains(err.Error(), "already answers") {
-		t.Fatalf("err = %v", err)
-	}
-	if fake.commands("launchctl", "bootstrap") != 0 {
-		t.Fatalf("started a tunnel over a busy port")
-	}
-}
-
-func TestHostAttachTunnelRefusesHTTPS(t *testing.T) {
-	runner, _, _, _ := setupHostTest(t, "https://pool.example.com")
-	err := runner.run(context.Background(), []string{"host", "attach", "devbox"})
-	if err == nil || !strings.Contains(err.Error(), "plain http") {
-		t.Fatalf("err = %v", err)
-	}
+	fake.loaded = true
 }
 
 func TestHostDetachStopsTunnelAndForgetsHost(t *testing.T) {
 	runner, fake, out, agents := setupHostTest(t, "http://127.0.0.1:31415")
-	if err := runner.run(context.Background(), []string{"host", "attach", "devbox"}); err != nil {
-		t.Fatalf("attach: %v\n%s", err, out)
-	}
+	seedAttachedTunnel(t, runner, fake, agents)
 	if err := runner.run(context.Background(), []string{"host", "detach", "devbox"}); err != nil {
 		t.Fatalf("detach: %v\n%s", err, out)
 	}
@@ -278,7 +196,11 @@ func TestHostDetachStopsTunnelAndForgetsHost(t *testing.T) {
 	if last := scripts[len(scripts)-1]; !strings.Contains(last, "remove") || !strings.Contains(last, "pool-a") {
 		t.Fatalf("detach did not remove the host entry: %s", last)
 	}
-	if hosts, _ := mustLoadHosts(t, runner).find("devbox"); hosts.SSHHost != "" {
+	state, err := runner.hostStore().load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := state.find("devbox"); ok {
 		t.Fatalf("host still recorded")
 	}
 	// Detaching again is a no-op.
@@ -288,10 +210,8 @@ func TestHostDetachStopsTunnelAndForgetsHost(t *testing.T) {
 }
 
 func TestHostStatusReportsRouteAndHealth(t *testing.T) {
-	runner, _, out, _ := setupHostTest(t, "http://127.0.0.1:31415")
-	if err := runner.run(context.Background(), []string{"host", "attach", "devbox"}); err != nil {
-		t.Fatalf("attach: %v\n%s", err, out)
-	}
+	runner, fake, out, agents := setupHostTest(t, "http://127.0.0.1:31415")
+	seedAttachedTunnel(t, runner, fake, agents)
 	out.Reset()
 	if err := runner.run(context.Background(), []string{"host", "status"}); err != nil {
 		t.Fatal(err)
@@ -299,158 +219,6 @@ func TestHostStatusReportsRouteAndHealth(t *testing.T) {
 	for _, want := range []string{"devbox: pool-a through this machine's tunnel", "tunnel:  running", "pool:    ok"} {
 		if !strings.Contains(out.String(), want) {
 			t.Fatalf("status missing %q:\n%s", want, out)
-		}
-	}
-}
-
-func TestHostAttachRejectsLocalStorage(t *testing.T) {
-	runner, _, _, _ := setupHostTest(t, "http://127.0.0.1:31415")
-	if err := os.WriteFile(os.Getenv("SUBROUTER_CLOUD_CONFIG"), []byte(`{"version":1,"credentialSource":"local"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	err := runner.run(context.Background(), []string{"host", "attach", "devbox"})
-	if err == nil || !strings.Contains(err.Error(), "local") {
-		t.Fatalf("err = %v", err)
-	}
-}
-
-func TestHostAttachRejectsOptionLikeHost(t *testing.T) {
-	runner, _, _, _ := setupHostTest(t, "http://127.0.0.1:31415")
-	for _, host := range []string{"-oProxyCommand=x", "a b", "x;y"} {
-		if err := runner.run(context.Background(), []string{"host", "attach", "--", host}); err == nil {
-			t.Fatalf("accepted host %q", host)
-		}
-	}
-}
-
-func mustLoadHosts(t *testing.T, runner srRunner) attachedHostsFile {
-	t.Helper()
-	file, err := runner.hostStore().load()
-	if err != nil {
-		t.Fatal(err)
-	}
-	return file
-}
-
-func TestHostInstallSpecFor(t *testing.T) {
-	release := buildversion.Info{Version: "v0.1.133", Commit: "0123abcd"}
-	mainBuild := buildversion.Info{Version: "main-a6cf5e87a63f", Commit: "a6cf5e87a63f"}
-	dirty := buildversion.Info{Version: "main-a6cf5e87a63f", Commit: "a6cf5e87a63f", Modified: true}
-	cases := []struct {
-		requested string
-		local     buildversion.Info
-		want      hostInstallSpec
-	}{
-		{"auto", release, hostInstallSpec{"release", "v0.1.133"}},
-		{"auto", mainBuild, hostInstallSpec{"auto-source", "a6cf5e87a63f"}},
-		{"auto", dirty, hostInstallSpec{"release", "latest"}},
-		{"latest", mainBuild, hostInstallSpec{"release", "latest"}},
-		{"0.1.130", mainBuild, hostInstallSpec{"release", "v0.1.130"}},
-		{"main", release, hostInstallSpec{"source", "main"}},
-	}
-	for _, tc := range cases {
-		got, err := hostInstallSpecFor(tc.requested, tc.local)
-		if err != nil || got != tc.want {
-			t.Fatalf("%s/%+v = %+v, %v; want %+v", tc.requested, tc.local, got, err, tc.want)
-		}
-	}
-	for _, bad := range []string{"$(id)", "a..b", "-x"} {
-		if _, err := hostInstallSpecFor(bad, release); err == nil {
-			t.Fatalf("accepted %q", bad)
-		}
-	}
-}
-
-func TestApprovalURLWatcherOpensOnceAcrossChunks(t *testing.T) {
-	var opened []string
-	var out bytes.Buffer
-	w := &approvalURLWatcher{out: &out, open: func(u string) { opened = append(opened, u) }}
-	for _, chunk := range []string{"Approve Subrouter", " at:\n  https://cmux.com/han", "dler/cli?code=x\n", "  https://other\n"} {
-		if _, err := io.WriteString(w, chunk); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if len(opened) != 1 || opened[0] != "https://cmux.com/handler/cli?code=x" {
-		t.Fatalf("opened = %v", opened)
-	}
-	if !strings.Contains(out.String(), "Approve Subrouter at:") {
-		t.Fatalf("output not passed through")
-	}
-}
-
-// The install script runs on the host; exercise it with sh against stub curl
-// and go so a re-run is proven to be a no-op.
-func TestHostInstallScriptIsIdempotent(t *testing.T) {
-	if _, err := exec.LookPath("sh"); err != nil {
-		t.Skip("no sh")
-	}
-	home := t.TempDir()
-	stubs := t.TempDir()
-	log := filepath.Join(stubs, "calls.log")
-	curl := `#!/bin/sh
-echo "curl $*" >> ` + shellQuote(log) + `
-case "$*" in
-  *url_effective*) printf 'https://github.com/manaflow-ai/subrouter/releases/tag/v0.1.133' ;;
-  *install.sh*) printf '%s\n' 'mkdir -p "$SUBROUTER_INSTALL_DIR"; printf x > "$SUBROUTER_INSTALL_DIR/subrouter"; chmod +x "$SUBROUTER_INSTALL_DIR/subrouter"; echo "installed $SUBROUTER_VERSION"' ;;
-esac
-`
-	goStub := `#!/bin/sh
-echo "go $*" >> ` + shellQuote(log) + `
-mkdir -p "$GOBIN"; printf x > "$GOBIN/subrouter"; chmod +x "$GOBIN/subrouter"
-`
-	for name, body := range map[string]string{"curl": curl, "go": goStub} {
-		if err := os.WriteFile(filepath.Join(stubs, name), []byte(body), 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	run := func(spec hostInstallSpec) string {
-		t.Helper()
-		cmd := exec.Command("sh", "-c", hostInstallScript(spec))
-		cmd.Env = []string{"HOME=" + home, "PATH=" + stubs + ":/usr/bin:/bin"}
-		output, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("install %v: %v\n%s", spec, err, output)
-		}
-		return string(output)
-	}
-	calls := func() string { b, _ := os.ReadFile(log); return string(b) }
-
-	if got := run(hostInstallSpec{"release", "latest"}); !strings.Contains(got, "installed 0.1.133") {
-		t.Fatalf("first install: %s", got)
-	}
-	if got := run(hostInstallSpec{"release", "latest"}); !strings.Contains(got, "already installed") {
-		t.Fatalf("second install: %s", got)
-	}
-	if n := strings.Count(calls(), "install.sh"); n != 1 {
-		t.Fatalf("install.sh fetched %d times:\n%s", n, calls())
-	}
-
-	run(hostInstallSpec{"auto-source", "a6cf5e87a63f"})
-	if got := run(hostInstallSpec{"auto-source", "a6cf5e87a63f"}); !strings.Contains(got, "already installed") {
-		t.Fatalf("second source install: %s", got)
-	}
-	if n := strings.Count(calls(), "go install "+hostModulePath+"@a6cf5e87a63f"); n != 1 {
-		t.Fatalf("go install ran %d times:\n%s", n, calls())
-	}
-	if target, err := os.Readlink(filepath.Join(home, ".local", "bin", "sr")); err != nil || target != "subrouter" {
-		t.Fatalf("sr alias = %q, %v", target, err)
-	}
-}
-
-func TestHostAttachRecordsRouteOnHost(t *testing.T) {
-	runner, fake, out, _ := setupHostTest(t, "http://127.0.0.1:31415")
-	if err := runner.run(context.Background(), []string{"host", "attach", "devbox"}); err != nil {
-		t.Fatalf("attach: %v\n%s", err, out)
-	}
-	var marker string
-	for i, c := range fake.calls {
-		if c[0] == "ssh" && strings.Contains(c[len(c)-1], hostAttachMarkerFile) {
-			marker = fake.stdins[i]
-		}
-	}
-	for _, want := range []string{`"route":"tunnel"`, `"pool":"pool-a"`, `"url":"http://127.0.0.1:31415"`, `"via":"`} {
-		if !strings.Contains(marker, want) {
-			t.Fatalf("marker missing %s: %q", want, marker)
 		}
 	}
 }

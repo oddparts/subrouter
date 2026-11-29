@@ -96,6 +96,6 @@
 
 - [ ] Build and exercise the fork in an isolated local container with fixture accounts.
 - [ ] Update and syntax-check the Ansible role.
-- [ ] Deploy only the Subrouter role to the gateway host and verify idempotence.
+- [ ] Deploy only the Subrouter role to host.example.test and verify idempotence.
 - [ ] Verify health, all nine enrolled accounts, CLI list policy, reversible disable/enable, reversible priority selection, disposable-account removal, dashboard columns, Claude, and Codex proxy traffic.
 - [ ] Push the Ansible change and monitor CI to terminal success.

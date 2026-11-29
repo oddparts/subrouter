@@ -19,10 +19,8 @@ func cmuxCalls(fake *hostFakeHost, verb string) [][]string {
 }
 
 func TestHostWatchLabelsMatchingCmuxWorkspaces(t *testing.T) {
-	runner, fake, out, _ := setupHostTest(t, "http://127.0.0.1:31415")
-	if err := runner.run(context.Background(), []string{"host", "attach", "devbox"}); err != nil {
-		t.Fatalf("attach: %v\n%s", err, out)
-	}
+	runner, fake, out, agents := setupHostTest(t, "http://127.0.0.1:31415")
+	seedAttachedTunnel(t, runner, fake, agents)
 	old := hostInCmux
 	hostInCmux = func() bool { return true }
 	t.Cleanup(func() { hostInCmux = old })

@@ -11,34 +11,17 @@ Use this checklist before putting a shared Subrouter on a tailnet or a public-fa
 - Set a distinct `SUBROUTER_ACCOUNT_IMPORT_TOKEN` for account onboarding. It authorizes only `GET` and `POST /_subrouter/account-import`; it cannot read admin APIs or proxy traffic.
 - Credential transfer uses authenticated HTTP `GET` and `POST`, never SSH, SCP, or gcloud.
 
-## Linux install
+## Server deployment
 
-```bash
-ADMIN_TOKEN="$(openssl rand -hex 32)"
-IMPORT_TOKEN="$(openssl rand -hex 32)"
-sudo sr install-systemd \
-  --addr 0.0.0.0:31415 \
-  --admin-token "$ADMIN_TOKEN" \
-  --account-import-token "$IMPORT_TOKEN"
-```
-
-Store the same token in local server config for CLI management:
-
-```bash
-sr server add team \
-  --url http://100.64.0.1:31415 \
-  --admin-token "$ADMIN_TOKEN" \
-  --account-import-token "$IMPORT_TOKEN" \
-  --default
-```
-
-`install-systemd` preserves existing admin and account-import tokens when their flags are omitted. `/etc/default/subrouter` is written with mode `0600`.
+Ansible deploys the runtime container by digest. Store its credentials in
+the Ansible role's private configuration and register the deployed URL with
+`subrouter server add`.
 
 ## Codex account host claims
 
 OAuth refresh tokens are single use. If the same account state is copied to a second live server, both hosts redeem the same token and the account is burned with `refresh_token_reused` until someone signs in again.
 
-To guard against that, give each server a stable, unique name in `/etc/default/subrouter` and restart:
+To guard against that, give each server a stable, unique name in the container environment:
 
 ```bash
 SUBROUTER_HOST_ID=team-east-1
@@ -91,8 +74,6 @@ Current production-safe behavior:
 - On macOS, `subrouter supervise` owns the stable client listener and starts workers on inherited private sockets. Give it an explicit `--local-data-socket` beneath a current-user-owned mode-0700 directory. The v2 binding pins that mode-0600 socket's kernel identity, and every new connection mutually proves the selected store before credential-bearing traffic can use it. Public TCP and Tailscale Serve are never accepted as the v2 credential channel. A v1/direct daemon retains its legacy loopback attestation only for rolling compatibility. `POST /_subrouter/upgrade` starts and health-checks the replacement worker, routes new connections to it, and keeps every existing connection pinned to the old worker until it closes.
 - The supervisor binary is installed separately and is not replaced by routine worker updates.
 - SIGTERM/SIGINT closes the supervisor listener, waits up to `--drain-timeout` (default `10m`) for accepted connections, then stops its workers.
-
-The macOS updater and one-time LaunchDaemon migration scripts live in `deploy/macos/`. Run the migration without `--activate` first to prepare and validate the supervised plist. Activation is the last upgrade that replaces the public listener; later worker upgrades do not restart the supervisor.
 
 ## Launch checks
 

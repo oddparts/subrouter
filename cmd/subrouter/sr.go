@@ -204,7 +204,6 @@ Running agents:
   sr kimi proxy [args]  Explicit launcher alias for sr kimi
   sr qwen proxy [args]  Explicit launcher alias for sr qwen
 
-  sr host attach <ssh-host>
                         Make another machine of yours use this pool (installs sr there)
   sr host status [<ssh-host>]
   sr host watch         Live pool health for attached hosts; in a cmux Dock pane it also labels their workspaces
@@ -214,7 +213,6 @@ Running agents:
   sr server add <name> --url <url> [--default]
   sr server use <name|local> [--no-codex-config]
   sr server rename <old> <new>
-  sr server install <name>
   sr server login <name> [--device-auth]
   sr server sync <name> [--device-auth] [--yes]
 

@@ -19,7 +19,7 @@ import (
 // Automatic client updates.
 //
 // Teammates kept running whatever sr they first installed: nothing updated
-// a laptop client except a macOS LaunchAgent piping install.sh from main.
+// a laptop client except a legacy macOS LaunchAgent.
 // `sr update --auto` is the same verified update as `sr update --yes`
 // (release resolved from GitHub, SHA256SUMS checked, staged binary's version
 // checked, backup kept, atomic rename, health verified, automatic restore),

@@ -1,0 +1,23 @@
+version: 2
+project_name: subrouter
+snapshot:
+  version_template: '{{ incpatch .Version }}-dev'
+builds:
+  - main: ./cmd/subrouter
+    binary: subrouter
+    env: [CGO_ENABLED=0]
+    goos: [darwin, linux]
+    goarch: [amd64, arm64]
+    flags: [-trimpath, -buildvcs=true]
+    ldflags:
+      - -s -w -X github.com/manaflow-ai/subrouter/internal/buildversion.version={{ .Version }}
+    mod_timestamp: '{{ .CommitTimestamp }}'
+archives:
+  - formats: [binary]
+    name_template: '{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}'
+checksum:
+  name_template: SHA256SUMS
+release:
+  disable: true
+changelog:
+  use: git

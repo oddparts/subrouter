@@ -10,7 +10,7 @@ builds:
     goarch: [amd64, arm64]
     flags: [-trimpath, -buildvcs=true]
     ldflags:
-      - -s -w -X oddparts.dev/subrouter/internal/buildversion.version={{ .Version }}
+      - -s -w -X oddparts.dev/subrouter/internal/buildversion.version={{ .Version }} -X oddparts.dev/subrouter/internal/buildversion.mainline={{ if .IsSnapshot }}local-build{{ else }}origin/oddparts-fork{{ end }} -X main.defaultReleaseRepository={{ with index .Env "SUBROUTER_RELEASE_URL" }}{{ . }}{{ else }}https://github.com/oddparts/subrouter{{ end }}
     mod_timestamp: '{{ .CommitTimestamp }}'
 archives:
   - formats: [binary]
@@ -18,6 +18,10 @@ archives:
 checksum:
   name_template: SHA256SUMS
 release:
-  disable: true
+  prerelease: auto
+  replace_existing_artifacts: false
+  include_meta: true
+gitea_urls:
+  api: '{{ with index .Env "GITEA_API_URL" }}{{ . }}{{ else }}https://gitea.com/api/v1{{ end }}'
 changelog:
   use: git

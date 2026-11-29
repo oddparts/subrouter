@@ -1,0 +1,38 @@
+name: Release
+
+on:
+  push:
+    tags: ['v[0-9]*']
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    if: (github.server_url == 'https://github.com' && github.repository == 'oddparts/subrouter') || (github.server_url != 'https://github.com' && vars.SUBROUTER_RELEASE_IMAGE != '')
+    runs-on: ${{ github.server_url == 'https://github.com' && 'ubuntu-latest' || vars.SUBROUTER_RUNNER || 'ubuntu-latest' }}
+    container:
+      image: docker.io/library/node:24-trixie@sha256:770709aad57b8fdddbad76e76ce88139b9f8411eff7339bb0d923558498550b4
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/setup-build
+      - uses: docker/login-action@d0b8297dd55199249f38268efae35fcb03f75aab
+        if: github.server_url != 'https://github.com'
+        with:
+          registry: ${{ vars.SUBROUTER_REGISTRY }}
+          username: ${{ secrets.REGISTRY_USER }}
+          password: ${{ secrets.REGISTRY_TOKEN }}
+      - run: make release
+        env:
+          GITHUB_TOKEN: ${{ github.server_url == 'https://github.com' && github.token || '' }}
+          GITEA_TOKEN: ${{ github.server_url != 'https://github.com' && github.token || '' }}
+          GITEA_API_URL: ${{ github.api_url }}
+          SUBROUTER_RELEASE_URL: ${{ github.server_url }}/${{ github.repository }}
+          RELEASE_IMAGE: ${{ github.server_url != 'https://github.com' && vars.SUBROUTER_RELEASE_IMAGE || '' }}

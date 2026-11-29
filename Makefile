@@ -6,7 +6,7 @@ IMAGE_PLATFORM ?= linux/$(shell go env GOARCH)
 GO_TEST ?= go test
 export CGO_ENABLED := 0
 
-.PHONY: build install test check snapshot artifacts image image-check run accounts mock-upstream
+.PHONY: build install test check snapshot artifacts image image-check release run accounts mock-upstream
 
 build:
 	$(GORELEASER) build --snapshot --single-target --output bin/subrouter
@@ -35,7 +35,9 @@ artifacts:
 	cd dist/assets && sha256sum -c SHA256SUMS
 
 image:
-	docker build --platform "$(IMAGE_PLATFORM)" -t "$(IMAGE)" .
+	docker build --platform "$(IMAGE_PLATFORM)" -t "$(IMAGE)" \
+	  --build-arg SUBROUTER_BUILD_VERSION --build-arg SUBROUTER_BUILD_COMMIT \
+	  --build-arg SUBROUTER_BUILD_DATE --build-arg SUBROUTER_BUILD_MAINLINE .
 
 image-check: image
 	@set -eu; \
@@ -51,6 +53,41 @@ image-check: image
 	    sleep 1; \
 	  done; \
 	  docker logs "$$container"; exit 1
+
+release:
+	git merge-base --is-ancestor HEAD origin/oddparts-fork
+ifeq ($(strip $(RELEASE_IMAGE)),)
+	$(GORELEASER) release --clean
+else
+	@$(MAKE) release-forgejo
+endif
+
+.PHONY: release-forgejo
+release-forgejo:
+	@set -eu; \
+	  api="$$GITHUB_SERVER_URL/api/v1/repos/$$GITHUB_REPOSITORY/releases"; \
+	  auth=$$(mktemp); response=$$(mktemp); \
+	  trap 'rm -f "$$auth" "$$response"' EXIT; \
+	  test -n "$$GITEA_TOKEN"; printf 'Authorization: token %s\n' "$$GITEA_TOKEN" > "$$auth"; \
+	  code=$$(curl -sS --max-time 30 --header "@$$auth" -o "$$response" -w '%{http_code}' "$$api/tags/$$GITHUB_REF_NAME"); \
+	  case "$$code" in \
+	    404) ;; \
+	    200) jq -e --arg commit "$$(git rev-parse HEAD)" '.draft and .target_commitish == $$commit' "$$response" >/dev/null ;; \
+	    *) printf 'Release lookup failed with HTTP %s\n' "$$code" >&2; exit 1 ;; \
+	  esac; \
+	  $(GORELEASER) release --clean --draft; \
+	  commit=$$(git rev-parse HEAD); \
+  build_date=$$(git show -s --format=%cI HEAD); \
+  SUBROUTER_BUILD_VERSION="$${GITHUB_REF_NAME#v}" SUBROUTER_BUILD_COMMIT="$$commit" \
+    SUBROUTER_BUILD_DATE="$$build_date" SUBROUTER_BUILD_MAINLINE=origin/oddparts-fork \
+    $(MAKE) artifacts image-check IMAGE="$(RELEASE_IMAGE):$$GITHUB_REF_NAME"; \
+	  docker push "$(RELEASE_IMAGE):$$GITHUB_REF_NAME"; \
+	  digest=$$(docker inspect "$(RELEASE_IMAGE):$$GITHUB_REF_NAME" | jq -er --arg image "$(RELEASE_IMAGE)@" '.[0].RepoDigests[] | select(startswith($$image))'); \
+	  curl -fsS --max-time 30 --header "@$$auth" "$$api/tags/$$GITHUB_REF_NAME" > "$$response"; \
+	  id=$$(jq -er --arg commit "$$(git rev-parse HEAD)" 'select(.draft and .target_commitish == $$commit).id' "$$response"); \
+	  jq --arg digest "$$digest" '{draft: false, body: (.body + "\n\nContainer: " + $$digest)}' "$$response" | \
+	    curl -fsS --max-time 30 -X PATCH --header "@$$auth" --header 'Content-Type: application/json' --data-binary @- "$$api/$$id" >/dev/null; \
+	  printf '%s\n' "$$digest"
 
 run:
 	go run ./cmd/subrouter serve

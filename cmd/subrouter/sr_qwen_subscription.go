@@ -9,9 +9,9 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/manaflow-ai/subrouter/internal/accounts"
-	"github.com/manaflow-ai/subrouter/internal/agents/qwensubscription"
-	"github.com/manaflow-ai/subrouter/internal/proxy"
+	"oddparts.dev/subrouter/internal/accounts"
+	"oddparts.dev/subrouter/internal/agents/qwensubscription"
+	"oddparts.dev/subrouter/internal/proxy"
 )
 
 const qwenSubscriptionHelp = `Qwen.ai Plus/Pro subscriptions:

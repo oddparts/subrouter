@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/manaflow-ai/subrouter/internal/accounts"
+	"oddparts.dev/subrouter/internal/accounts"
 )
 
 func demandSnapshot(t *testing.T, control *admissionControl, queued int) admissionKeySnapshot {

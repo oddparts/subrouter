@@ -5,7 +5,7 @@ import (
 	"math"
 	"testing"
 
-	"github.com/manaflow-ai/subrouter/account"
+	"oddparts.dev/subrouter/account"
 )
 
 // This simulation reproduces the production shape behind the 2026-08-18

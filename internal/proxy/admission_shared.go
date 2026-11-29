@@ -13,7 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/manaflow-ai/subrouter/internal/fsutil"
+	"oddparts.dev/subrouter/internal/fsutil"
 )
 
 const sharedAdmissionEnv = "SUBROUTER_ADMISSION_DIR"

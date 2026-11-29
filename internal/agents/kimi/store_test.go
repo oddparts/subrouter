@@ -18,8 +18,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/manaflow-ai/subrouter/account"
-	"github.com/manaflow-ai/subrouter/internal/oauthdevice"
+	"oddparts.dev/subrouter/account"
+	"oddparts.dev/subrouter/internal/oauthdevice"
 )
 
 var reference = time.Date(2026, 8, 19, 12, 0, 0, 0, time.UTC)

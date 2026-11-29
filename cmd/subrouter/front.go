@@ -17,8 +17,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/manaflow-ai/subrouter/internal/buildversion"
-	frontproxy "github.com/manaflow-ai/subrouter/internal/front"
+	"oddparts.dev/subrouter/internal/buildversion"
+	frontproxy "oddparts.dev/subrouter/internal/front"
 )
 
 const maxFrontSwitchBodyBytes = 4 << 10

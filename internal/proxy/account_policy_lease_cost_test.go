@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	"github.com/manaflow-ai/subrouter/internal/accounts"
+	"oddparts.dev/subrouter/internal/accounts"
 )
 
 func TestAccountPolicyClaudeLeasePreservesSubscriptionCostOrder(t *testing.T) {

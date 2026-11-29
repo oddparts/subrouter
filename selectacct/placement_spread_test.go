@@ -4,7 +4,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/manaflow-ai/subrouter/account"
+	"oddparts.dev/subrouter/account"
 )
 
 // The live Codex pool shape as reported by the usage endpoint on

@@ -13,9 +13,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/manaflow-ai/subrouter/internal/accounts"
-	agentclaude "github.com/manaflow-ai/subrouter/internal/agents/claude"
-	"github.com/manaflow-ai/subrouter/internal/broker"
+	"oddparts.dev/subrouter/internal/accounts"
+	agentclaude "oddparts.dev/subrouter/internal/agents/claude"
+	"oddparts.dev/subrouter/internal/broker"
 )
 
 func saveReadyCloudConfig(t *testing.T) {

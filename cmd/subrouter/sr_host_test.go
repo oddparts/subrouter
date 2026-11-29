@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/manaflow-ai/subrouter/internal/accounts"
-	"github.com/manaflow-ai/subrouter/internal/buildversion"
+	"oddparts.dev/subrouter/internal/accounts"
+	"oddparts.dev/subrouter/internal/buildversion"
 )
 
 // hostFakeHost plays the SSH host and launchctl for sr host tests.
@@ -429,7 +429,7 @@ mkdir -p "$GOBIN"; printf x > "$GOBIN/subrouter"; chmod +x "$GOBIN/subrouter"
 	if got := run(hostInstallSpec{"auto-source", "a6cf5e87a63f"}); !strings.Contains(got, "already installed") {
 		t.Fatalf("second source install: %s", got)
 	}
-	if n := strings.Count(calls(), "go install github.com/manaflow-ai/subrouter/cmd/subrouter@a6cf5e87a63f"); n != 1 {
+	if n := strings.Count(calls(), "go install "+hostModulePath+"@a6cf5e87a63f"); n != 1 {
 		t.Fatalf("go install ran %d times:\n%s", n, calls())
 	}
 	if target, err := os.Readlink(filepath.Join(home, ".local", "bin", "sr")); err != nil || target != "subrouter" {

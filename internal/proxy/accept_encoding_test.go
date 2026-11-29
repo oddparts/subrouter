@@ -15,9 +15,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/manaflow-ai/subrouter/internal/accounts"
-	"github.com/manaflow-ai/subrouter/selectacct"
-	"github.com/manaflow-ai/subrouter/session"
+	"oddparts.dev/subrouter/internal/accounts"
+	"oddparts.dev/subrouter/selectacct"
+	"oddparts.dev/subrouter/session"
 )
 
 // Claude Code sends this Accept-Encoding; api.anthropic.com answers br to it.

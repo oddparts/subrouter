@@ -12,9 +12,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/manaflow-ai/subrouter/internal/accounts"
-	"github.com/manaflow-ai/subrouter/internal/tenant"
-	"github.com/manaflow-ai/subrouter/selectacct"
+	"oddparts.dev/subrouter/internal/accounts"
+	"oddparts.dev/subrouter/internal/tenant"
+	"oddparts.dev/subrouter/selectacct"
 )
 
 func TestAccountLifecyclePatchPreservesClearsAndNormalizesDates(t *testing.T) {

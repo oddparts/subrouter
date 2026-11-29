@@ -13,10 +13,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/manaflow-ai/subrouter/internal/accounts"
-	"github.com/manaflow-ai/subrouter/internal/tenant"
-	"github.com/manaflow-ai/subrouter/selectacct"
-	"github.com/manaflow-ai/subrouter/session"
+	"oddparts.dev/subrouter/internal/accounts"
+	"oddparts.dev/subrouter/internal/tenant"
+	"oddparts.dev/subrouter/selectacct"
+	"oddparts.dev/subrouter/session"
 )
 
 func tenantLeaseReservationDebits(server *Server) int {

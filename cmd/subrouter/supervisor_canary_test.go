@@ -15,8 +15,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/manaflow-ai/subrouter/internal/front"
-	"github.com/manaflow-ai/subrouter/session"
+	"oddparts.dev/subrouter/internal/front"
+	"oddparts.dev/subrouter/session"
 )
 
 type canaryTestHost struct {

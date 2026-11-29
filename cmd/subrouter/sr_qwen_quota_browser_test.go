@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/manaflow-ai/subrouter/internal/agents/qwensubscription"
+	"oddparts.dev/subrouter/internal/agents/qwensubscription"
 )
 
 func TestQwenQuotaBrowserCookieCaptureUsesReadOnlySQLite(t *testing.T) {

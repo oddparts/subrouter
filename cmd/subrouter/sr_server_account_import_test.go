@@ -15,9 +15,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/manaflow-ai/subrouter/internal/accounts"
-	agentantigravity "github.com/manaflow-ai/subrouter/internal/agents/antigravity"
-	agentkimi "github.com/manaflow-ai/subrouter/internal/agents/kimi"
+	"oddparts.dev/subrouter/internal/accounts"
+	agentantigravity "oddparts.dev/subrouter/internal/agents/antigravity"
+	agentkimi "oddparts.dev/subrouter/internal/agents/kimi"
 )
 
 func TestServerAccountImportNeverFollowsRedirects(t *testing.T) {

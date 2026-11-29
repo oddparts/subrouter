@@ -25,8 +25,8 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/manaflow-ai/subrouter/internal/accounts"
-	"github.com/manaflow-ai/subrouter/internal/broker"
+	"oddparts.dev/subrouter/internal/accounts"
+	"oddparts.dev/subrouter/internal/broker"
 )
 
 const (

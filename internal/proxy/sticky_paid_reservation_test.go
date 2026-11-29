@@ -7,8 +7,8 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/manaflow-ai/subrouter/internal/accounts"
-	"github.com/manaflow-ai/subrouter/selectacct"
+	"oddparts.dev/subrouter/internal/accounts"
+	"oddparts.dev/subrouter/selectacct"
 )
 
 type placementReservationObserver func(slog.Record)

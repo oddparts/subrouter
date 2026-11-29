@@ -15,8 +15,8 @@ import (
 
 	"github.com/gorilla/websocket"
 
-	"github.com/manaflow-ai/subrouter/internal/accounts"
-	"github.com/manaflow-ai/subrouter/selectacct"
+	"oddparts.dev/subrouter/internal/accounts"
+	"oddparts.dev/subrouter/selectacct"
 )
 
 // The diagnostic endpoint exposes the same persistent holdout verdict that

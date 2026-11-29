@@ -7,7 +7,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/manaflow-ai/subrouter/internal/accounts"
+	"oddparts.dev/subrouter/internal/accounts"
 )
 
 // OpenAICompatibleProvider declares an OpenAI-compatible endpoint that this

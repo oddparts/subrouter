@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/manaflow-ai/subrouter/internal/accounts"
+	"oddparts.dev/subrouter/internal/accounts"
 )
 
 // useTempSystemdEtc points the systemd installer and controller at a scratch

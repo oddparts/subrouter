@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	frontproxy "github.com/manaflow-ai/subrouter/internal/front"
+	frontproxy "oddparts.dev/subrouter/internal/front"
 )
 
 // closeSignalListener reports when the front under test closes its public

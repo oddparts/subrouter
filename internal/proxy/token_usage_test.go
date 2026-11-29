@@ -16,10 +16,10 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
-	"github.com/manaflow-ai/subrouter/internal/accounts"
-	"github.com/manaflow-ai/subrouter/internal/tailnet"
-	"github.com/manaflow-ai/subrouter/selectacct"
-	"github.com/manaflow-ai/subrouter/session"
+	"oddparts.dev/subrouter/internal/accounts"
+	"oddparts.dev/subrouter/internal/tailnet"
+	"oddparts.dev/subrouter/selectacct"
+	"oddparts.dev/subrouter/session"
 )
 
 func scanTokenUsage(contentType, body string, chunk int) (tokenUsage, string, bool) {

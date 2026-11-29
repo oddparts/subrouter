@@ -17,11 +17,11 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/manaflow-ai/subrouter/account"
-	"github.com/manaflow-ai/subrouter/internal/accounts"
-	"github.com/manaflow-ai/subrouter/internal/fsutil"
-	"github.com/manaflow-ai/subrouter/internal/oauthdevice"
-	"github.com/manaflow-ai/subrouter/internal/storepath"
+	"oddparts.dev/subrouter/account"
+	"oddparts.dev/subrouter/internal/accounts"
+	"oddparts.dev/subrouter/internal/fsutil"
+	"oddparts.dev/subrouter/internal/oauthdevice"
+	"oddparts.dev/subrouter/internal/storepath"
 )
 
 const DefaultUpstream = "https://api.qwen.ai/compatible-mode/v1"

@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/manaflow-ai/subrouter/internal/proxy"
+	"oddparts.dev/subrouter/internal/proxy"
 )
 
 // codexEgressConfigFromEnvironment reads SUBROUTER_CODEX_EGRESS_PROXIES, a

@@ -23,10 +23,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/manaflow-ai/subrouter/internal/accounts"
-	"github.com/manaflow-ai/subrouter/internal/buildversion"
-	"github.com/manaflow-ai/subrouter/internal/front"
-	"github.com/manaflow-ai/subrouter/internal/proxy"
+	"oddparts.dev/subrouter/internal/accounts"
+	"oddparts.dev/subrouter/internal/buildversion"
+	"oddparts.dev/subrouter/internal/front"
+	"oddparts.dev/subrouter/internal/proxy"
 )
 
 func privateSocketTempRoot(t *testing.T) string {

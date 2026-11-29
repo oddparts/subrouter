@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/manaflow-ai/subrouter/internal/proxy"
+	"oddparts.dev/subrouter/internal/proxy"
 )
 
 func withSRClientName(t *testing.T, name string) {

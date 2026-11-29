@@ -9,8 +9,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/manaflow-ai/subrouter/internal/accounts"
-	"github.com/manaflow-ai/subrouter/selectacct"
+	"oddparts.dev/subrouter/internal/accounts"
+	"oddparts.dev/subrouter/selectacct"
 )
 
 // Live Codex capacity visibility. /_subrouter/codex-capacity is admin-only

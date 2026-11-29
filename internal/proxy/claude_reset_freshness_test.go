@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/manaflow-ai/subrouter/internal/accounts"
+	"oddparts.dev/subrouter/internal/accounts"
 )
 
 func claudeResetFreshnessRef(t *testing.T, calls *atomic.Int32) (*AccountRef, accounts.Account) {

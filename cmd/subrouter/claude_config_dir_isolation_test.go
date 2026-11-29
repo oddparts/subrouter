@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/manaflow-ai/subrouter/internal/agents/claude"
+	"oddparts.dev/subrouter/internal/agents/claude"
 )
 
 func isolateCallerClaudeConfig(t *testing.T) string {

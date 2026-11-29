@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/manaflow-ai/subrouter/account"
+	"oddparts.dev/subrouter/account"
 )
 
 const (

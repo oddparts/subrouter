@@ -3,7 +3,7 @@ package selectacct
 import (
 	"testing"
 
-	"github.com/manaflow-ai/subrouter/account"
+	"oddparts.dev/subrouter/account"
 )
 
 func claudeAccounts(ids ...string) []account.Account {

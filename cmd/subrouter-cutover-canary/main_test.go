@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/manaflow-ai/subrouter/internal/cutovercanary"
+	"oddparts.dev/subrouter/internal/cutovercanary"
 )
 
 func TestPeerProbeSubcommandPrintsBoundedContract(t *testing.T) {

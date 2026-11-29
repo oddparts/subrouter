@@ -3,9 +3,9 @@ package proxy
 import (
 	"time"
 
-	"github.com/manaflow-ai/subrouter/account"
-	"github.com/manaflow-ai/subrouter/selectacct"
-	"github.com/manaflow-ai/subrouter/session"
+	"oddparts.dev/subrouter/account"
+	"oddparts.dev/subrouter/selectacct"
+	"oddparts.dev/subrouter/session"
 )
 
 // SchedulerSessionCounts returns persistent assignments keyed the same way as

@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/manaflow-ai/subrouter/internal/buildversion"
+	"oddparts.dev/subrouter/internal/buildversion"
 )
 
 func versionHealthServer(t *testing.T, version string) *httptest.Server {

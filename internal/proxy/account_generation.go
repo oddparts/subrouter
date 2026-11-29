@@ -13,10 +13,10 @@ import (
 	"runtime"
 	"strings"
 
-	"github.com/manaflow-ai/subrouter/internal/accounts"
-	agentclaude "github.com/manaflow-ai/subrouter/internal/agents/claude"
-	agentqwen "github.com/manaflow-ai/subrouter/internal/agents/qwen"
-	"github.com/manaflow-ai/subrouter/session"
+	"oddparts.dev/subrouter/internal/accounts"
+	agentclaude "oddparts.dev/subrouter/internal/agents/claude"
+	agentqwen "oddparts.dev/subrouter/internal/agents/qwen"
+	"oddparts.dev/subrouter/session"
 )
 
 const accountDiskGenerationFile = ".account-generation"

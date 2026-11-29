@@ -15,8 +15,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/manaflow-ai/subrouter/internal/transcript"
-	"github.com/manaflow-ai/subrouter/session"
+	"oddparts.dev/subrouter/internal/transcript"
+	"oddparts.dev/subrouter/session"
 )
 
 // transcriptProcessToken makes request and stream ids unique across worker

@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/manaflow-ai/subrouter/internal/tenant"
+	"oddparts.dev/subrouter/internal/tenant"
 )
 
 func TestTenantProxyUsesTenantKeyWithProtectedDefaultPool(t *testing.T) {

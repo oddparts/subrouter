@@ -10,8 +10,8 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"github.com/manaflow-ai/subrouter/internal/proxy"
-	"github.com/manaflow-ai/subrouter/selectacct"
+	"oddparts.dev/subrouter/internal/proxy"
+	"oddparts.dev/subrouter/selectacct"
 )
 
 // placementStatusLines renders the daemon's placement counters as a compact

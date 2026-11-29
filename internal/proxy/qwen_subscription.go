@@ -3,7 +3,7 @@ package proxy
 import (
 	"net/http"
 
-	"github.com/manaflow-ai/subrouter/internal/accounts"
+	"oddparts.dev/subrouter/internal/accounts"
 )
 
 // Catalog reads and pinned inference bypass account failover. Repair only their

@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/manaflow-ai/subrouter/internal/buildversion"
+	"oddparts.dev/subrouter/internal/buildversion"
 )
 
 // doctorTeamPlistGlob finds team LaunchDaemons; tests point it at a temp dir.

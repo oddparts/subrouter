@@ -12,7 +12,7 @@ import (
 
 	"golang.org/x/term"
 
-	"github.com/manaflow-ai/subrouter/internal/accounts"
+	"oddparts.dev/subrouter/internal/accounts"
 )
 
 // Setup asks for one confirmation covering the whole reviewed change set rather

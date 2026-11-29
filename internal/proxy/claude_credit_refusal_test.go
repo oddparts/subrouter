@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/manaflow-ai/subrouter/internal/accounts"
-	"github.com/manaflow-ai/subrouter/selectacct"
+	"oddparts.dev/subrouter/internal/accounts"
+	"oddparts.dev/subrouter/selectacct"
 )
 
 const claudeCodeIdentityBody = `{"model":"claude-sonnet-5-5","max_tokens":20,"system":"You are Claude Code, Anthropic's official CLI for Claude.","messages":[{"role":"user","content":"Say ok"}]}`

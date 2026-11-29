@@ -12,7 +12,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/manaflow-ai/subrouter/internal/accounts"
+	"oddparts.dev/subrouter/internal/accounts"
 )
 
 var antigravityProjectStore struct {

@@ -17,9 +17,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/manaflow-ai/subrouter/internal/accounts"
-	"github.com/manaflow-ai/subrouter/internal/storepath"
 	"github.com/mattn/go-runewidth"
+	"oddparts.dev/subrouter/internal/accounts"
+	"oddparts.dev/subrouter/internal/storepath"
 )
 
 // Chromium's macOS cookie key: PBKDF2-SHA1("password", "saltysalt", 1003, 16).

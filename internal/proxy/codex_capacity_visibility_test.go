@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/manaflow-ai/subrouter/selectacct"
+	"oddparts.dev/subrouter/selectacct"
 )
 
 // codexVisibilityServer is a two-account Codex pool whose account IDs are

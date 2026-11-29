@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/manaflow-ai/subrouter/internal/accounts"
-	agentqwen "github.com/manaflow-ai/subrouter/internal/agents/qwen"
+	"oddparts.dev/subrouter/internal/accounts"
+	agentqwen "oddparts.dev/subrouter/internal/agents/qwen"
 )
 
 type qwenConsoleRoundTripFunc func(*http.Request) (*http.Response, error)

@@ -11,7 +11,7 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/manaflow-ai/subrouter/session"
+	"oddparts.dev/subrouter/session"
 )
 
 const (

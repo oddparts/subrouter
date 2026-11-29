@@ -16,11 +16,11 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/manaflow-ai/subrouter/internal/accounts"
-	agentantigravity "github.com/manaflow-ai/subrouter/internal/agents/antigravity"
-	agentclaude "github.com/manaflow-ai/subrouter/internal/agents/claude"
-	agentkimi "github.com/manaflow-ai/subrouter/internal/agents/kimi"
-	"github.com/manaflow-ai/subrouter/internal/agents/qwensubscription"
+	"oddparts.dev/subrouter/internal/accounts"
+	agentantigravity "oddparts.dev/subrouter/internal/agents/antigravity"
+	agentclaude "oddparts.dev/subrouter/internal/agents/claude"
+	agentkimi "oddparts.dev/subrouter/internal/agents/kimi"
+	"oddparts.dev/subrouter/internal/agents/qwensubscription"
 )
 
 const serverAccountImportPath = "/_subrouter/account-import"

@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/manaflow-ai/subrouter/selectacct"
+	"oddparts.dev/subrouter/selectacct"
 )
 
 type slowCountingUsageTransport struct {

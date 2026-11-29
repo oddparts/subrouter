@@ -9,8 +9,8 @@ import (
 	"runtime"
 	"strings"
 
-	"github.com/manaflow-ai/subrouter/internal/accounts"
-	"github.com/manaflow-ai/subrouter/internal/broker"
+	"oddparts.dev/subrouter/internal/accounts"
+	"oddparts.dev/subrouter/internal/broker"
 )
 
 // serviceController starts, stops and inspects the installed local daemon. The

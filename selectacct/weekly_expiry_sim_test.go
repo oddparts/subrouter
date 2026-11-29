@@ -7,7 +7,7 @@ import (
 	"os"
 	"testing"
 
-	"github.com/manaflow-ai/subrouter/account"
+	"oddparts.dev/subrouter/account"
 )
 
 // Weekly use-it-or-lose-it experiment. The other simulations run for a day,

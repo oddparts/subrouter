@@ -5,8 +5,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/manaflow-ai/subrouter/account"
-	"github.com/manaflow-ai/subrouter/selectacct"
+	"oddparts.dev/subrouter/account"
+	"oddparts.dev/subrouter/selectacct"
 )
 
 func TestPlacementStatusLinesQuietWithoutActivity(t *testing.T) {

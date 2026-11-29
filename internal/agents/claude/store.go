@@ -25,9 +25,9 @@ import (
 	"time"
 	"unicode"
 
-	accountpkg "github.com/manaflow-ai/subrouter/account"
-	"github.com/manaflow-ai/subrouter/internal/accounts"
-	"github.com/manaflow-ai/subrouter/internal/storepath"
+	accountpkg "oddparts.dev/subrouter/account"
+	"oddparts.dev/subrouter/internal/accounts"
+	"oddparts.dev/subrouter/internal/storepath"
 )
 
 const (

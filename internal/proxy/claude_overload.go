@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/manaflow-ai/subrouter/internal/accounts"
+	"oddparts.dev/subrouter/internal/accounts"
 )
 
 // claudeSSEOverloadPeekMaxBytes bounds how much of a Claude SSE stream is

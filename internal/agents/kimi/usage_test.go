@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/manaflow-ai/subrouter/account"
-	"github.com/manaflow-ai/subrouter/internal/accounts"
+	"oddparts.dev/subrouter/account"
+	"oddparts.dev/subrouter/internal/accounts"
 )
 
 func fetchUsageFixture(t *testing.T, payload string) []accounts.UsageWindow {

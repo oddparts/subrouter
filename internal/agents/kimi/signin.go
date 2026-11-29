@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/manaflow-ai/subrouter/account"
-	"github.com/manaflow-ai/subrouter/internal/oauthdevice"
+	"oddparts.dev/subrouter/account"
+	"oddparts.dev/subrouter/internal/oauthdevice"
 )
 
 // SignInManaged runs Kimi's public device-authorization flow and stores the

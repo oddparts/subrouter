@@ -10,9 +10,9 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/manaflow-ai/subrouter/internal/agents/claude"
-	"github.com/manaflow-ai/subrouter/internal/broker"
-	"github.com/manaflow-ai/subrouter/internal/tenant"
+	"oddparts.dev/subrouter/internal/agents/claude"
+	"oddparts.dev/subrouter/internal/broker"
+	"oddparts.dev/subrouter/internal/tenant"
 )
 
 const (

@@ -13,8 +13,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/manaflow-ai/subrouter/account"
-	"github.com/manaflow-ai/subrouter/internal/accounts"
+	"oddparts.dev/subrouter/account"
+	"oddparts.dev/subrouter/internal/accounts"
 )
 
 type Team struct {

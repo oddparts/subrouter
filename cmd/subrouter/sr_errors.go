@@ -13,8 +13,8 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"github.com/manaflow-ai/subrouter/internal/broker"
-	"github.com/manaflow-ai/subrouter/internal/proxy"
+	"oddparts.dev/subrouter/internal/broker"
+	"oddparts.dev/subrouter/internal/proxy"
 )
 
 type srErrorsOptions struct {

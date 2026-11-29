@@ -1,9 +1,9 @@
 package main
 
 import (
-	"github.com/manaflow-ai/subrouter/internal/accounts"
-	"github.com/manaflow-ai/subrouter/internal/agents/opencode"
-	"github.com/manaflow-ai/subrouter/internal/agents/pi"
+	"oddparts.dev/subrouter/internal/accounts"
+	"oddparts.dev/subrouter/internal/agents/opencode"
+	"oddparts.dev/subrouter/internal/agents/pi"
 )
 
 type srCompatSyncResult struct {

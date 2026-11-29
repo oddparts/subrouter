@@ -4,7 +4,7 @@ import (
 	"math"
 	"testing"
 
-	"github.com/manaflow-ai/subrouter/account"
+	"oddparts.dev/subrouter/account"
 )
 
 type simulatedAccount struct {

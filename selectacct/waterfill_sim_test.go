@@ -8,7 +8,7 @@ import (
 	"sort"
 	"testing"
 
-	"github.com/manaflow-ai/subrouter/account"
+	"oddparts.dev/subrouter/account"
 )
 
 // Concurrent-load placement experiment (2026-10-14). The other simulations

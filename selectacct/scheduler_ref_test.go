@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/manaflow-ai/subrouter/account"
+	"oddparts.dev/subrouter/account"
 )
 
 func TestMembershipQuotaTracksSubjectAcrossAccountSnapshots(t *testing.T) {

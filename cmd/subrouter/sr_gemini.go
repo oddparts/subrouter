@@ -3,7 +3,7 @@ package main
 import (
 	"fmt"
 
-	"github.com/manaflow-ai/subrouter/internal/agents/gemini"
+	"oddparts.dev/subrouter/internal/agents/gemini"
 )
 
 const srGeminiHelp = `sr gemini - Manage Gemini profiles

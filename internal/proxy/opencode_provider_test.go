@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/manaflow-ai/subrouter/internal/accounts"
-	"github.com/manaflow-ai/subrouter/session"
+	"oddparts.dev/subrouter/internal/accounts"
+	"oddparts.dev/subrouter/session"
 )
 
 func TestHandlerRoutesKimiProviderPrefixToKimiUpstream(t *testing.T) {

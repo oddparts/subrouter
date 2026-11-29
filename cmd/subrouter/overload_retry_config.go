@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/manaflow-ai/subrouter/internal/proxy"
+	"oddparts.dev/subrouter/internal/proxy"
 )
 
 // overloadMaxWaitFromEnvironment reads a same-account overload wall-clock

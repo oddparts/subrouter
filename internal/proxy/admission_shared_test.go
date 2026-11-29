@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/manaflow-ai/subrouter/internal/accounts"
+	"oddparts.dev/subrouter/internal/accounts"
 )
 
 func admissionWorkerForTest(t *testing.T, limit int) *admissionControl {

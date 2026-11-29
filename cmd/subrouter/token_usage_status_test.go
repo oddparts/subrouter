@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/manaflow-ai/subrouter/internal/proxy"
+	"oddparts.dev/subrouter/internal/proxy"
 )
 
 func TestTokenUsageStatusLinesShowSwitchesAndLatency(t *testing.T) {

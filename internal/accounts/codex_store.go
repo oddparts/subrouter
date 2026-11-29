@@ -15,8 +15,8 @@ import (
 	"sync"
 	"time"
 
-	accountpkg "github.com/manaflow-ai/subrouter/account"
-	"github.com/manaflow-ai/subrouter/internal/storepath"
+	accountpkg "oddparts.dev/subrouter/account"
+	"oddparts.dev/subrouter/internal/storepath"
 )
 
 type CodexStore struct {

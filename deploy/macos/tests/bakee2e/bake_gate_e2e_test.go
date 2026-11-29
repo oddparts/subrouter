@@ -34,7 +34,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/manaflow-ai/subrouter/internal/accounts"
+	"oddparts.dev/subrouter/internal/accounts"
 )
 
 type harness struct {
@@ -279,7 +279,7 @@ func (h *harness) read(rel string) string {
 func (h *harness) build(version, tags string) string {
 	h.t.Helper()
 	out := filepath.Join(h.root, "builds", "subrouter-"+version)
-	args := []string{"build", "-o", out, "-ldflags", "-X github.com/manaflow-ai/subrouter/internal/buildversion.version=" + version}
+	args := []string{"build", "-o", out, "-ldflags", "-X oddparts.dev/subrouter/internal/buildversion.version=" + version}
 	if tags != "" {
 		args = append(args, "-tags", tags)
 	}

@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	frontproxy "github.com/manaflow-ai/subrouter/internal/front"
+	frontproxy "oddparts.dev/subrouter/internal/front"
 )
 
 func TestFrontSuccessorEOFBeforeServingIsUncommitted(t *testing.T) {

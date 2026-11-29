@@ -20,9 +20,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/manaflow-ai/subrouter/internal/buildversion"
-	"github.com/manaflow-ai/subrouter/internal/front"
-	"github.com/manaflow-ai/subrouter/session"
+	"oddparts.dev/subrouter/internal/buildversion"
+	"oddparts.dev/subrouter/internal/front"
+	"oddparts.dev/subrouter/session"
 )
 
 const inheritedListenerFDEnv = "SUBROUTER_LISTEN_FD"

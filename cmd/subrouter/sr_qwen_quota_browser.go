@@ -15,9 +15,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/manaflow-ai/subrouter/internal/agents/qwensubscription"
-	"github.com/manaflow-ai/subrouter/internal/fsutil"
-	"github.com/manaflow-ai/subrouter/internal/storepath"
+	"oddparts.dev/subrouter/internal/agents/qwensubscription"
+	"oddparts.dev/subrouter/internal/fsutil"
+	"oddparts.dev/subrouter/internal/storepath"
 )
 
 // Qwen's browser challenge owns sign-in. Capture only the new profile's

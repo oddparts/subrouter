@@ -15,17 +15,17 @@ import (
 	"sync"
 	"time"
 
-	"github.com/manaflow-ai/subrouter/internal/accounts"
-	agentantigravity "github.com/manaflow-ai/subrouter/internal/agents/antigravity"
-	agentclaude "github.com/manaflow-ai/subrouter/internal/agents/claude"
-	agentkimi "github.com/manaflow-ai/subrouter/internal/agents/kimi"
-	agentqwen "github.com/manaflow-ai/subrouter/internal/agents/qwen"
-	"github.com/manaflow-ai/subrouter/internal/agents/qwensubscription"
-	"github.com/manaflow-ai/subrouter/internal/stackauth"
-	"github.com/manaflow-ai/subrouter/internal/tenant"
-	"github.com/manaflow-ai/subrouter/internal/transcript"
-	"github.com/manaflow-ai/subrouter/selectacct"
-	"github.com/manaflow-ai/subrouter/session"
+	"oddparts.dev/subrouter/internal/accounts"
+	agentantigravity "oddparts.dev/subrouter/internal/agents/antigravity"
+	agentclaude "oddparts.dev/subrouter/internal/agents/claude"
+	agentkimi "oddparts.dev/subrouter/internal/agents/kimi"
+	agentqwen "oddparts.dev/subrouter/internal/agents/qwen"
+	"oddparts.dev/subrouter/internal/agents/qwensubscription"
+	"oddparts.dev/subrouter/internal/stackauth"
+	"oddparts.dev/subrouter/internal/tenant"
+	"oddparts.dev/subrouter/internal/transcript"
+	"oddparts.dev/subrouter/selectacct"
+	"oddparts.dev/subrouter/session"
 )
 
 // MultiTenant routes requests carrying a tenant key to a per-tenant Server

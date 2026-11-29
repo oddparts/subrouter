@@ -8,7 +8,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/manaflow-ai/subrouter/internal/accounts"
+	"oddparts.dev/subrouter/internal/accounts"
 )
 
 // stdinCapturingRunner records commands with their standard input, so a test

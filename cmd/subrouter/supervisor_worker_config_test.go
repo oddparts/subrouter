@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/manaflow-ai/subrouter/internal/front"
+	"oddparts.dev/subrouter/internal/front"
 )
 
 type workerLaunchReport struct {

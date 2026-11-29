@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/manaflow-ai/subrouter/internal/agents/claude"
-	"github.com/manaflow-ai/subrouter/internal/fsutil"
+	"oddparts.dev/subrouter/internal/agents/claude"
+	"oddparts.dev/subrouter/internal/fsutil"
 )
 
 // Pooled Claude launches run in their own config directory, so Claude's

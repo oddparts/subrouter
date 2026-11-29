@@ -7,7 +7,7 @@ import (
 	"sort"
 	"time"
 
-	"github.com/manaflow-ai/subrouter/internal/storepath"
+	"oddparts.dev/subrouter/internal/storepath"
 )
 
 type Store struct {

@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/manaflow-ai/subrouter/internal/accounts"
 	"golang.org/x/term"
+	"oddparts.dev/subrouter/internal/accounts"
 )
 
 // codexAccountOptions is the opt-in `sr codex --account [SEL]` pin. Codex

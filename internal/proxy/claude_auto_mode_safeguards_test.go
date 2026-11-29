@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/manaflow-ai/subrouter/internal/accounts"
-	"github.com/manaflow-ai/subrouter/session"
+	"oddparts.dev/subrouter/internal/accounts"
+	"oddparts.dev/subrouter/session"
 )
 
 // Claude Code v2.1.278+ negotiates server-side auto mode on the ordinary

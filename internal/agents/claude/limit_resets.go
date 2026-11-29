@@ -3,7 +3,7 @@ package claude
 import (
 	"encoding/json"
 
-	"github.com/manaflow-ai/subrouter/internal/accounts"
+	"oddparts.dev/subrouter/internal/accounts"
 )
 
 // LimitResetsFromUsage reads the same optional status block as Claude Code's

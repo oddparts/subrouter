@@ -10,10 +10,10 @@ import (
 	"testing"
 	"time"
 
-	accountpkg "github.com/manaflow-ai/subrouter/account"
-	"github.com/manaflow-ai/subrouter/internal/accounts"
-	agentclaude "github.com/manaflow-ai/subrouter/internal/agents/claude"
-	"github.com/manaflow-ai/subrouter/selectacct"
+	accountpkg "oddparts.dev/subrouter/account"
+	"oddparts.dev/subrouter/internal/accounts"
+	agentclaude "oddparts.dev/subrouter/internal/agents/claude"
+	"oddparts.dev/subrouter/selectacct"
 )
 
 // Anthropic answers a revoked OAuth token's usage probe with 429, so the

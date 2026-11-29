@@ -6,7 +6,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/manaflow-ai/subrouter/selectacct"
+	"oddparts.dev/subrouter/selectacct"
 )
 
 // Shedding signal: a non-blocking breaker.

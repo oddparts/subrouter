@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/manaflow-ai/subrouter/account"
+	"oddparts.dev/subrouter/account"
 )
 
 func TestHostedErrorNeverCopiesResponseSecrets(t *testing.T) {

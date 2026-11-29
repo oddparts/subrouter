@@ -17,8 +17,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/manaflow-ai/subrouter/internal/accounts"
-	"github.com/manaflow-ai/subrouter/internal/fsutil"
+	"oddparts.dev/subrouter/internal/accounts"
+	"oddparts.dev/subrouter/internal/fsutil"
 )
 
 const webProfileURL = "https://auth.qwen.ai/api/v2/auths/"

@@ -21,12 +21,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/manaflow-ai/subrouter/internal/accounts"
-	"github.com/manaflow-ai/subrouter/internal/broker"
-	"github.com/manaflow-ai/subrouter/internal/proxy"
-	"github.com/manaflow-ai/subrouter/internal/tenant"
-	"github.com/manaflow-ai/subrouter/selectacct"
 	"golang.org/x/term"
+	"oddparts.dev/subrouter/internal/accounts"
+	"oddparts.dev/subrouter/internal/broker"
+	"oddparts.dev/subrouter/internal/proxy"
+	"oddparts.dev/subrouter/internal/tenant"
+	"oddparts.dev/subrouter/selectacct"
 )
 
 // serverControlBaseURL is the base for a server's _subrouter endpoints. A

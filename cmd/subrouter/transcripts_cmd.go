@@ -20,9 +20,9 @@ import (
 	"time"
 
 	"github.com/klauspost/compress/zstd"
-	"github.com/manaflow-ai/subrouter/internal/buildversion"
-	"github.com/manaflow-ai/subrouter/internal/proxy"
-	"github.com/manaflow-ai/subrouter/internal/transcript"
+	"oddparts.dev/subrouter/internal/buildversion"
+	"oddparts.dev/subrouter/internal/proxy"
+	"oddparts.dev/subrouter/internal/transcript"
 )
 
 // serveTranscriptOptions are the serve flags that decide how transcripts are

@@ -9,7 +9,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/manaflow-ai/subrouter/account"
+	"oddparts.dev/subrouter/account"
 )
 
 func TestPolicyStoreDefaultsAndProviderQualifiedIdentity(t *testing.T) {

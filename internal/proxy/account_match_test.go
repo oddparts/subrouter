@@ -3,7 +3,7 @@ package proxy
 import (
 	"testing"
 
-	"github.com/manaflow-ai/subrouter/internal/accounts"
+	"oddparts.dev/subrouter/internal/accounts"
 )
 
 func TestAccountMatchesDoesNotUseNonUniqueOAuthDisplayEmail(t *testing.T) {

@@ -12,7 +12,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/manaflow-ai/subrouter/internal/fsutil"
+	"oddparts.dev/subrouter/internal/fsutil"
 )
 
 // MaxRetainedAssignments bounds the on-disk and HTTP-visible routing history.

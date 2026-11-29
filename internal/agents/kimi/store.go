@@ -19,9 +19,9 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/manaflow-ai/subrouter/account"
-	"github.com/manaflow-ai/subrouter/internal/oauthdevice"
-	"github.com/manaflow-ai/subrouter/internal/storepath"
+	"oddparts.dev/subrouter/account"
+	"oddparts.dev/subrouter/internal/oauthdevice"
+	"oddparts.dev/subrouter/internal/storepath"
 )
 
 // OAuth endpoints for the Kimi Code CLI's installed-app client, matching what

@@ -14,7 +14,7 @@ import (
 	"text/template"
 	"time"
 
-	"github.com/manaflow-ai/subrouter/internal/storepath"
+	"oddparts.dev/subrouter/internal/storepath"
 )
 
 const defaultSystemdServiceName = "subrouter"

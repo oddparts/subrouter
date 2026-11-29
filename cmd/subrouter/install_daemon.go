@@ -184,7 +184,7 @@ func validateDaemonConfig(config daemonConfig) error {
 // Subrouter's, which an install refuses to delete without --force-shims.
 var errForeignAlias = errors.New("not a subrouter binary or a symlink to one")
 
-const subrouterMainPackage = "github.com/manaflow-ai/subrouter/cmd/subrouter"
+const subrouterMainPackage = "oddparts.dev/subrouter/cmd/subrouter"
 
 // installBinaryAlias points shimPath at subrouterPath, replacing only an
 // existing alias that is already Subrouter's.
@@ -269,7 +269,7 @@ func isSubrouterAlias(path string) (bool, error) {
 
 func isSubrouterBinary(path string) bool {
 	info, err := buildinfo.ReadFile(path)
-	return err == nil && info.Path == subrouterMainPackage
+	return err == nil && (info.Path == subrouterMainPackage || info.Path == "github.com/manaflow-ai/subrouter/cmd/subrouter")
 }
 
 func installCurrentExecutable(destination string) error {

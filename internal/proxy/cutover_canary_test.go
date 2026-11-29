@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/klauspost/compress/zstd"
-	"github.com/manaflow-ai/subrouter/session"
+	"oddparts.dev/subrouter/session"
 )
 
 const testCutoverMarker = "SUBROUTER_EXISTING_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"

@@ -6,8 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/manaflow-ai/subrouter/internal/tenant"
-	"github.com/manaflow-ai/subrouter/session"
+	"oddparts.dev/subrouter/internal/tenant"
+	"oddparts.dev/subrouter/session"
 )
 
 func newAdminOriginTestServer(t *testing.T) Server {

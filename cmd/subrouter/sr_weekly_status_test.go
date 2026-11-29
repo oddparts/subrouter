@@ -2,7 +2,7 @@ package main
 
 import (
 	"bytes"
-	"github.com/manaflow-ai/subrouter/internal/accounts"
+	"oddparts.dev/subrouter/internal/accounts"
 	"strings"
 	"testing"
 )

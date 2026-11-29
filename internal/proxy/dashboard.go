@@ -11,9 +11,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/manaflow-ai/subrouter/internal/accounts"
-	"github.com/manaflow-ai/subrouter/internal/buildversion"
-	"github.com/manaflow-ai/subrouter/internal/transcript"
+	"oddparts.dev/subrouter/internal/accounts"
+	"oddparts.dev/subrouter/internal/buildversion"
+	"oddparts.dev/subrouter/internal/transcript"
 )
 
 func (s Server) handleDashboard(w http.ResponseWriter, r *http.Request) {

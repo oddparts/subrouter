@@ -12,8 +12,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/manaflow-ai/subrouter/internal/storepath"
-	"github.com/manaflow-ai/subrouter/internal/tenant"
+	"oddparts.dev/subrouter/internal/storepath"
+	"oddparts.dev/subrouter/internal/tenant"
 )
 
 func srTenantHelp(program string) string {

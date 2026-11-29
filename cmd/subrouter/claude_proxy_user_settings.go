@@ -9,7 +9,7 @@ import (
 	"reflect"
 	"strings"
 
-	"github.com/manaflow-ai/subrouter/internal/agents/claude"
+	"oddparts.dev/subrouter/internal/agents/claude"
 )
 
 // Pooled Claude launches point CLAUDE_CONFIG_DIR at a per-account proxy

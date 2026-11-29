@@ -14,8 +14,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/manaflow-ai/subrouter/internal/front"
-	"github.com/manaflow-ai/subrouter/internal/proxy"
+	"oddparts.dev/subrouter/internal/front"
+	"oddparts.dev/subrouter/internal/proxy"
 )
 
 // A canary rollout runs a candidate worker generation beside the incumbent

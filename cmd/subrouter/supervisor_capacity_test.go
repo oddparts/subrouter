@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/manaflow-ai/subrouter/internal/front"
+	"oddparts.dev/subrouter/internal/front"
 )
 
 func TestSupervisorCapacityConfiguration(t *testing.T) {

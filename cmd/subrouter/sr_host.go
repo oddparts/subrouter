@@ -21,8 +21,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/manaflow-ai/subrouter/internal/broker"
-	"github.com/manaflow-ai/subrouter/internal/buildversion"
+	"oddparts.dev/subrouter/internal/broker"
+	"oddparts.dev/subrouter/internal/buildversion"
 )
 
 // sr host makes another machine of mine use this machine's pool. The host

@@ -22,16 +22,16 @@ import (
 	"time"
 	"unicode/utf8"
 
-	baseaccount "github.com/manaflow-ai/subrouter/account"
-	"github.com/manaflow-ai/subrouter/internal/accounts"
-	agentclaude "github.com/manaflow-ai/subrouter/internal/agents/claude"
-	agentgrok "github.com/manaflow-ai/subrouter/internal/agents/grok"
-	agentkimi "github.com/manaflow-ai/subrouter/internal/agents/kimi"
-	agentqwen "github.com/manaflow-ai/subrouter/internal/agents/qwen"
-	"github.com/manaflow-ai/subrouter/internal/proxy"
-	"github.com/manaflow-ai/subrouter/selectacct"
-	"github.com/manaflow-ai/subrouter/session"
 	"github.com/mattn/go-runewidth"
+	baseaccount "oddparts.dev/subrouter/account"
+	"oddparts.dev/subrouter/internal/accounts"
+	agentclaude "oddparts.dev/subrouter/internal/agents/claude"
+	agentgrok "oddparts.dev/subrouter/internal/agents/grok"
+	agentkimi "oddparts.dev/subrouter/internal/agents/kimi"
+	agentqwen "oddparts.dev/subrouter/internal/agents/qwen"
+	"oddparts.dev/subrouter/internal/proxy"
+	"oddparts.dev/subrouter/selectacct"
+	"oddparts.dev/subrouter/session"
 )
 
 type fakeKimiUsageStore struct {

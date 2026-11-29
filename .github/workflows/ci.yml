@@ -29,6 +29,10 @@ jobs:
       - uses: ./.github/actions/setup-build
       - run: make check
         env:
+          # Tests run as node, while checkout runs as root.
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: safe.directory
+          GIT_CONFIG_VALUE_0: ${{ github.workspace }}
           GO_TEST: setpriv --reuid=node --regid=node --init-groups env HOME=/home/node go test
       - run: make snapshot
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

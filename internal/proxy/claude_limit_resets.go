@@ -63,9 +63,19 @@ func (r *AccountRef) claudeLimitResetsNeedRefresh(ctx context.Context, account a
 	if account.Provider != accounts.ProviderClaude || account.AuthMode != accounts.AuthModeOAuth || r.claudeUsageScopeDeniedFor(ctx, account) {
 		return false
 	}
-	key := claudeSupplementalCacheKey(account)
 	r.usageWindowsMu.Lock()
 	defer r.usageWindowsMu.Unlock()
+	return r.claudeLimitResetsNeedRefreshLocked(account)
+}
+
+func (r *AccountRef) claudeLimitResetsNeedRefreshLocked(account accounts.Account) bool {
+	if account.Provider != accounts.ProviderClaude || account.AuthMode != accounts.AuthModeOAuth {
+		return false
+	}
+	key := claudeSupplementalCacheKey(account)
+	if _, denied := r.claudeUsageScopeDenied[key]; denied {
+		return false
+	}
 	if failure, throttled := r.usageWindowsFailures[usageWindowsFailureKey(account.ID+"\x00"+string(account.Provider))]; throttled && time.Now().Before(failure.retryAt) {
 		return false
 	}

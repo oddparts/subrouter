@@ -998,15 +998,8 @@ func (r *AccountRef) FetchUsageWindowsCachedWithObservation(ctx context.Context,
 	failure, throttled := r.usageWindowsFailures[failureKey]
 	r.usageWindowsMu.Unlock()
 	if entryMatchesCredential && now.Sub(entry.at) < usageWindowsTTL && !r.claudeLimitResetsNeedRefresh(ctx, account) {
-		windows := append([]accounts.UsageWindow(nil), entry.windows...)
-		supplementalFresh := entry.supplementalFresh
-		if account.Provider == accounts.ProviderClaude && account.AuthMode == accounts.AuthModeOAuth {
-			if supplemental, _, ok := r.cachedClaudeSupplementalWithObservation(account, now); ok {
-				windows = mergeUsageWindows(windows, supplemental)
-				supplementalFresh = true
-			}
-		}
-		return windows, supplementalFresh, entry.at, false, nil
+		windows, supplementalFresh, fetchedAt := r.cachedUsageWindowsResult(entry, account, now)
+		return windows, supplementalFresh, fetchedAt, false, nil
 	}
 	// A quota-status poll should never turn one upstream 429 into a storm of
 	// identical follow-up 429s. No waiting: serve last-good or return the
@@ -1032,6 +1025,18 @@ func (r *AccountRef) FetchUsageWindowsCachedWithObservation(ctx context.Context,
 		return append([]accounts.UsageWindow(nil), entry.windows...), false, entry.at, throttled && now.Before(failure.retryAt), nil
 	}
 	return nil, false, time.Time{}, throttled && now.Before(failure.retryAt), err
+}
+
+func (r *AccountRef) cachedUsageWindowsResult(entry usageWindowsEntry, account accounts.Account, now time.Time) ([]accounts.UsageWindow, bool, time.Time) {
+	windows := append([]accounts.UsageWindow(nil), entry.windows...)
+	supplementalFresh := entry.supplementalFresh
+	if account.Provider == accounts.ProviderClaude && account.AuthMode == accounts.AuthModeOAuth {
+		if supplemental, _, ok := r.cachedClaudeSupplementalWithObservation(account, now); ok {
+			windows = mergeUsageWindows(windows, supplemental)
+			supplementalFresh = true
+		}
+	}
+	return windows, supplementalFresh, entry.at
 }
 
 // usageWindowsFlight is one in-flight upstream usage fetch shared by every
@@ -1093,7 +1098,18 @@ func (r *AccountRef) fetchUsageWindowsShared(ctx context.Context, client *http.C
 			}
 			return nil, false, time.Time{}, failure.err
 		}
-		flight = &usageWindowsFlight{startedAt: time.Now(), done: make(chan struct{}), epoch: epoch}
+		// The previous flight may have filled the cache after the caller
+		// checked it but before it acquired the flight lock.
+		now := time.Now()
+		if entry, ok := r.usageWindows[cacheKey]; ok &&
+			(entry.credentialKey == "" || entry.credentialKey == credentialKey) &&
+			now.Sub(entry.at) < usageWindowsTTL &&
+			!r.claudeLimitResetsNeedRefreshLocked(account) {
+			r.usageWindowsMu.Unlock()
+			windows, supplementalFresh, fetchedAt := r.cachedUsageWindowsResult(entry, account, now)
+			return windows, supplementalFresh, fetchedAt, nil
+		}
+		flight = &usageWindowsFlight{startedAt: now, done: make(chan struct{}), epoch: epoch}
 		if r.usageWindowsFlights == nil {
 			r.usageWindowsFlights = map[string]*usageWindowsFlight{}
 		}

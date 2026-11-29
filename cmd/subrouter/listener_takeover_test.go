@@ -3,11 +3,14 @@
 package main
 
 import (
+	"errors"
 	"io"
 	"net"
 	"os"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestTakeoverTCPListenerKeepsTheSameKernelSocketAccepting(t *testing.T) {
@@ -26,10 +29,11 @@ func TestTakeoverTCPListenerKeepsTheSameKernelSocketAccepting(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	t.Cleanup(func() { _ = original.Close(); _ = file.Close() })
+	requirePidfdGetfd(t, file)
+
 	taken, err := takeoverTCPListener(os.Getpid(), int(file.Fd()), original.Addr().String())
 	if err != nil {
-		file.Close()
-		original.Close()
 		t.Fatalf("take over listener: %v", err)
 	}
 	t.Cleanup(func() { _ = taken.Close() })
@@ -73,4 +77,26 @@ func TestTakeoverTCPListenerKeepsTheSameKernelSocketAccepting(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("inherited listener stopped accepting after the original owner closed")
 	}
+}
+
+// Probe a known descriptor so a sandbox restriction cannot mask a takeover bug.
+func requirePidfdGetfd(t *testing.T, file *os.File) {
+	t.Helper()
+	pidfd, err := unix.PidfdOpen(os.Getpid(), 0)
+	if errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EPERM) || errors.Is(err, unix.EACCES) {
+		t.Skipf("pidfd_open unavailable: %v", err)
+	}
+	if err != nil {
+		t.Fatalf("probe pidfd_open: %v", err)
+	}
+	defer unix.Close(pidfd)
+
+	fd, err := unix.PidfdGetfd(pidfd, int(file.Fd()), 0)
+	if errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EPERM) || errors.Is(err, unix.EACCES) {
+		t.Skipf("pidfd_getfd unavailable: %v", err)
+	}
+	if err != nil {
+		t.Fatalf("probe pidfd_getfd: %v", err)
+	}
+	unix.Close(fd)
 }

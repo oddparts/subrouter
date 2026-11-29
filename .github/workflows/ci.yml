@@ -21,7 +21,6 @@ jobs:
     runs-on: ${{ github.server_url == 'https://github.com' && 'ubuntu-latest' || vars.SUBROUTER_RUNNER || 'ubuntu-latest' }}
     container:
       image: docker.io/library/node:24-trixie@sha256:770709aad57b8fdddbad76e76ce88139b9f8411eff7339bb0d923558498550b4
-      options: --cap-add SYS_PTRACE --security-opt seccomp=unconfined --tmpfs /test-tmp:rw,exec,nosuid,size=1g,mode=1777
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
         with:
@@ -30,7 +29,7 @@ jobs:
       - uses: ./.github/actions/setup-build
       - run: make check
         env:
-          GO_TEST: setpriv --reuid=node --regid=node --init-groups --inh-caps=+sys_ptrace --ambient-caps=+sys_ptrace env HOME=/home/node TMPDIR=/test-tmp go test
+          GO_TEST: setpriv --reuid=node --regid=node --init-groups env HOME=/home/node go test
       - run: make snapshot
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: github.server_url == 'https://github.com'

@@ -25,11 +25,12 @@ func TestTakeoverTCPListenerAcceptsLegacyDualStackWildcardForIPv4Configuration(t
 		t.Fatal(err)
 	}
 
+	t.Cleanup(func() { _ = original.Close(); _ = file.Close() })
+	requirePidfdGetfd(t, file)
+
 	expected := ipv4WildcardForListener(t, original)
 	taken, err := takeoverTCPListener(os.Getpid(), int(file.Fd()), expected)
 	if err != nil {
-		file.Close()
-		original.Close()
 		t.Fatalf("take over legacy dual-stack listener for %s: %v", expected, err)
 	}
 	t.Cleanup(func() { _ = taken.Close() })
@@ -51,6 +52,7 @@ func TestTakeoverTCPListenerRejectsIPv6OnlyWildcardForIPv4Configuration(t *testi
 		t.Fatal(err)
 	}
 	defer file.Close()
+	requirePidfdGetfd(t, file)
 
 	if taken, err := takeoverTCPListener(os.Getpid(), int(file.Fd()), ipv4WildcardForListener(t, original)); err == nil {
 		taken.Close()

@@ -2,404 +2,45 @@ name: CI
 
 on:
   pull_request:
-  # The merge queue requires "Build, vet, test" on each merge group commit,
-  # i.e. the pull request applied on top of main and every entry ahead of it.
-  merge_group:
-    types: [checks_requested]
+    branches: [oddparts-fork, 'oddparts/**']
   push:
-    branches: [main]
+    branches: [oddparts-fork]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
-# Each merge queue entry has its own gh-readonly-queue/... ref, so entries
-# never cancel one another.
 concurrency:
   group: ci-${{ github.ref }}
-  # Superseded pull request pushes are moot, but every commit on main needs a
-  # finished run. Cancelling main pushes meant rapid merges left main with no
-  # completed result at all, so "is main red?" had no answer.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # "Build, vet, test" is the long-standing required check. It is now a
-  # small gate over jobs that run in parallel, so wall time is the slowest
-  # of them rather than their sum.
-  test:
-    name: Build, vet, test
-    runs-on: ubuntu-latest
-    needs: [changes, unit, cross-compile, shadow-rehearsal, deploy-scripts]
-    # Run when a gated job fails (so the required check fails too), but not
-    # when the whole run is cancelled because a newer push superseded it:
-    # that run's result is moot and would only post a red check on the old
-    # commit.
-    if: ${{ !cancelled() }}
+  check:
+    name: Checks and artifacts
+    if: github.server_url == 'https://github.com' || github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ${{ github.server_url == 'https://github.com' && 'ubuntu-latest' || vars.SUBROUTER_RUNNER || 'ubuntu-latest' }}
+    container:
+      image: docker.io/library/node:24-trixie@sha256:770709aad57b8fdddbad76e76ce88139b9f8411eff7339bb0d923558498550b4
+      options: --cap-add SYS_PTRACE --security-opt seccomp=unconfined --tmpfs /test-tmp:rw,exec,nosuid,size=1g,mode=1777
     steps:
-      - name: Require every gated job to pass
-        # A gated job may be skipped only because the classifier succeeded
-        # and found nothing it tests. A failed or cancelled classifier skips
-        # them too, so its own result must be success.
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/setup-build
+      - run: make check
         env:
-          CHANGES: ${{ needs.changes.result }}
-          CODE: ${{ needs.changes.outputs.code }}
-          RESULTS: ${{ join(needs.*.result, ' ') }}
-        run: |
-          echo "classifier: ${CHANGES}, code changed: ${CODE}; gated job results: ${RESULTS}"
-          [ "${CHANGES}" = "success" ] || exit 1
-          for result in ${RESULTS}; do
-            if [ "${result}" = "skipped" ] && [ "${CODE}" = "false" ]; then
-              continue
-            fi
-            [ "${result}" = "success" ] || exit 1
-          done
-
-  unit:
-    name: Unit tests
-    needs: changes
-    if: ${{ needs.changes.outputs.code == 'true' }}
-    runs-on: ubuntu-latest
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v6
-
-      - name: Set up Go
-        uses: actions/setup-go@v6
+          GO_TEST: setpriv --reuid=node --regid=node --init-groups --inh-caps=+sys_ptrace --ambient-caps=+sys_ptrace env HOME=/home/node TMPDIR=/test-tmp go test
+      - run: make snapshot
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: github.server_url == 'https://github.com'
         with:
-          go-version-file: go.mod
-
-      - name: Check formatting
-        # Nothing checked gofmt, so unformatted files reached main.
-        run: |
-          unformatted="$(gofmt -l .)"
-          if [ -n "${unformatted}" ]; then
-            echo "::error title=gofmt::run gofmt -w on these files:"
-            echo "${unformatted}"
-            exit 1
-          fi
-
-      - name: Build
-        run: go build ./...
-
-      - name: Vet
-        run: go vet ./...
-
-      - name: Test
-        run: CGO_ENABLED=0 go test ./...
-
-      - name: Test CLA workflow policy
-        # tests/ had no CI wiring, so a change that made the CLA required check
-        # fail on every ordinary pull request reached main unnoticed.
-        run: |
-          shopt -s nullglob
-          for suite in tests/*.sh; do
-            echo "== ${suite}"
-            bash "${suite}"
-          done
-
-  deploy-scripts:
-    name: Deploy scripts
-    needs: changes
-    if: ${{ needs.changes.outputs.code == 'true' }}
-    runs-on: ubuntu-latest
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v6
-
-      - name: Test macOS deploy guard and installer scripts
-        # Both suites drive the scripts against fake launchctl, a fake
-        # supervisor control socket, and file:// health probes, so they run on
-        # Linux. They previously had no CI wiring at all.
-        run: |
-          bash deploy/macos/tests/guard-rollback-test.sh
-          bash deploy/macos/tests/deploy-install-test.sh
-          bash deploy/macos/tests/canary-rollout-test.sh
-          bash deploy/macos/tests/upgrade-host-rollouts-test.sh
-          bash deploy/macos/tests/verify-healthy-count-test.sh
-          bash deploy/macos/tests/verify-reroute-invariant-test.sh
-          bash deploy/macos/tests/cli-autoupdate-test.sh
-
-      - name: Set up Go
-        uses: actions/setup-go@v6
-        with:
-          go-version-file: go.mod
-
-      - name: Bake gate end to end with real binaries
-        # Builds a good and a deliberately broken worker, runs them under the
-        # real `subrouter supervise` with live loopback traffic, and drives the
-        # real deploy, autoupdate and guard scripts through a rollback and a
-        # promotion. Skipped by plain `go test ./...` because it takes minutes.
-        env:
-          SUBROUTER_BAKE_E2E: "1"
-        run: go test ./deploy/macos/tests/bakee2e -count=1 -v -timeout 15m
-
-      - name: Shellcheck deploy scripts
-        # Error severity only: the warning-level findings are deliberate
-        # patterns (e.g. `check "..." $?` after a test) in existing scripts.
-        # shellcheck is preinstalled on the ubuntu runner image.
-        run: |
-          shopt -s globstar nullglob
-          shellcheck --version
-          shellcheck -S error deploy/**/*.sh
-
-  shadow-rehearsal:
-    name: Shadow rehearsal
-    needs: changes
-    if: ${{ needs.changes.outputs.code == 'true' }}
-    runs-on: ubuntu-latest
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v6
-
-      - name: Test optional shadow rehearsal
-        # The full shadow suite runs on Linux. The hosted macOS image does
-        # not permit loopback listeners from child fixtures.
-        run: python3 deploy/tests/run-shadow-rehearsal-test.py
-
-  # CI tests only linux/amd64, but releases cross-compile for every platform
-  # below. A platform-specific symbol (syscall.SIGUSR1 does not exist on
-  # Windows) therefore passed CI, merged, and only broke at release tag time.
-  # Catch it on the PR instead.
-  #
-  # One runner building all 16 targets was the slowest job most PRs waited
-  # on, and a third of it was moving a 2.6 GB build cache that was re-saved
-  # under a new key on every run. Each OS group now runs as its own job with
-  # at most one target per runner core, and keeps a small build cache of its
-  # own (setup-go's cache never saves cross-compiled objects once its key
-  # already exists). Only main saves those caches; pull requests restore
-  # main's copy and never write one.
-  cross-compile:
-    name: Cross-compile release targets (${{ matrix.group }})
-    needs: changes
-    if: ${{ needs.changes.outputs.code == 'true' }}
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - group: darwin
-            targets: darwin/amd64 darwin/arm64
-          - group: linux
-            targets: linux/386 linux/amd64 linux/arm linux/arm64
-          - group: windows
-            targets: windows/386 windows/amd64 windows/arm64
-          - group: freebsd
-            targets: freebsd/386 freebsd/amd64 freebsd/arm64
-          - group: netbsd-openbsd
-            targets: netbsd/amd64 netbsd/arm64 openbsd/amd64 openbsd/arm64
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v6
-
-      - name: Set up Go
-        uses: actions/setup-go@v6
-        with:
-          go-version-file: go.mod
-          cache: false
-
-      - name: Restore cross-compile build cache
-        id: cache
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            ~/.cache/go-build
-            ~/go/pkg/mod
-          # go.mod is in the key so a toolchain bump starts a fresh cache
-          # rather than restoring stdlib objects the new compiler ignores.
-          key: cross-${{ matrix.group }}-${{ hashFiles('go.mod', 'go.sum') }}
-
-      - name: Cross-compile
-        env:
-          TARGETS: ${{ matrix.targets }}
-        run: |
-          set -euo pipefail
-          go mod download
-          printf '%s\n' ${TARGETS} |
-            xargs -P "$(nproc)" -I{} sh -c '
-              target="{}"
-              if CGO_ENABLED=0 GOOS="${target%/*}" GOARCH="${target#*/}" go build -o /dev/null ./... 2>"/tmp/build-${target%/*}-${target#*/}.log"; then
-                echo "ok      ${target}"
-              else
-                echo "FAILED  ${target}"; cat "/tmp/build-${target%/*}-${target#*/}.log"; exit 255
-              fi'
-
-      - name: Save cross-compile build cache
-        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            ~/.cache/go-build
-            ~/go/pkg/mod
-          key: ${{ steps.cache.outputs.cache-primary-key }}
-
-  # Keep a runnable Linux client for the exact pull-request head. The regular
-  # cross-compile job intentionally writes to /dev/null, while the release
-  # workflow only publishes artifacts after a protected-main tag. This small
-  # candidate artifact lets the coordinator install a statusline fix only
-  # after the full PR gate passes, without building on Big Red.
-  client-artifact:
-    name: Linux client artifact (exact head)
-    needs: changes
-    if: ${{ github.event_name == 'pull_request' && needs.changes.outputs.code == 'true' }}
-    runs-on: ubuntu-latest
-    steps:
-      - name: Check out exact pull-request head
-        uses: actions/checkout@v6
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          fetch-depth: 1
-
-      - name: Set up Go
-        uses: actions/setup-go@v6
-        with:
-          go-version-file: go.mod
-          cache: false
-
-      - name: Build Linux amd64 client
-        env:
-          SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          set -euo pipefail
-          output="${RUNNER_TEMP}/subrouter-linux-amd64"
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=true -o "${output}" ./cmd/subrouter
-          printf '%s\n' "${SOURCE_SHA}" > "${RUNNER_TEMP}/subrouter-linux-amd64.source-sha"
-          sha256sum "${output}" > "${RUNNER_TEMP}/subrouter-linux-amd64.sha256"
-
-      - name: Upload exact-head Linux client
-        uses: actions/upload-artifact@v5
-        with:
-          name: subrouter-linux-amd64-${{ github.event.pull_request.head.sha }}
-          path: |
-            ${{ runner.temp }}/subrouter-linux-amd64
-            ${{ runner.temp }}/subrouter-linux-amd64.source-sha
-            ${{ runner.temp }}/subrouter-linux-amd64.sha256
+          name: subrouter-build-${{ github.run_number }}
+          path: dist/assets/
           if-no-files-found: error
-
-  docker-smoke:
-    name: Docker local and team profiles
-    # Not gated by "Build, vet, test", so nothing in the queue waits on it.
-    # It already ran on the pull request and runs again on the push to main.
-    needs: changes
-    if: ${{ github.event_name != 'merge_group' && needs.changes.outputs.code == 'true' }}
-    runs-on: ubuntu-latest
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v6
-
-      - name: Exercise both profiles under the production memory limit
-        run: deploy/docker/smoke-test.sh
-
-  # Decides which jobs a change needs. Every push to main runs everything,
-  # and any error listing files runs everything too.
-  #
-  # code: a change that touches only files no job below reads (Markdown,
-  # LICENSE, planning/, and cloudflare/, which cloudflare-do.yml tests) skips
-  # the Go, script, and Docker jobs. "Build, vet, test" still reports, so the
-  # required check passes instead of waiting for a run that never starts.
-  #
-  # macos, matrix: the macOS job takes 5-7 minutes, three times the next
-  # slowest job, so it set the wait for every pull request even when nothing
-  # macOS-specific changed. It runs on pull requests touching the paths below.
-  changes:
-    name: Detect changed paths
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      pull-requests: read
-    outputs:
-      code: ${{ steps.filter.outputs.code }}
-      macos: ${{ steps.filter.outputs.macos }}
-      matrix: ${{ steps.filter.outputs.matrix }}
-    steps:
-      - name: Classify changed files
-        id: filter
-        env:
-          GH_TOKEN: ${{ github.token }}
-          EVENT: ${{ github.event_name }}
-          PR: ${{ github.event.pull_request.number }}
-          MERGE_GROUP_BASE: ${{ github.event.merge_group.base_sha }}
-          MERGE_GROUP_HEAD: ${{ github.event.merge_group.head_sha }}
-        run: |
-          run_everything() {
-            printf 'code=true\nmacos=true\nmatrix=true\n' >> "${GITHUB_OUTPUT}"
-            exit 0
-          }
-          case "${EVENT}" in
-            pull_request)
-              if ! files="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR}/files" --jq '.[].filename')"; then
-                echo "::warning::could not list changed files; running every job"
-                run_everything
-              fi
-              ;;
-            merge_group)
-              # The merge group commit against main: this entry plus the ones
-              # ahead of it. The compare API lists at most 300 files, so a
-              # larger group runs everything rather than trusting a partial list.
-              if ! files="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${MERGE_GROUP_BASE}...${MERGE_GROUP_HEAD}" --jq '.files[].filename')"; then
-                echo "::warning::could not list changed files; running every job"
-                run_everything
-              fi
-              if [ "$(printf '%s\n' "${files}" | grep -c .)" -ge 300 ]; then
-                run_everything
-              fi
-              ;;
-            *)
-              run_everything
-              ;;
-          esac
-          if [ -z "${files}" ]; then
-            run_everything
-          fi
-          skip_only='(\.md$|^LICENSE$|^planning/|^cloudflare/)'
-          if printf '%s\n' "${files}" | grep -vqE "${skip_only}"; then
-            echo "code=true" >> "${GITHUB_OUTPUT}"
-          else
-            echo "code=false" >> "${GITHUB_OUTPUT}"
-          fi
-          pattern='^(deploy/macos/|cmd/subrouter/|cmd/subrouter-cutover-canary/|internal/cutovercanary/|go\.(mod|sum)$|\.github/workflows/ci\.yml$)|_darwin(_test)?\.go$'
-          if printf '%s\n' "${files}" | grep -qE "${pattern}"; then
-            echo "macos=true" >> "${GITHUB_OUTPUT}"
-          else
-            echo "macos=false" >> "${GITHUB_OUTPUT}"
-          fi
-          # The transaction matrix is 5 of the job's 6.5 minutes, and it only
-          # drives the shell and Python scripts under deploy/macos/ against a
-          # fake launchctl. It builds no Go, so Go changes that still need the
-          # canary tests above do not need it.
-          if printf '%s\n' "${files}" | grep -qE '^(deploy/macos/|\.github/workflows/ci\.yml$)'; then
-            echo "matrix=true" >> "${GITHUB_OUTPUT}"
-          else
-            echo "matrix=false" >> "${GITHUB_OUTPUT}"
-          fi
-
-  macos-launchagent-transaction:
-    name: macOS LaunchAgent transaction
-    # Not gated by "Build, vet, test", so nothing in the queue waits on it.
-    # It already ran on the pull request and runs again on the push to main.
-    runs-on: macos-latest
-    needs: changes
-    if: ${{ github.event_name != 'merge_group' && needs.changes.outputs.macos == 'true' }}
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v6
-
-      - name: Set up Go
-        uses: actions/setup-go@v6
+      - uses: actions/upload-artifact@c6a3b2bd78b3985e4b2f15397fec357f0fd808de # v3.2.2
+        if: github.server_url != 'https://github.com'
         with:
-          go-version-file: go.mod
-
-      - name: Test functional canary runner and helper
-        run: |
-          python3 deploy/macos/tests/run-functional-canary-test.py
-          go test ./internal/cutovercanary ./cmd/subrouter-cutover-canary -count=1
-          go test ./cmd/subrouter \
-            -run 'TestLaunchAgentFunctionalCanary|TestPeerProbeSubcommand|TestLegResultHasExactRunnerKeys|TestMacOSAutoUpdaterDefers|TestParseSupervisorConfigRequiresAbsoluteUpgradeInhibitFile|TestUpgradeInhibitMarkerBlocksGenerationChange|TestSlotRetirementDrainsPinnedStreamBeforeSupervisorExit' \
-            -count=1
-
-      - name: Test rollback and signal transaction matrix
-        if: ${{ needs.changes.outputs.matrix == 'true' }}
-        run: deploy/macos/tests/launchagent-transaction-test.sh
-
-      - name: Test launchd log rotation
-        # Uses BSD stat and plutil, so it runs here rather than in the Linux
-        # deploy-scripts job.
-        run: bash deploy/macos/tests/log-rotate-test.sh
+          name: subrouter-build-${{ github.run_number }}
+          path: dist/assets/
+          if-no-files-found: error

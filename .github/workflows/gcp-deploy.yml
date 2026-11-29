@@ -49,6 +49,7 @@ env:
 
 jobs:
   deploy:
+    if: github.repository == 'manaflow-ai/subrouter'
     name: Preflight ${{ inputs.release_tag }} for ${{ inputs.deploy_environment }} ${{ inputs.operation }}
     runs-on: ubuntu-latest
     timeout-minutes: 360

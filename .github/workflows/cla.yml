@@ -43,19 +43,22 @@ jobs:
     # the shell repeats the byte-exact check because expression equality is
     # case-insensitive.
     if: >-
+      github.repository == 'manaflow-ai/subrouter' &&
       (
-        github.event_name == 'pull_request_target' &&
-        github.event.action != 'closed'
-      ) ||
-      (
-        github.event_name == 'issue_comment' &&
-        github.event.issue.pull_request &&
-        github.event.issue.state == 'open' &&
-        github.event.comment.user.type == 'User' &&
-        github.event.comment.user.id > 0 &&
         (
-          github.event.comment.body == 'recheck' ||
-          github.event.comment.body == 'I have read the CLA Document v2.2 and I hereby sign the CLA'
+          github.event_name == 'pull_request_target' &&
+          github.event.action != 'closed'
+        ) ||
+        (
+          github.event_name == 'issue_comment' &&
+          github.event.issue.pull_request &&
+          github.event.issue.state == 'open' &&
+          github.event.comment.user.type == 'User' &&
+          github.event.comment.user.id > 0 &&
+          (
+            github.event.comment.body == 'recheck' ||
+            github.event.comment.body == 'I have read the CLA Document v2.2 and I hereby sign the CLA'
+          )
         )
       )
     runs-on: ubuntu-24.04 # github-hosted-required: CLA policy jobs

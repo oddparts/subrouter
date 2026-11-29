@@ -35,7 +35,7 @@ concurrency:
 jobs:
   build:
     name: Build and verify artifacts
-    if: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
+    if: ${{ github.repository == 'manaflow-ai/subrouter' && github.event_name == 'push' && github.ref_type == 'tag' }}
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -152,7 +152,7 @@ jobs:
   npm-publish:
     name: Publish npm package (manual)
     runs-on: ubuntu-latest
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_npm }}
+    if: ${{ github.repository == 'manaflow-ai/subrouter' && github.event_name == 'workflow_dispatch' && inputs.publish_npm }}
     environment: npm
     permissions:
       contents: read
@@ -173,7 +173,7 @@ jobs:
   pypi-publish:
     name: Publish PyPI package (manual)
     runs-on: ubuntu-latest
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_pypi }}
+    if: ${{ github.repository == 'manaflow-ai/subrouter' && github.event_name == 'workflow_dispatch' && inputs.publish_pypi }}
     environment: pypi
     permissions:
       contents: read

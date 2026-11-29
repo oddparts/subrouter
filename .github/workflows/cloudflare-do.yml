@@ -32,6 +32,7 @@ concurrency:
 jobs:
   verify:
     name: Verify
+    if: github.repository == 'manaflow-ai/subrouter'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6

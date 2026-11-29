@@ -1,0 +1,18 @@
+name: Set up Subrouter build
+description: Install the Go, GoReleaser, and container build tools
+runs:
+  using: composite
+  steps:
+    - name: Install system packages
+      shell: sh
+      run: |
+        apt-get -qq update
+        apt-get -qq install -y --no-install-recommends docker-cli docker-buildx jq make python3
+    - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+      with:
+        go-version-file: go.mod
+        cache: false
+    - uses: goreleaser/goreleaser-action@f06c13b6b1a9625abc9e6e439d9c05a8f2190e94 # v7.2.3
+      with:
+        version: v2.17.0
+        install-only: true

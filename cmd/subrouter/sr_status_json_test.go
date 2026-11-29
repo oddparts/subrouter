@@ -271,13 +271,33 @@ func TestSRStatusJSONSchemaAgainstFixture(t *testing.T) {
 }
 
 func TestSRBareJSONMatchesStatusJSON(t *testing.T) {
-	stripGeneratedAt := func(text string) srStatusJSON {
+	normalizeTimes := func(text string) srStatusJSON {
 		status, _ := decodeSRStatusJSON(t, text)
+		generated, err := time.Parse(time.RFC3339, status.GeneratedAt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		relativeReset := func(reset *string) *string {
+			if reset == nil {
+				return nil
+			}
+			at, err := time.Parse(time.RFC3339, *reset)
+			if err != nil {
+				t.Fatal(err)
+			}
+			offset := at.Sub(generated).String()
+			return &offset
+		}
 		status.GeneratedAt = ""
 		for _, provider := range status.Providers {
 			for i := range provider.Accounts {
-				provider.Accounts[i].SessionResetAt = nil
-				provider.Accounts[i].WeeklyResetAt = nil
+				account := &provider.Accounts[i]
+				account.SessionResetAt = relativeReset(account.SessionResetAt)
+				account.WeeklyResetAt = relativeReset(account.WeeklyResetAt)
+				for j := range account.Windows {
+					window := &account.Windows[j]
+					window.ResetAt = relativeReset(window.ResetAt)
+				}
 			}
 		}
 		return status
@@ -290,8 +310,8 @@ func TestSRBareJSONMatchesStatusJSON(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	statusJSON, _ := json.Marshal(stripGeneratedAt(statusText))
-	bareJSON, _ := json.Marshal(stripGeneratedAt(bareText))
+	statusJSON, _ := json.Marshal(normalizeTimes(statusText))
+	bareJSON, _ := json.Marshal(normalizeTimes(bareText))
 	if string(statusJSON) != string(bareJSON) {
 		t.Fatalf("sr --json differs from sr status --json:\n%s\n%s", bareJSON, statusJSON)
 	}

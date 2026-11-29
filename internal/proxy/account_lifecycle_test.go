@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"oddparts.dev/subrouter/internal/accounts"
@@ -331,67 +332,71 @@ func TestAccountLifecycleLeaseNeverOutlivesEnd(t *testing.T) {
 func TestAccountLifecycleQueuedRenewalReplacesObsoleteDeadline(t *testing.T) {
 	for _, kind := range []string{"extended", "cleared", "cleared-then-cancelled"} {
 		t.Run(kind, func(t *testing.T) {
-			s := lifecycleFixture(t)
-			s.admission.limit = 1
-			key := admissionKeyFor(accounts.ProviderClaude, "later", "claude-sonnet")
-			originalEnd := time.Now().Add(200 * time.Millisecond)
-			if err := s.AccountRef.policyStore.Update(accounts.ProviderClaude, "later", accounts.AccountPolicy{Enabled: true, EndsAt: originalEnd}); err != nil {
-				t.Fatal(err)
-			}
-			held, ok := s.admission.tryAcquire(key, admissionSessionKey{})
-			if !ok {
-				t.Fatal("could not occupy slot")
-			}
-			defer held.release()
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer cancel()
-			type result struct {
-				lease *admissionLease
-				err   error
-			}
-			results := make(chan result, 1)
-			go func() {
-				lease, err := s.acquireAccountAdmission(ctx, key, admissionSessionKey{agent: "claude", session: "renewed"})
-				results <- result{lease, err}
-			}()
-			waitWebSocketAdmission(t, s.admission, 1, 1)
-			renewedEnd := time.Time{}
-			if kind == "extended" {
-				renewedEnd = time.Now().Add(time.Hour)
-			}
-			if err := s.AccountRef.policyStore.Update(accounts.ProviderClaude, "later", accounts.AccountPolicy{Enabled: true, EndsAt: renewedEnd}); err != nil {
-				t.Fatal(err)
-			}
-			<-time.After(time.Until(originalEnd) + 40*time.Millisecond)
-			select {
-			case got := <-results:
-				got.lease.release()
-				t.Fatalf("obsolete deadline ended renewed wait: %v", got.err)
-			default:
-			}
-			waitWebSocketAdmission(t, s.admission, 1, 1)
-			if kind == "cleared-then-cancelled" {
-				cancel()
-			} else {
-				held.release()
-			}
-			select {
-			case got := <-results:
-				got.lease.release()
-				if kind == "cleared-then-cancelled" {
-					if !errors.Is(got.err, context.Canceled) {
-						t.Fatalf("cancellation=%v", got.err)
-					}
-				} else if got.err != nil {
-					t.Fatalf("renewed admission=%v", got.err)
+			synctest.Test(t, func(t *testing.T) {
+				s := lifecycleFixture(t)
+				s.admission.limit = 1
+				key := admissionKeyFor(accounts.ProviderClaude, "later", "claude-sonnet")
+				originalEnd := time.Now().Add(200 * time.Millisecond)
+				if err := s.AccountRef.policyStore.Update(accounts.ProviderClaude, "later", accounts.AccountPolicy{Enabled: true, EndsAt: originalEnd}); err != nil {
+					t.Fatal(err)
 				}
-			case <-time.After(time.Second):
-				t.Fatal("renewed request did not finish")
-			}
-			held.release()
-			if free, load := s.admission.freeLoad(key); !free || load != 0 {
-				t.Fatalf("slot leaked: free=%v load=%d", free, load)
-			}
+				held, ok := s.admission.tryAcquire(key, admissionSessionKey{})
+				if !ok {
+					t.Fatal("could not occupy slot")
+				}
+				defer held.release()
+				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				defer cancel()
+				type result struct {
+					lease *admissionLease
+					err   error
+				}
+				results := make(chan result, 1)
+				go func() {
+					lease, err := s.acquireAccountAdmission(ctx, key, admissionSessionKey{agent: "claude", session: "renewed"})
+					results <- result{lease, err}
+				}()
+				synctest.Wait()
+				waitWebSocketAdmission(t, s.admission, 1, 1)
+				renewedEnd := time.Time{}
+				if kind == "extended" {
+					renewedEnd = time.Now().Add(time.Hour)
+				}
+				if err := s.AccountRef.policyStore.Update(accounts.ProviderClaude, "later", accounts.AccountPolicy{Enabled: true, EndsAt: renewedEnd}); err != nil {
+					t.Fatal(err)
+				}
+				<-time.After(time.Until(originalEnd) + 40*time.Millisecond)
+				select {
+				case got := <-results:
+					got.lease.release()
+					t.Fatalf("obsolete deadline ended renewed wait: %v", got.err)
+				default:
+				}
+				synctest.Wait()
+				waitWebSocketAdmission(t, s.admission, 1, 1)
+				if kind == "cleared-then-cancelled" {
+					cancel()
+				} else {
+					held.release()
+				}
+				select {
+				case got := <-results:
+					got.lease.release()
+					if kind == "cleared-then-cancelled" {
+						if !errors.Is(got.err, context.Canceled) {
+							t.Fatalf("cancellation=%v", got.err)
+						}
+					} else if got.err != nil {
+						t.Fatalf("renewed admission=%v", got.err)
+					}
+				case <-time.After(time.Second):
+					t.Fatal("renewed request did not finish")
+				}
+				held.release()
+				if free, load := s.admission.freeLoad(key); !free || load != 0 {
+					t.Fatalf("slot leaked: free=%v load=%d", free, load)
+				}
+			})
 		})
 	}
 }

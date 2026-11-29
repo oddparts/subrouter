@@ -118,7 +118,8 @@ func TestQwenSubscriptionServerStatusRecoveryUsesAccountTransaction(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	// Leave room for the disk commits after the simulated lock contention.
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	statuses := ref.UsageStatuses(ctx)
 	if ctx.Err() != nil || rotations.Load() != 1 || len(statuses) != 1 || !statuses[0].AuthValid || statuses[0].Error != "" {

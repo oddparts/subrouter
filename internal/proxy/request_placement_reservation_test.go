@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"oddparts.dev/subrouter/internal/accounts"
@@ -17,11 +18,15 @@ import (
 )
 
 func TestHTTPFreshPlacementsReserveAcrossConcurrentSnapshots(t *testing.T) {
-	testHTTPPlacementsReserveAcrossConcurrentSnapshots(t, false)
+	synctest.Test(t, func(t *testing.T) {
+		testHTTPPlacementsReserveAcrossConcurrentSnapshots(t, false)
+	})
 }
 
 func TestHTTPStickyMigrationsReserveAcrossConcurrentSnapshots(t *testing.T) {
-	testHTTPPlacementsReserveAcrossConcurrentSnapshots(t, true)
+	synctest.Test(t, func(t *testing.T) {
+		testHTTPPlacementsReserveAcrossConcurrentSnapshots(t, true)
+	})
 }
 
 func testHTTPPlacementsReserveAcrossConcurrentSnapshots(t *testing.T, migrateSticky bool) {

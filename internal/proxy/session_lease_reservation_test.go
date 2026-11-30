@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"oddparts.dev/subrouter/internal/accounts"
@@ -38,6 +39,10 @@ func (b *leasePlacementSnapshotBarrier) WithAttrs([]slog.Attr) slog.Handler { re
 func (b *leasePlacementSnapshotBarrier) WithGroup(string) slog.Handler      { return b }
 
 func TestFreshLeasePlacementReservesAtomicallyAcrossConcurrentSnapshots(t *testing.T) {
+	synctest.Test(t, testFreshLeasePlacementReservesAtomically)
+}
+
+func testFreshLeasePlacementReservesAtomically(t *testing.T) {
 	const placements = 50
 	const model = "gemini-2.5-pro"
 	candidates := []accounts.Account{

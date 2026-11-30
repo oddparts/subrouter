@@ -3,6 +3,11 @@ description: Install the Go, GoReleaser, and container build tools
 runs:
   using: composite
   steps:
+    - name: Trust the CI checkout
+      shell: sh
+      # The checkout owner can differ from both the build and test users.
+      run: |
+        printf 'GIT_CONFIG_COUNT=1\nGIT_CONFIG_KEY_0=safe.directory\nGIT_CONFIG_VALUE_0=%s\n' "$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
     - name: Install system packages
       shell: sh
       run: |

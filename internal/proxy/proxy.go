@@ -9271,7 +9271,7 @@ func (s Server) captureRequestBody(r *http.Request, requestID, agentType, sessio
 		return
 	}
 	if s.Transcripts.SegmentMode() {
-		r.Body = newRequestBodyCapture(r.Body, s.Transcripts, requestID, agentType, sessionID, r.Header.Get("Content-Encoding"))
+		r.Body = newRequestBodyCapture(r.Body, r.ContentLength, s.Transcripts, requestID, agentType, sessionID, r.Header.Get("Content-Encoding"))
 		return
 	}
 	r.Body = newStreamingTranscriptReadCloser(streamingTranscriptConfig{

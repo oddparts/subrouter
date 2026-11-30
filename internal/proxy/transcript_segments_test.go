@@ -283,6 +283,70 @@ func TestSegmentTranscriptsRebuildEveryBodyExactly(t *testing.T) {
 // fakeBlobStore speaks the part of the Blob service REST API the recorder
 // and exporter use: Put Block (checking Content-MD5), Put Block List, Put
 // Blob, and ranged Get Blob.
+func TestSegmentCaptureIndexesRequestBeforeAsynchronousClose(t *testing.T) {
+	store := newFakeBlobStore(t)
+	defer store.server.Close()
+	client, err := transcript.NewAzureBlobClient(transcript.AzureBlobClientConfig{
+		Destination: store.server.URL + "/calls", SASToken: "sv=test&sp=cw", MaxBytesPerSecond: -1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recorder, err := transcript.NewSegmentRecorder(transcript.SegmentConfig{Uploader: client, Host: "test-router"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer recorder.Close()
+
+	const agent, sessionID, requestID = "codex", "test-session", "request-1"
+	body := []byte(`{"input":"test"}`)
+	req := httptest.NewRequest(http.MethodPost, "/v1/other", bytes.NewReader(body))
+	recorder.RecordRequestMeta(agent, sessionID, "127.0.0.1:1234", map[string]any{
+		"request_id": requestID, "transport": "http", "method": req.Method, "path": req.URL.Path,
+	})
+	Server{Transcripts: recorder}.captureRequestBody(req, requestID, agent, sessionID)
+	// A transport can finish sending the known-length body before Close
+	// runs, and complete the response in that interval.
+	if n, err := req.Body.Read(make([]byte, len(body))); n != len(body) || err != nil {
+		t.Fatalf("read without EOF: n=%d err=%v", n, err)
+	}
+	reply := []byte(`{"ok":true}`)
+	replyHash := sha256.Sum256(reply)
+	payload := map[string]any{"request_id": requestID, "status": http.StatusOK}
+	recorder.RecordPayloadChunk(agent, sessionID, "http_body", "upstream_to_client", "response", 0, 0, reply, payload)
+	recorder.RecordPayloadSummary(agent, sessionID, "http_body", "upstream_to_client", "response", int64(len(reply)), hex.EncodeToString(replyHash[:]), 1, payload)
+	if err := req.Body.Close(); err != nil {
+		t.Fatal(err)
+	}
+	recorder.SealSegment()
+
+	rows := 0
+	for name, data := range store.blobs() {
+		if !strings.HasPrefix(name, "calls/index/v1/") {
+			continue
+		}
+		if err := transcript.ReadIndexRows(bytes.NewReader(data), func(row transcript.IndexRow) error {
+			rows++
+			call, err := transcript.ExportCall(row, func(blob string, offset, length int64) ([]byte, error) {
+				return client.ReadRange(t.Context(), blob, offset, length)
+			})
+			if err != nil {
+				return err
+			}
+			requestHash := sha256.Sum256(body)
+			if !call.Verified || call.Request == nil || call.Request.SHA256 != hex.EncodeToString(requestHash[:]) {
+				t.Errorf("request missing or corrupted in completed call: request bytes=%d", row.RequestBytes)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if rows != 1 {
+		t.Fatalf("index rows=%d, want 1", rows)
+	}
+}
+
 type fakeBlobStore struct {
 	server    *httptest.Server
 	mu        sync.Mutex

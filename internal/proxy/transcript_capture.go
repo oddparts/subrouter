@@ -75,25 +75,26 @@ const requestBodyMaxWhole = 64 << 20
 // is read exactly once, by the transport) as one whole body in segment mode.
 type requestBodyCapture struct {
 	io.ReadCloser
-	recorder  *transcript.Recorder
-	requestID string
-	agentType string
-	sessionID string
-	encoding  string
-	streamID  string
+	recorder      *transcript.Recorder
+	requestID     string
+	agentType     string
+	sessionID     string
+	encoding      string
+	streamID      string
+	contentLength int64
 
 	mu       sync.Mutex
 	buf      []byte
 	hasher   hash.Hash
 	offset   int64
 	chunked  bool
-	sawEOF   bool
+	complete bool
 	finished sync.Once
 }
 
-func newRequestBodyCapture(body io.ReadCloser, recorder *transcript.Recorder, requestID, agentType, sessionID, encoding string) *requestBodyCapture {
+func newRequestBodyCapture(body io.ReadCloser, contentLength int64, recorder *transcript.Recorder, requestID, agentType, sessionID, encoding string) *requestBodyCapture {
 	return &requestBodyCapture{
-		ReadCloser: body, recorder: recorder, requestID: requestID,
+		ReadCloser: body, contentLength: contentLength, recorder: recorder, requestID: requestID,
 		agentType: agentType, sessionID: sessionID, encoding: encoding,
 		streamID: nextTranscriptStreamID(), hasher: sha256.New(),
 	}
@@ -128,8 +129,10 @@ func (c *requestBodyCapture) Read(p []byte) (int, error) {
 			c.buf = append(c.buf, chunk...)
 		}
 	}
-	if err == io.EOF {
-		c.sawEOF = true
+	// RoundTrip can make the response available before it closes the request
+	// body. Index a complete known-length body before the final read returns.
+	if err == io.EOF || (err == nil && c.contentLength > 0 && c.offset+int64(len(c.buf)) == c.contentLength) {
+		c.complete = true
 		c.finishLocked()
 	}
 	return n, err
@@ -146,7 +149,7 @@ func (c *requestBodyCapture) Close() error {
 func (c *requestBodyCapture) finishLocked() {
 	c.finished.Do(func() {
 		payload := c.payload()
-		if !c.sawEOF {
+		if !c.complete {
 			// The transport stopped reading early (an upstream error or a
 			// cancelled request): what was read is recorded, marked partial.
 			payload["partial"] = true

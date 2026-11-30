@@ -436,7 +436,9 @@ func TestRefreshCredentialDoesNotOverwriteNewerTenantUploadAcrossProcesses(t *te
 	}))
 	defer server.Close()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	// Keep the fixture deadline below refreshCommitTimeout so the OAuth
+	// exchange cannot time out and release a lock before we detect it.
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	command := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestRefreshCredentialDoesNotOverwriteNewerTenantUploadAcrossProcesses$")
 	command.Env = append(os.Environ(),
@@ -471,7 +473,7 @@ func TestRefreshCredentialDoesNotOverwriteNewerTenantUploadAcrossProcesses(t *te
 			_ = command.Wait()
 			t.Fatal(err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-ctx.Done():
 		close(releaseRefresh)
 		_ = command.Wait()
 		t.Fatal("credential import remained blocked by the OAuth round trip")

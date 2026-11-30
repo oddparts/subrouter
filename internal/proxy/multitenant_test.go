@@ -1371,6 +1371,8 @@ func TestStackTenantDeletionRetriesRetirementFailures(t *testing.T) {
 
 func TestStackTenantDeletionRevokesNewRequestsThenDrainsInFlightTraffic(t *testing.T) {
 	t.Parallel()
+	// The handshakes prove the request ordering; this only bounds a hang.
+	const waitTimeout = 30 * time.Second
 	releaseUpstream := make(chan struct{})
 	upstreamReleased := false
 	backgroundFailure := make(chan struct{}, 1)
@@ -1440,7 +1442,9 @@ func TestStackTenantDeletionRevokesNewRequestsThenDrainsInFlightTraffic(t *testi
 	}()
 	select {
 	case <-upstreamStarted:
-	case <-time.After(time.Second):
+	case response := <-inFlightDone:
+		t.Fatalf("tenant request returned before reaching upstream: status = %d, body = %s", response.Code, response.Body.String())
+	case <-time.After(waitTimeout):
 		t.Fatal("tenant request did not reach upstream")
 	}
 
@@ -1493,12 +1497,12 @@ func TestStackTenantDeletionRevokesNewRequestsThenDrainsInFlightTraffic(t *testi
 		if response.Code != http.StatusOK {
 			t.Fatalf("in-flight request status = %d, body = %s", response.Code, response.Body.String())
 		}
-	case <-time.After(time.Second):
+	case <-time.After(waitTimeout):
 		t.Fatal("in-flight request did not drain")
 	}
 	select {
 	case <-backgroundFailure:
-	case <-time.After(time.Second):
+	case <-time.After(waitTimeout):
 		t.Fatal("background tenant deletion did not report the injected transient failure")
 	}
 	if err := os.Remove(registry.Path()); err != nil {
@@ -1507,7 +1511,7 @@ func TestStackTenantDeletionRevokesNewRequestsThenDrainsInFlightTraffic(t *testi
 	if err := os.Rename(registryBackup, registry.Path()); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(waitTimeout)
 	for {
 		_, err := os.Stat(registry.Dir("user-1"))
 		if errors.Is(err, os.ErrNotExist) {

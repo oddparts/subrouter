@@ -155,7 +155,7 @@ func (s Server) markAccountExhaustedFromResponseBodyForAccount(account accounts.
 		return
 	}
 	if account.Provider.Family() == accounts.ProviderQwen {
-		if until, ok := qwenQuotaExpiry(body, time.Now()); ok {
+		if until, ok := qwenQuotaExpiry(account.Provider, body, time.Now()); ok {
 			if account.Provider == accounts.ProviderQwenOAuth && s.AccountRef != nil {
 				// Quota belongs to the membership, not its rotating OAuth token.
 				// Validate and mark under the snapshot lock so a late response

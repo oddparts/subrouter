@@ -432,7 +432,7 @@ func TestQwenErrorJSONFindsTheFirstDataLine(t *testing.T) {
 func TestQwenQuotaBodiesAreReadThroughSSEFraming(t *testing.T) {
 	reset := time.Now().Add(48 * time.Hour).Truncate(time.Second)
 	body := []byte(fmt.Sprintf("event: error\ndata: {\"error\":{\"code\":\"insufficient_quota\",\"quota\":{\"reset_at\":%d}}}\n\n", reset.Unix()))
-	if until, ok := qwenQuotaExpiry(body, time.Now()); !ok || !until.Equal(reset) {
+	if until, ok := qwenQuotaExpiry(accounts.ProviderQwenOAuth, body, time.Now()); !ok || !until.Equal(reset) {
 		t.Fatalf("qwenQuotaExpiry = %v, %v; want %v", until, ok, reset)
 	}
 	if !qwenQuotaFailureJSON(accounts.ProviderQwenOAuth, body) {
@@ -444,5 +444,24 @@ func TestQwenQuotaBodiesAreReadThroughSSEFraming(t *testing.T) {
 	}
 	if qwenQuotaFailureJSON(accounts.ProviderQwenToken, []byte(`{"error":{"code":"insufficient_quota","message":"You exceeded your current quota, please check your plan."}}`)) {
 		t.Fatal("a per-minute Token Plan throttle read as quota exhaustion")
+	}
+}
+
+func TestModelStudioPlanWindowHoldsUntilItsReset(t *testing.T) {
+	now := time.Date(2026, 11, 30, 9, 0, 0, 0, time.UTC) // a Monday, 17:00 in UTC+8
+	window := func(message string) (time.Time, bool) {
+		return qwenQuotaExpiry(accounts.ProviderQwenToken, []byte(`{"error":{"code":"insufficient_quota","message":"`+message+`"}}`), now)
+	}
+	if until, ok := window("hour allocated quota exceeded"); !ok || !until.Equal(now.Add(5*time.Hour)) {
+		t.Errorf("5-hour window held until %v, %v", until, ok)
+	}
+	if until, ok := window("week allocated quota exceeded"); !ok || !until.Equal(time.Date(2026, 12, 6, 16, 0, 0, 0, time.UTC)) {
+		t.Errorf("weekly window held until %v, %v; want next Monday 00:00 UTC+8", until, ok)
+	}
+	if until, ok := window("month allocated quota exceeded"); !ok || !until.Equal(now.Add(24*time.Hour)) {
+		t.Errorf("monthly window held until %v, %v; want a daily recheck", until, ok)
+	}
+	if _, ok := window("Allocated quota exceeded, please increase your quota limit."); ok {
+		t.Error("a per-minute throttle got a plan-window hold")
 	}
 }

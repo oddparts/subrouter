@@ -546,7 +546,7 @@ func TestHandlerFailsOverBetweenQwenTokenPlanAccounts(t *testing.T) {
 		switch auth {
 		case "Bearer token-primary":
 			w.WriteHeader(http.StatusTooManyRequests)
-			_, _ = io.WriteString(w, `{"error":{"code":"Throttling.AllocationQuota","message":"Allocated quota exceeded"}}`)
+			_, _ = io.WriteString(w, `{"error":{"code":"Throttling.AllocationQuota","message":"month allocated quota exceeded"}}`)
 		case "Bearer token-secondary":
 			_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"ok"}}]}`)
 		default:
@@ -649,23 +649,34 @@ func TestQwenTokenThrottlesKeepTheKeyAndQuotaEvidenceHoldsItOut(t *testing.T) {
 		name, body string
 		status     int
 		exhausted  bool
+		anthropic  bool
 	}{
-		{"throttling", `{"error":{"code":"Throttling","message":"Requests throttling triggered."}}`, 429, false},
-		{"rate quota", `{"error":{"code":"Throttling.RateQuota","message":"Requests rate limit exceeded"}}`, 429, false},
-		{"limit requests", `{"error":{"code":"limit_requests","message":"You exceeded your current requests list."}}`, 429, false},
-		{"limit requests camel", `{"code":"LimitRequests","message":"Requests rate limit exceeded"}`, 429, false},
-		{"burst rate", `{"error":{"code":"Throttling.BurstRate","message":"Request rate increased too quickly."}}`, 429, false},
-		{"limit burst rate", `{"error":{"code":"limit_burst_rate"}}`, 429, false},
-		{"concurrency", `{"error":{"code":"Throttling.Concurrency"}}`, 429, false},
-		{"rate limit exceeded", `{"error":{"type":"rate_limit_exceeded"}}`, 429, false},
-		{"resource exhausted", `{"error":{"code":"Throttling.ResourceExhausted"}}`, 429, false},
-		{"framed rate quota", "event: error\nid: 1\ndata: {\"error\":{\"code\":\"Throttling.RateQuota\"}}\n\ndata: [DONE]\n", 429, false},
-		{"per-minute insufficient quota", `{"error":{"code":"insufficient_quota","message":"You exceeded your current quota, please check your plan and billing details."}}`, 429, false},
-		{"monthly allocated quota", `{"error":{"code":"insufficient_quota","message":"Allocated quota exceeded for this month, please wait for the next cycle."}}`, 429, true},
-		{"commodity not purchased", `{"error":{"code":"CommodityNotPurchased"}}`, 400, true},
-		{"prepaid bill overdue", `{"code":"PrepaidBillOverdue","message":"The prepaid bill is overdue."}`, 400, true},
-		{"postpaid bill overdue", `{"error":{"code":"PostpaidBillOverdue"}}`, 400, true},
-		{"budget limit", `{"error":{"code":"BudgetLimitExceeded"}}`, 429, true},
+		{"throttling", `{"error":{"code":"Throttling","message":"Requests throttling triggered."}}`, 429, false, false},
+		{"rate quota", `{"error":{"code":"Throttling.RateQuota","message":"Requests rate limit exceeded"}}`, 429, false, false},
+		{"limit requests", `{"error":{"code":"limit_requests","message":"You exceeded your current requests list."}}`, 429, false, false},
+		{"limit requests camel", `{"code":"LimitRequests","message":"Requests rate limit exceeded"}`, 429, false, false},
+		{"burst rate", `{"error":{"code":"Throttling.BurstRate","message":"Request rate increased too quickly."}}`, 429, false, false},
+		{"limit burst rate", `{"error":{"code":"limit_burst_rate"}}`, 429, false, false},
+		{"concurrency", `{"error":{"code":"Throttling.Concurrency"}}`, 429, false, false},
+		{"rate limit exceeded", `{"error":{"type":"rate_limit_exceeded"}}`, 429, false, false},
+		{"resource exhausted", `{"error":{"code":"Throttling.ResourceExhausted"}}`, 429, false, false},
+		{"framed rate quota", "event: error\nid: 1\ndata: {\"error\":{\"code\":\"Throttling.RateQuota\"}}\n\ndata: [DONE]\n", 429, false, false},
+		{"per-minute insufficient quota", `{"error":{"code":"insufficient_quota","message":"You exceeded your current quota, please check your plan and billing details."}}`, 429, false, false},
+		{"monthly allocated quota", `{"error":{"code":"insufficient_quota","message":"Allocated quota exceeded for this month, please wait for the next cycle."}}`, 429, true, false},
+		{"commodity not purchased", `{"error":{"code":"CommodityNotPurchased"}}`, 400, true, false},
+		{"prepaid bill overdue", `{"code":"PrepaidBillOverdue","message":"The prepaid bill is overdue."}`, 400, true, false},
+		{"postpaid bill overdue", `{"error":{"code":"PostpaidBillOverdue"}}`, 400, true, false},
+		{"budget limit", `{"error":{"code":"BudgetLimitExceeded"}}`, 429, true, false},
+		{"per-minute allocation quota", `{"error":{"message":"Allocated quota exceeded, please increase your quota limit. For details, see: https://www.alibabacloud.com/help/en/model-studio/error-code#token-limit","type":"insufficient_quota","code":"insufficient_quota"}}`, 429, false, false},
+		{"allocation quota code", `{"error":{"code":"Throttling.AllocationQuota","message":"Allocated quota exceeded, please increase your quota limit."}}`, 429, false, false},
+		{"coding plan concurrency", `{"error":{"code":"Throttling.AllocationQuota","message":"concurrency allocated quota exceeded"}}`, 429, false, false},
+		{"coding plan usage", `{"error":{"message":"usage allocated quota exceeded"}}`, 429, false, false},
+		{"coding plan 5-hour", `{"error":{"code":"Throttling.AllocationQuota","message":"hour allocated quota exceeded"}}`, 429, true, false},
+		{"coding plan week", `{"error":{"code":"insufficient_quota","message":"week allocated quota exceeded"}}`, 429, true, false},
+		{"coding plan month", `{"error":{"message":"month allocated quota exceeded"}}`, 429, true, false},
+		{"anthropic rate limit", `{"type":"error","error":{"type":"rate_limit_error","message":"Requests rate limit exceeded"}}`, 429, false, true},
+		{"anthropic overloaded", `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`, 429, false, true},
+		{"anthropic weekly quota", `{"type":"error","error":{"type":"rate_limit_error","message":"week allocated quota exceeded"}}`, 429, true, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			failed := false
@@ -692,10 +703,17 @@ func TestQwenTokenThrottlesKeepTheKeyAndQuotaEvidenceHoldsItOut(t *testing.T) {
 				MaxBodyBytes:      1024,
 			}
 			req := httptest.NewRequest(http.MethodPost, "/qwen-token/v1/chat/completions", strings.NewReader(`{"model":"qwen4-max","messages":[]}`))
+			if tt.anthropic {
+				server.QwenAnthropicUpstream = mustParseURL(t, upstream.URL+"/apps/anthropic")
+				req = httptest.NewRequest(http.MethodPost, "/qwen-anthropic/v1/messages", strings.NewReader(`{"model":"qwen4-max","messages":[]}`))
+			}
 			req.Header.Set("X-Subrouter-Session", "qwen-throttle")
 			server.Handler().ServeHTTP(httptest.NewRecorder(), req)
 			if got := schedulerRef.Get().Exhausted(accounts.ProviderQwenToken, "qwen-token:only"); got != tt.exhausted {
 				t.Fatalf("exhausted = %v, want %v", got, tt.exhausted)
+			}
+			if until, held := schedulerRef.BlockedUntilFor(accounts.ProviderQwenToken, "qwen-token:only", "", time.Now()); tt.exhausted && strings.Contains(tt.body, "allocated quota") && (!held || until.Before(time.Now().Add(time.Hour))) {
+				t.Fatalf("plan-window quota held until %v (%v), want past the default ten minutes", until, held)
 			}
 		})
 	}

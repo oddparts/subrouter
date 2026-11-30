@@ -92,26 +92,39 @@ func modelStudioProvider(provider accounts.Provider) bool {
 	return provider == accounts.ProviderQwen || provider == accounts.ProviderQwenToken || provider == accounts.ProviderQwenAnthropic
 }
 
-// Model Studio also sends insufficient_quota for per-minute token throttles;
-// only an allocated hourly, weekly or monthly window is spent quota.
-var modelStudioAllocatedQuota = regexp.MustCompile(`(?i)allocated quota.*\b(hour|week|month)`)
+// Model Studio also says "allocated quota exceeded" for per-minute, rate and
+// concurrency throttles; only a 5-hour, weekly or monthly window is spent quota.
+var (
+	modelStudioAllocatedQuota = regexp.MustCompile(`(?i)allocated quota`)
+	modelStudioQuotaWindow    = regexp.MustCompile(`(?i)\b(hour|week|month)\b[^.]{0,20}allocated quota|allocated quota[^.]{0,40}\b(hour|week|month)`)
+)
 
 func (p qwenErrorEnvelope) codes() []string {
 	return []string{strings.ToLower(p.Error.Code), strings.ToLower(p.Error.Type), strings.ToLower(p.Code)}
+}
+
+func (p qwenErrorEnvelope) message() string { return p.Error.Message + " " + p.Message }
+
+// quotaWindow is the plan window a Model Studio message names: "hour", "week" or "month".
+func (p qwenErrorEnvelope) quotaWindow() string {
+	m := modelStudioQuotaWindow.FindStringSubmatch(p.message())
+	if m == nil {
+		return ""
+	}
+	return strings.ToLower(m[1] + m[2])
 }
 
 func (p qwenErrorEnvelope) quotaFailureFor(provider accounts.Provider) bool {
 	if !modelStudioProvider(provider) {
 		return p.quotaFailure()
 	}
+	if p.Error.Quota.ResetAt > 0 || p.quotaWindow() != "" {
+		return true
+	}
 	for _, code := range p.codes() {
 		switch code {
 		case "commoditynotpurchased", "prepaidbilloverdue", "postpaidbilloverdue", "budgetlimitexceeded", "quota_exceeded", "usage_limit_reached":
 			return true
-		case "insufficient_quota":
-			if p.Error.Quota.ResetAt > 0 || modelStudioAllocatedQuota.MatchString(p.Error.Message+" "+p.Message) {
-				return true
-			}
 		}
 	}
 	return false
@@ -119,15 +132,38 @@ func (p qwenErrorEnvelope) quotaFailureFor(provider accounts.Provider) bool {
 
 // Model Studio's rate, burst, concurrency and serving-overload limits recover
 // on retry, usually within a minute; they say nothing about the key's quota.
+// The Token Plan's Anthropic endpoint may use Anthropic's error types.
 func (p qwenErrorEnvelope) transientThrottle() bool {
 	for _, code := range p.codes() {
 		switch code {
 		case "throttling", "throttling.ratequota", "limitrequests", "limit_requests", "throttling.burstrate", "limit_burst_rate",
-			"throttling.concurrency", "rate_limit_exceeded", "throttling.resourceexhausted", "throttling.serviceoverloaded", "insufficient_quota":
+			"throttling.concurrency", "rate_limit_exceeded", "throttling.resourceexhausted", "throttling.serviceoverloaded",
+			"throttling.allocationquota", "insufficient_quota", "rate_limit_error", "overloaded_error":
 			return true
 		}
 	}
-	return false
+	return modelStudioAllocatedQuota.MatchString(p.message())
+}
+
+// modelStudioQuotaExpiry is when a named plan window resets: 5 hours on, the
+// next Monday 00:00 UTC+8, or for a month (whose renewal day is not in the
+// body) a daily recheck.
+func modelStudioQuotaExpiry(window string, now time.Time) (time.Time, bool) {
+	switch window {
+	case "hour":
+		return now.Add(5 * time.Hour), true
+	case "week":
+		local := now.In(time.FixedZone("UTC+8", 8*60*60))
+		midnight := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, local.Location())
+		days := (8 - int(midnight.Weekday())) % 7
+		if days == 0 {
+			days = 7
+		}
+		return midnight.AddDate(0, 0, days), true
+	case "month":
+		return now.Add(24 * time.Hour), true
+	}
+	return time.Time{}, false
 }
 
 // qwenErrorJSON returns the first SSE data line of an error body Model Studio
@@ -157,10 +193,16 @@ func responseQwenTransientThrottle(response *http.Response) (bool, error) {
 	return payload.transientThrottle(), err
 }
 
-func qwenQuotaExpiry(body []byte, now time.Time) (time.Time, bool) {
+func qwenQuotaExpiry(provider accounts.Provider, body []byte, now time.Time) (time.Time, bool) {
 	var payload qwenErrorEnvelope
-	if json.Unmarshal(qwenErrorJSON(body), &payload) != nil || !payload.quotaFailure() || payload.Error.Quota.ResetAt <= 0 {
+	if json.Unmarshal(qwenErrorJSON(body), &payload) != nil || !payload.quotaFailureFor(provider) {
 		return time.Time{}, false
+	}
+	if payload.Error.Quota.ResetAt <= 0 {
+		if !modelStudioProvider(provider) {
+			return time.Time{}, false
+		}
+		return modelStudioQuotaExpiry(payload.quotaWindow(), now)
 	}
 	until := time.Unix(payload.Error.Quota.ResetAt, 0)
 	if until.Before(now.Add(time.Minute)) {

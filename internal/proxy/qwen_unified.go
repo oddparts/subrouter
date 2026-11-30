@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
@@ -28,13 +29,15 @@ func (s Server) selectedAccountProvider(ctx context.Context, provider accounts.P
 
 type qwenErrorEnvelope struct {
 	Error struct {
-		Code  string `json:"code"`
-		Type  string `json:"type"`
-		Quota struct {
+		Code    string `json:"code"`
+		Type    string `json:"type"`
+		Message string `json:"message"`
+		Quota   struct {
 			ResetAt int64 `json:"reset_at"`
 		} `json:"quota"`
 	} `json:"error"`
-	Code string `json:"code"`
+	Code    string `json:"code"`
+	Message string `json:"message"`
 }
 
 func qwenErrorFromResponse(response *http.Response) (qwenErrorEnvelope, error) {
@@ -83,41 +86,80 @@ func (p qwenErrorEnvelope) quotaFailure() bool {
 	return false
 }
 
-// Model Studio's serving overload is provider-wide, not this key's quota.
-func (p qwenErrorEnvelope) serviceOverloaded() bool {
-	return strings.EqualFold(p.Error.Code, "Throttling.ServiceOverloaded") ||
-		strings.EqualFold(p.Error.Type, "Throttling.ServiceOverloaded")
+// modelStudioProvider is a key on Alibaba Model Studio (Coding Plan or Token
+// Plan); qwen.ai subscriptions keep their own quota codes.
+func modelStudioProvider(provider accounts.Provider) bool {
+	return provider == accounts.ProviderQwen || provider == accounts.ProviderQwenToken || provider == accounts.ProviderQwenAnthropic
 }
 
-// qwenErrorJSON unwraps an error body Model Studio sent as one SSE data line.
+// Model Studio also sends insufficient_quota for per-minute token throttles;
+// only an allocated hourly, weekly or monthly window is spent quota.
+var modelStudioAllocatedQuota = regexp.MustCompile(`(?i)allocated quota.*\b(hour|week|month)`)
+
+func (p qwenErrorEnvelope) codes() []string {
+	return []string{strings.ToLower(p.Error.Code), strings.ToLower(p.Error.Type), strings.ToLower(p.Code)}
+}
+
+func (p qwenErrorEnvelope) quotaFailureFor(provider accounts.Provider) bool {
+	if !modelStudioProvider(provider) {
+		return p.quotaFailure()
+	}
+	for _, code := range p.codes() {
+		switch code {
+		case "commoditynotpurchased", "prepaidbilloverdue", "postpaidbilloverdue", "budgetlimitexceeded", "quota_exceeded", "usage_limit_reached":
+			return true
+		case "insufficient_quota":
+			if p.Error.Quota.ResetAt > 0 || modelStudioAllocatedQuota.MatchString(p.Error.Message+" "+p.Message) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Model Studio's rate, burst, concurrency and serving-overload limits recover
+// on retry, usually within a minute; they say nothing about the key's quota.
+func (p qwenErrorEnvelope) transientThrottle() bool {
+	for _, code := range p.codes() {
+		switch code {
+		case "throttling", "throttling.ratequota", "limitrequests", "limit_requests", "throttling.burstrate", "limit_burst_rate",
+			"throttling.concurrency", "rate_limit_exceeded", "throttling.resourceexhausted", "throttling.serviceoverloaded", "insufficient_quota":
+			return true
+		}
+	}
+	return false
+}
+
+// qwenErrorJSON returns the first SSE data line of an error body Model Studio
+// sent as an event stream, or the body itself.
 func qwenErrorJSON(body []byte) []byte {
-	trimmed := bytes.TrimSpace(body)
-	if data, ok := bytes.CutPrefix(trimmed, []byte("data:")); ok {
-		line, _, _ := bytes.Cut(data, []byte("\n"))
-		return bytes.TrimSpace(line)
+	for _, line := range bytes.Split(body, []byte("\n")) {
+		if data, ok := bytes.CutPrefix(bytes.TrimSpace(line), []byte("data:")); ok {
+			return bytes.TrimSpace(data)
+		}
 	}
 	return body
 }
 
 // Qwen.ai reports exhausted subscription credits as 402 insufficient_quota.
 // A billing status without this account-quota evidence is not safe to replay.
-func responseQwenQuotaFailure(response *http.Response) (bool, error) {
+func responseQwenQuotaFailure(response *http.Response, provider accounts.Provider) (bool, error) {
 	payload, err := qwenErrorFromResponse(response)
-	return payload.quotaFailure(), err
+	return payload.quotaFailureFor(provider), err
 }
 
-// A serving-overload 429 may try another key but must not hold this one out.
-func responseQwenServiceOverload(response *http.Response) (bool, error) {
+// A throttle 429 may try another key but must not hold this one out.
+func responseQwenTransientThrottle(response *http.Response) (bool, error) {
 	if response == nil || response.StatusCode != http.StatusTooManyRequests {
 		return false, nil
 	}
 	payload, err := qwenErrorFromResponse(response)
-	return payload.serviceOverloaded(), err
+	return payload.transientThrottle(), err
 }
 
 func qwenQuotaExpiry(body []byte, now time.Time) (time.Time, bool) {
 	var payload qwenErrorEnvelope
-	if json.Unmarshal(body, &payload) != nil || !payload.quotaFailure() || payload.Error.Quota.ResetAt <= 0 {
+	if json.Unmarshal(qwenErrorJSON(body), &payload) != nil || !payload.quotaFailure() || payload.Error.Quota.ResetAt <= 0 {
 		return time.Time{}, false
 	}
 	until := time.Unix(payload.Error.Quota.ResetAt, 0)
@@ -130,7 +172,7 @@ func qwenQuotaExpiry(body []byte, now time.Time) (time.Time, bool) {
 	return until, true
 }
 
-func qwenQuotaFailureJSON(body []byte) bool {
+func qwenQuotaFailureJSON(provider accounts.Provider, body []byte) bool {
 	var payload qwenErrorEnvelope
-	return json.Unmarshal(body, &payload) == nil && payload.quotaFailure()
+	return json.Unmarshal(qwenErrorJSON(body), &payload) == nil && payload.quotaFailureFor(provider)
 }

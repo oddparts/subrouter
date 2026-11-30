@@ -414,3 +414,35 @@ func TestQwenExhaustedExplicitRouteReportsPoolStatusAndUnifiedUsesTokenPlan(t *t
 		t.Fatalf("quota-held subscription retried or backend route leaked: OAuth=%d Token=%d", oauthCalls.Load(), tokenCalls.Load())
 	}
 }
+
+func TestQwenErrorJSONFindsTheFirstDataLine(t *testing.T) {
+	const payload = `{"error":{"code":"Throttling.RateQuota"}}`
+	for _, body := range []string{
+		payload,
+		"data: " + payload,
+		"event: error\nid: 7\ndata: " + payload + "\n\ndata: [DONE]\n",
+		"\n:keepalive\r\ndata:" + payload + "\r\ndata: {\"error\":{\"code\":\"other\"}}\n",
+	} {
+		if got := string(qwenErrorJSON([]byte(body))); got != payload {
+			t.Errorf("qwenErrorJSON(%q) = %q", body, got)
+		}
+	}
+}
+
+func TestQwenQuotaBodiesAreReadThroughSSEFraming(t *testing.T) {
+	reset := time.Now().Add(48 * time.Hour).Truncate(time.Second)
+	body := []byte(fmt.Sprintf("event: error\ndata: {\"error\":{\"code\":\"insufficient_quota\",\"quota\":{\"reset_at\":%d}}}\n\n", reset.Unix()))
+	if until, ok := qwenQuotaExpiry(body, time.Now()); !ok || !until.Equal(reset) {
+		t.Fatalf("qwenQuotaExpiry = %v, %v; want %v", until, ok, reset)
+	}
+	if !qwenQuotaFailureJSON(accounts.ProviderQwenOAuth, body) {
+		t.Fatal("SSE-framed subscription quota body was not recognised")
+	}
+	allocated := []byte("data: {\"error\":{\"code\":\"insufficient_quota\",\"message\":\"Allocated quota exceeded for this month.\"}}\n")
+	if !qwenQuotaFailureJSON(accounts.ProviderQwenToken, allocated) {
+		t.Fatal("SSE-framed Token Plan monthly quota body was not recognised")
+	}
+	if qwenQuotaFailureJSON(accounts.ProviderQwenToken, []byte(`{"error":{"code":"insufficient_quota","message":"You exceeded your current quota, please check your plan."}}`)) {
+		t.Fatal("a per-minute Token Plan throttle read as quota exhaustion")
+	}
+}

@@ -642,6 +642,65 @@ func TestQwenTokenServiceOverloadDoesNotExhaustTheOnlyAccount(t *testing.T) {
 	}
 }
 
+// Model Studio's rate, burst, concurrency and per-minute token throttles recover
+// within a minute; only allocated-window quota or billing evidence holds a key out.
+func TestQwenTokenThrottlesKeepTheKeyAndQuotaEvidenceHoldsItOut(t *testing.T) {
+	for _, tt := range []struct {
+		name, body string
+		status     int
+		exhausted  bool
+	}{
+		{"throttling", `{"error":{"code":"Throttling","message":"Requests throttling triggered."}}`, 429, false},
+		{"rate quota", `{"error":{"code":"Throttling.RateQuota","message":"Requests rate limit exceeded"}}`, 429, false},
+		{"limit requests", `{"error":{"code":"limit_requests","message":"You exceeded your current requests list."}}`, 429, false},
+		{"limit requests camel", `{"code":"LimitRequests","message":"Requests rate limit exceeded"}`, 429, false},
+		{"burst rate", `{"error":{"code":"Throttling.BurstRate","message":"Request rate increased too quickly."}}`, 429, false},
+		{"limit burst rate", `{"error":{"code":"limit_burst_rate"}}`, 429, false},
+		{"concurrency", `{"error":{"code":"Throttling.Concurrency"}}`, 429, false},
+		{"rate limit exceeded", `{"error":{"type":"rate_limit_exceeded"}}`, 429, false},
+		{"resource exhausted", `{"error":{"code":"Throttling.ResourceExhausted"}}`, 429, false},
+		{"framed rate quota", "event: error\nid: 1\ndata: {\"error\":{\"code\":\"Throttling.RateQuota\"}}\n\ndata: [DONE]\n", 429, false},
+		{"per-minute insufficient quota", `{"error":{"code":"insufficient_quota","message":"You exceeded your current quota, please check your plan and billing details."}}`, 429, false},
+		{"monthly allocated quota", `{"error":{"code":"insufficient_quota","message":"Allocated quota exceeded for this month, please wait for the next cycle."}}`, 429, true},
+		{"commodity not purchased", `{"error":{"code":"CommodityNotPurchased"}}`, 400, true},
+		{"prepaid bill overdue", `{"code":"PrepaidBillOverdue","message":"The prepaid bill is overdue."}`, 400, true},
+		{"postpaid bill overdue", `{"error":{"code":"PostpaidBillOverdue"}}`, 400, true},
+		{"budget limit", `{"error":{"code":"BudgetLimitExceeded"}}`, 429, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			failed := false
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if !failed {
+					failed = true
+					w.WriteHeader(tt.status)
+					_, _ = io.WriteString(w, tt.body)
+					return
+				}
+				_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+			}))
+			defer upstream.Close()
+			store, err := session.NewStore(filepath.Join(t.TempDir(), "sessions.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			schedulerRef := selectacct.NewSchedulerRef(selectacct.NewScheduler(nil))
+			server := Server{
+				Accounts:          []accounts.Account{{ID: "qwen-token:only", Provider: accounts.ProviderQwenToken, AuthMode: accounts.AuthModeAPIKey, Token: "token-only"}},
+				Sessions:          store,
+				SchedulerRef:      schedulerRef,
+				QwenTokenUpstream: mustParseURL(t, upstream.URL+"/compatible-mode/v1"),
+				MaxBodyBytes:      1024,
+			}
+			req := httptest.NewRequest(http.MethodPost, "/qwen-token/v1/chat/completions", strings.NewReader(`{"model":"qwen4-max","messages":[]}`))
+			req.Header.Set("X-Subrouter-Session", "qwen-throttle")
+			server.Handler().ServeHTTP(httptest.NewRecorder(), req)
+			if got := schedulerRef.Get().Exhausted(accounts.ProviderQwenToken, "qwen-token:only"); got != tt.exhausted {
+				t.Fatalf("exhausted = %v, want %v", got, tt.exhausted)
+			}
+		})
+	}
+}
+
 func TestQwenAnthropicFailoverSharesExhaustionWithTokenPlan(t *testing.T) {
 	var attempts []string
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {

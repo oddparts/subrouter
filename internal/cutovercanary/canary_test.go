@@ -833,21 +833,35 @@ func TestCodexCanaryUsesBackendCompatibleRequestShape(t *testing.T) {
 	}
 }
 
-func TestFailedSessionCleanupPreservesJournal(t *testing.T) {
-	dir := privateDir(t)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusInternalServerError)
-	}))
-	defer server.Close()
-	client, err := newAPIClient(HTTPConfig{BaseURL: server.URL, TimeoutSeconds: 1, MaxResponseBytes: 1024}, false)
+type journalCleanupTransport http.HandlerFunc
+
+func (handler journalCleanupTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	response := httptest.NewRecorder()
+	handler(response, r)
+	return response.Result(), nil
+}
+
+func journalCleanupTestClient(t *testing.T, handler http.HandlerFunc) *apiClient {
+	t.Helper()
+	client, err := newAPIClient(HTTPConfig{BaseURL: "http://127.0.0.1", TimeoutSeconds: 1, MaxResponseBytes: 1024}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Journal ownership is independent of loopback and disk latency.
+	client.client = &http.Client{Transport: journalCleanupTransport(handler)}
+	return client
+}
+
+func TestFailedSessionCleanupPreservesJournal(t *testing.T) {
+	dir := privateDir(t)
+	client := journalCleanupTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	})
 	state := writeConfig(t, dir, "state.json", map[string]string{"private": "state"})
 	expected := cleanupJournal{Schema: JournalSchema, SessionID: "cutover-canary-" + strings.Repeat("a", 32), AgentType: "codex", RunID: "test-run", ConfigHash: strings.Repeat("c", 64)}
 	journal := writeConfig(t, dir, "journal.json", expected)
-	if err := cleanupLiveArtifacts(context.Background(), client, state, journal, expected); err == nil {
-		t.Fatal("failed delete accepted")
+	if err := cleanupLiveArtifacts(t.Context(), client, state, journal, expected); err == nil || !strings.Contains(err.Error(), "session cleanup rejected") {
+		t.Fatalf("failed delete cleanup error=%v", err)
 	}
 	for _, path := range []string{state, journal} {
 		if _, err := os.Stat(path); err != nil {
@@ -862,7 +876,7 @@ func TestSessionCleanupNeverRemovesReplacementJournal(t *testing.T) {
 	expected := cleanupJournal{Schema: JournalSchema, SessionID: "cutover-failover-" + strings.Repeat("a", 32), AgentType: "codex", RunID: "owner-run", ConfigHash: strings.Repeat("c", 64)}
 	replacement := cleanupJournal{Schema: JournalSchema, SessionID: "cutover-failover-" + strings.Repeat("b", 32), AgentType: "codex", RunID: "replacement-run", ConfigHash: strings.Repeat("d", 64)}
 	writeConfig(t, dir, "journal.json", expected)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	client := journalCleanupTestClient(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodDelete {
 			http.Error(w, "unexpected", http.StatusMethodNotAllowed)
 			return
@@ -873,13 +887,8 @@ func TestSessionCleanupNeverRemovesReplacementJournal(t *testing.T) {
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
-	}))
-	defer server.Close()
-	client, err := newAPIClient(HTTPConfig{BaseURL: server.URL, TimeoutSeconds: 1, MaxResponseBytes: 1024}, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := cleanupJournalSession(context.Background(), client, journalPath, expected); err == nil || !strings.Contains(err.Error(), "ownership changed") {
+	})
+	if err := cleanupJournalSession(t.Context(), client, journalPath, expected); err == nil || !strings.Contains(err.Error(), "ownership changed") {
 		t.Fatalf("replacement journal cleanup error=%v", err)
 	}
 	var got cleanupJournal

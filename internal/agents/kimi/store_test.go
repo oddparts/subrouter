@@ -15,7 +15,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"oddparts.dev/subrouter/account"
@@ -781,51 +783,64 @@ func TestLocalCLIRefreshRequiresHomeForArbitraryCredentialPath(t *testing.T) {
 }
 
 func TestLocalCLIRefreshRereadsAfterTheOfficialCrossProcessLock(t *testing.T) {
-	store := writeCredentialFile(t, credentialFileJSON("stale", "rt", time.Now().Add(-time.Hour)))
-	home := filepath.Dir(filepath.Dir(store.Path))
-	oauthDir := filepath.Join(home, "oauth")
-	if err := os.MkdirAll(filepath.Join(oauthDir, "kimi-code.lock"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	requests := 0
-	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { requests++ }))
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
 	defer server.Close()
 	stubOAuthConfig(t, server.URL)
 
-	result := make(chan struct {
-		account account.Account
-		err     error
-	}, 1)
-	go func() {
-		refreshed, err := store.RefreshAccount(context.Background(), server.Client(), account.Account{ID: accountID, Provider: account.ProviderKimi})
-		result <- struct {
+	synctest.Test(t, func(t *testing.T) {
+		store := writeCredentialFile(t, credentialFileJSON("stale", "rt", time.Now().Add(-time.Hour)))
+		home := filepath.Dir(filepath.Dir(store.Path))
+		lockDir := filepath.Join(home, "oauth", "kimi-code.lock")
+		if err := os.MkdirAll(lockDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now()
+		if err := os.Chtimes(lockDir, now, now); err != nil {
+			t.Fatal(err)
+		}
+
+		type refreshResult struct {
 			account account.Account
 			err     error
-		}{refreshed, err}
-	}()
-	select {
-	case got := <-result:
-		t.Fatalf("refresh bypassed the official lock: account=%+v err=%v", got.account, got.err)
-	case <-time.After(150 * time.Millisecond):
-	}
-	if err := writeCredential(store.Path, CredentialInfo{
-		AccessToken: "peer-access", RefreshToken: "peer-refresh", TokenType: "Bearer", ExpiresAt: time.Now().Add(time.Hour),
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Remove(filepath.Join(oauthDir, "kimi-code.lock")); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case got := <-result:
-		if got.err != nil || got.account.Token != "peer-access" {
-			t.Fatalf("post-lock refresh = %+v err=%v", got.account, got.err)
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("refresh did not resume after the peer released the lock")
-	}
-	if requests != 0 {
-		t.Fatalf("post-lock re-read still made %d refresh requests", requests)
+		result := make(chan refreshResult, 1)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go func() {
+			refreshed, err := store.RefreshAccount(ctx, server.Client(), account.Account{ID: accountID, Provider: account.ProviderKimi})
+			result <- refreshResult{refreshed, err}
+		}()
+		// The goroutine must be waiting on its lock retry before the peer
+		// publishes the new credential. Disk latency does not advance this clock.
+		synctest.Wait()
+		select {
+		case got := <-result:
+			t.Fatalf("refresh bypassed the official lock: err=%v", got.err)
+		default:
+		}
+		if err := writeCredential(store.Path, CredentialInfo{
+			AccessToken: "peer-access", RefreshToken: "peer-refresh", TokenType: "Bearer", ExpiresAt: time.Now().Add(time.Hour),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(lockDir); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case got := <-result:
+			if got.err != nil || got.account.Token != "peer-access" {
+				t.Fatalf("post-lock refresh did not use the peer credential: err=%v", got.err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("refresh did not resume after the peer released the lock")
+		}
+	})
+	if count := requests.Load(); count != 0 {
+		t.Fatalf("post-lock re-read still made %d refresh requests", count)
 	}
 }
 

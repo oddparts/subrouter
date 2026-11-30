@@ -11946,6 +11946,9 @@ func (t usageLimitRetryTransport) responseUsageLimited(response *http.Response) 
 		if quota, err := responseQwenQuotaFailure(response); err != nil || quota {
 			return quota, quota, false, err
 		}
+		if overloaded, err := responseQwenServiceOverload(response); err != nil || overloaded {
+			return overloaded, false, false, err
+		}
 	case accounts.ProviderDeepSeek:
 		// DeepSeek documents 402 as exhausted balance and 429 as a transient
 		// request-rate limit. Both may use an alternate key for this replay, but

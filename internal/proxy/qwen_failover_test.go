@@ -593,6 +593,55 @@ func TestHandlerFailsOverBetweenQwenTokenPlanAccounts(t *testing.T) {
 	}
 }
 
+// Model Studio answers a provider-wide serving overload with a 429 whose body
+// is SSE-framed. It says nothing about the key's quota, so the only Token Plan
+// account must keep serving instead of turning every later request into a 503.
+func TestQwenTokenServiceOverloadDoesNotExhaustTheOnlyAccount(t *testing.T) {
+	overloaded := true
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if overloaded {
+			overloaded = false
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `data: {"error":{"code":"Throttling.ServiceOverloaded","param":null,"message":"An error occurred in model serving, error message is: [Too many requests.]","type":"Throttling.ServiceOverloaded"}}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+	}))
+	defer upstream.Close()
+
+	store, err := session.NewStore(filepath.Join(t.TempDir(), "sessions.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	schedulerRef := selectacct.NewSchedulerRef(selectacct.NewScheduler(nil))
+	server := Server{
+		Accounts: []accounts.Account{
+			{ID: "qwen-token:only", Provider: accounts.ProviderQwenToken, AuthMode: accounts.AuthModeAPIKey, Token: "token-only"},
+		},
+		Sessions:          store,
+		SchedulerRef:      schedulerRef,
+		QwenTokenUpstream: mustParseURL(t, upstream.URL+"/compatible-mode/v1"),
+		MaxBodyBytes:      1024,
+	}
+	send := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/qwen-token/v1/chat/completions", strings.NewReader(`{"model":"qwen4-max","messages":[]}`))
+		req.Header.Set("X-Subrouter-Session", "qwen-overload")
+		rec := httptest.NewRecorder()
+		server.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	if rec := send(); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("overloaded status = %d body = %s, want the upstream 429", rec.Code, rec.Body.String())
+	}
+	if schedulerRef.Get().Exhausted(accounts.ProviderQwenToken, "qwen-token:only") {
+		t.Error("a service-overload 429 held the only Token Plan account out of routing")
+	}
+	if rec := send(); rec.Code != http.StatusOK {
+		t.Fatalf("status after overload = %d body = %s, want the recovered upstream", rec.Code, rec.Body.String())
+	}
+}
+
 func TestQwenAnthropicFailoverSharesExhaustionWithTokenPlan(t *testing.T) {
 	var attempts []string
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {

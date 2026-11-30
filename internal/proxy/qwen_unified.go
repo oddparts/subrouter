@@ -49,7 +49,7 @@ func qwenErrorFromResponse(response *http.Response) (qwenErrorEnvelope, error) {
 		return payload, err
 	}
 	if int64(len(prefix)) <= usageLimitInspectMaxBytes {
-		if json.Unmarshal(prefix, &payload) != nil {
+		if json.Unmarshal(qwenErrorJSON(prefix), &payload) != nil {
 			return qwenErrorEnvelope{}, nil
 		}
 	}
@@ -83,11 +83,36 @@ func (p qwenErrorEnvelope) quotaFailure() bool {
 	return false
 }
 
+// Model Studio's serving overload is provider-wide, not this key's quota.
+func (p qwenErrorEnvelope) serviceOverloaded() bool {
+	return strings.EqualFold(p.Error.Code, "Throttling.ServiceOverloaded") ||
+		strings.EqualFold(p.Error.Type, "Throttling.ServiceOverloaded")
+}
+
+// qwenErrorJSON unwraps an error body Model Studio sent as one SSE data line.
+func qwenErrorJSON(body []byte) []byte {
+	trimmed := bytes.TrimSpace(body)
+	if data, ok := bytes.CutPrefix(trimmed, []byte("data:")); ok {
+		line, _, _ := bytes.Cut(data, []byte("\n"))
+		return bytes.TrimSpace(line)
+	}
+	return body
+}
+
 // Qwen.ai reports exhausted subscription credits as 402 insufficient_quota.
 // A billing status without this account-quota evidence is not safe to replay.
 func responseQwenQuotaFailure(response *http.Response) (bool, error) {
 	payload, err := qwenErrorFromResponse(response)
 	return payload.quotaFailure(), err
+}
+
+// A serving-overload 429 may try another key but must not hold this one out.
+func responseQwenServiceOverload(response *http.Response) (bool, error) {
+	if response == nil || response.StatusCode != http.StatusTooManyRequests {
+		return false, nil
+	}
+	payload, err := qwenErrorFromResponse(response)
+	return payload.serviceOverloaded(), err
 }
 
 func qwenQuotaExpiry(body []byte, now time.Time) (time.Time, bool) {

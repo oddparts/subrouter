@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/BurntSushi/toml"
@@ -283,22 +284,25 @@ func TestCodexSharedHomeDirIsKeyedBySourceAndServer(t *testing.T) {
 }
 
 func TestConcurrentSharedHomePreparesStayValid(t *testing.T) {
-	f := newSharedHomeFixture(t)
-	f.writeUser("model = \"m\"\n")
-	errs := make(chan error, 8)
-	for i := 0; i < 8; i++ {
-		go func(i int) {
-			errs <- prepareCodexSharedHome(f.source, f.target, fmt.Sprintf("http://s%d/v1", i), nil)
-		}(i)
-	}
-	for i := 0; i < 8; i++ {
-		if err := <-errs; err != nil {
-			t.Fatal(err)
+	// Exercise lock contention without counting filesystem I/O against the lock deadline.
+	synctest.Test(t, func(t *testing.T) {
+		f := newSharedHomeFixture(t)
+		f.writeUser("model = \"m\"\n")
+		errs := make(chan error, 8)
+		for i := 0; i < 8; i++ {
+			go func(i int) {
+				errs <- prepareCodexSharedHome(f.source, f.target, fmt.Sprintf("http://s%d/v1", i), nil)
+			}(i)
 		}
-	}
-	if got := f.shared(); got["model_provider"] != "subrouter" {
-		t.Fatalf("config after concurrent prepares: %v", got)
-	}
+		for i := 0; i < 8; i++ {
+			if err := <-errs; err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := f.shared(); got["model_provider"] != "subrouter" {
+			t.Fatalf("config after concurrent prepares: %v", got)
+		}
+	})
 }
 
 func TestPrepareCodexSharedHomeLinksAndRefreshes(t *testing.T) {

@@ -88,6 +88,9 @@ func TestQwenSubscriptionRepairRechecksEnrollmentBeforePublishing(t *testing.T) 
 	}
 }
 
+// Disk commits can be slow on shared CI runners. This is a deadlock guard.
+const qwenTransactionTestTimeout = 10 * time.Second
+
 type qwenUserinfoTransport struct{}
 
 func TestQwenSubscriptionServerStatusRecoveryUsesAccountTransaction(t *testing.T) {
@@ -118,8 +121,7 @@ func TestQwenSubscriptionServerStatusRecoveryUsesAccountTransaction(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Leave room for the disk commits after the simulated lock contention.
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), qwenTransactionTestTimeout)
 	defer cancel()
 	statuses := ref.UsageStatuses(ctx)
 	if ctx.Err() != nil || rotations.Load() != 1 || len(statuses) != 1 || !statuses[0].AuthValid || statuses[0].Error != "" {
@@ -391,7 +393,7 @@ func TestQwenSubscriptionImportWithSchedulerPublishesWithoutDeadlock(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), qwenTransactionTestTimeout)
 	defer cancel()
 	req := httptest.NewRequest(http.MethodPost, "/_subrouter/account-import", strings.NewReader(string(body))).WithContext(ctx)
 	req.RemoteAddr = "100.64.0.2:3000"

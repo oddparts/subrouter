@@ -464,6 +464,10 @@ func TestModelStudioPlanWindowHoldsUntilItsReset(t *testing.T) {
 	if until, ok := window("month allocated quota exceeded"); !ok || !until.Equal(now.Add(24*time.Hour)) {
 		t.Errorf("monthly window held until %v, %v; want a daily recheck", until, ok)
 	}
+	freeTier := []byte(`{"error":{"code":"AllocationQuota.FreeTierOnly","message":"The free tier of the model has been exhausted. If you wish to continue access the model on a paid basis, please disable the \"use free tier only\" mode in the management console."}}`)
+	if until, ok := qwenQuotaExpiry(accounts.ProviderQwenToken, freeTier, now); !ok || !until.Equal(now.Add(8*24*time.Hour)) {
+		t.Errorf("free-tier-only key held until %v, %v; want the longest hold", until, ok)
+	}
 	if _, ok := window("Allocated quota exceeded, please increase your quota limit."); ok {
 		t.Error("a per-minute throttle got a plan-window hold")
 	}

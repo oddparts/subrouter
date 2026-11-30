@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -106,8 +107,11 @@ func (p qwenErrorEnvelope) codes() []string {
 
 func (p qwenErrorEnvelope) message() string { return p.Error.Message + " " + p.Message }
 
-// quotaWindow is what a Model Studio message says is spent: "hour", "week", "month" or "free".
+// quotaWindow is what a Model Studio error says is spent: "hour", "week", "month" or "free".
 func (p qwenErrorEnvelope) quotaWindow() string {
+	if slices.Contains(p.codes(), "allocationquota.freetieronly") {
+		return "free"
+	}
 	m := modelStudioQuotaWindow.FindStringSubmatch(p.message())
 	if m == nil {
 		return ""

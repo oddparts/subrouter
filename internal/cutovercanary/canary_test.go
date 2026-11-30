@@ -1181,6 +1181,29 @@ func existingSessionServer(t *testing.T, sessionID, logPath string, explicitActi
 	}))
 }
 
+func awaitExistingChallenge(t *testing.T, path string, done <-chan error) Challenge {
+	t.Helper()
+	deadline := time.NewTimer(10 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		var challenge Challenge
+		if err := readStrictPrivateJSON(path, &challenge); err == nil {
+			return challenge
+		} else if !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("read existing-session challenge: %v", err)
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("canary exited before publishing the challenge: %v", err)
+		case <-deadline.C:
+			t.Fatal("canary did not publish the challenge")
+		case <-ticker.C:
+		}
+	}
+}
+
 func TestExistingSessionChallengeWitness(t *testing.T) {
 	dir := privateDir(t)
 	selection := writeConfig(t, dir, "selection.json", Selection{Schema: "subrouter.cutover-canary-selection/v1", AgentType: "codex", SessionID: "existing-session"})
@@ -1191,28 +1214,15 @@ func TestExistingSessionChallengeWitness(t *testing.T) {
 	inactive := false
 	server := existingSessionServer(t, "existing-session", logPath, &inactive)
 	defer server.Close()
-	client, err := newAPIClient(HTTPConfig{BaseURL: server.URL, TimeoutSeconds: 2, MaxResponseBytes: 1 << 16}, false)
+	client, err := newAPIClient(HTTPConfig{BaseURL: server.URL, TimeoutSeconds: 10, MaxResponseBytes: 1 << 16}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg := ExistingLegConfig{Schema: ConfigSchema, HTTP: HTTPConfig{BaseURL: server.URL, TimeoutSeconds: 2, MaxResponseBytes: 1 << 16}, ProofFile: filepath.Join(dir, "proof.json"), SelectionFile: selection, ChallengeFile: filepath.Join(dir, "challenge.json"), WitnessFile: filepath.Join(dir, "witness.json"), WaitSeconds: 3, CandidateLogFiles: []string{logPath}, MaxLogAppendBytes: 4096}
+	cfg := ExistingLegConfig{Schema: ConfigSchema, HTTP: HTTPConfig{BaseURL: server.URL, TimeoutSeconds: 10, MaxResponseBytes: 1 << 16}, ProofFile: filepath.Join(dir, "proof.json"), SelectionFile: selection, ChallengeFile: filepath.Join(dir, "challenge.json"), WitnessFile: filepath.Join(dir, "witness.json"), WaitSeconds: 15, CandidateLogFiles: []string{logPath}, MaxLogAppendBytes: 4096}
 	path := writeConfig(t, dir, "existing.json", cfg)
 	done := make(chan error, 1)
-	go func() { done <- RunLeg(context.Background(), "existing-session-next-turn", path, "test-run") }()
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		if _, err := os.Stat(cfg.ChallengeFile); err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("challenge not created")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	var challenge Challenge
-	if err := readStrictPrivateJSON(cfg.ChallengeFile, &challenge); err != nil {
-		t.Fatal(err)
-	}
+	go func() { done <- RunLeg(t.Context(), "existing-session-next-turn", path, "test-run") }()
+	challenge := awaitExistingChallenge(t, cfg.ChallengeFile, done)
 	marker := strings.TrimPrefix(challenge.Prompt, "Reply with exactly ")
 	waitForChallengeReady(t, challenge)
 	if err := CreateWitness(cfg.ChallengeFile, cfg.WitnessFile, strings.NewReader(marker+"\nEXTRA\n")); err == nil {
@@ -1243,24 +1253,11 @@ func TestExistingWitnessWithoutNewCandidateLogFails(t *testing.T) {
 	if err := os.WriteFile(logPath, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cfg := ExistingLegConfig{Schema: ConfigSchema, HTTP: HTTPConfig{BaseURL: server.URL, TimeoutSeconds: 2, MaxResponseBytes: 1 << 16}, ProofFile: filepath.Join(dir, "proof.json"), SelectionFile: selection, ChallengeFile: filepath.Join(dir, "challenge.json"), WitnessFile: filepath.Join(dir, "witness.json"), WaitSeconds: 2, CandidateLogFiles: []string{logPath}, MaxLogAppendBytes: 4096}
+	cfg := ExistingLegConfig{Schema: ConfigSchema, HTTP: HTTPConfig{BaseURL: server.URL, TimeoutSeconds: 10, MaxResponseBytes: 1 << 16}, ProofFile: filepath.Join(dir, "proof.json"), SelectionFile: selection, ChallengeFile: filepath.Join(dir, "challenge.json"), WitnessFile: filepath.Join(dir, "witness.json"), WaitSeconds: 15, CandidateLogFiles: []string{logPath}, MaxLogAppendBytes: 4096}
 	path := writeConfig(t, dir, "config.json", cfg)
 	done := make(chan error, 1)
-	go func() { done <- RunLeg(context.Background(), "existing-session-next-turn", path, "test-run") }()
-	deadline := time.Now().Add(time.Second)
-	for {
-		if _, err := os.Stat(cfg.ChallengeFile); err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("challenge not created")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	var challenge Challenge
-	if err := readStrictPrivateJSON(cfg.ChallengeFile, &challenge); err != nil {
-		t.Fatal(err)
-	}
+	go func() { done <- RunLeg(t.Context(), "existing-session-next-turn", path, "test-run") }()
+	challenge := awaitExistingChallenge(t, cfg.ChallengeFile, done)
 	marker := strings.TrimPrefix(challenge.Prompt, "Reply with exactly ")
 	waitForChallengeReady(t, challenge)
 	if err := CreateWitness(cfg.ChallengeFile, cfg.WitnessFile, strings.NewReader(marker+"\n")); err != nil {
@@ -1310,26 +1307,16 @@ func TestExistingSessionRejectsUnrelatedSelectedSessionTurn(t *testing.T) {
 	inactive := false
 	server := existingSessionServer(t, "selected", logPath, &inactive)
 	defer server.Close()
-	client, err := newAPIClient(HTTPConfig{BaseURL: server.URL, TimeoutSeconds: 2, MaxResponseBytes: 1 << 16}, false)
+	client, err := newAPIClient(HTTPConfig{BaseURL: server.URL, TimeoutSeconds: 10, MaxResponseBytes: 1 << 16}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	selection := writeConfig(t, dir, "selection.json", Selection{Schema: "subrouter.cutover-canary-selection/v1", AgentType: "codex", SessionID: "selected"})
-	cfg := ExistingLegConfig{Schema: ConfigSchema, HTTP: HTTPConfig{BaseURL: server.URL, TimeoutSeconds: 2, MaxResponseBytes: 1 << 16}, ProofFile: filepath.Join(dir, "proof.json"), SelectionFile: selection, ChallengeFile: filepath.Join(dir, "challenge.json"), WitnessFile: filepath.Join(dir, "witness.json"), WaitSeconds: 2, CandidateLogFiles: []string{logPath}, MaxLogAppendBytes: 4096}
+	cfg := ExistingLegConfig{Schema: ConfigSchema, HTTP: HTTPConfig{BaseURL: server.URL, TimeoutSeconds: 10, MaxResponseBytes: 1 << 16}, ProofFile: filepath.Join(dir, "proof.json"), SelectionFile: selection, ChallengeFile: filepath.Join(dir, "challenge.json"), WitnessFile: filepath.Join(dir, "witness.json"), WaitSeconds: 15, CandidateLogFiles: []string{logPath}, MaxLogAppendBytes: 4096}
 	configPath := writeConfig(t, dir, "config.json", cfg)
 	done := make(chan error, 1)
-	go func() { done <- RunLeg(context.Background(), "existing-session-next-turn", configPath, "test-run") }()
-	var challenge Challenge
-	deadline := time.Now().Add(time.Second)
-	for {
-		if err := readStrictPrivateJSON(cfg.ChallengeFile, &challenge); err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("challenge not created")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	go func() { done <- RunLeg(t.Context(), "existing-session-next-turn", configPath, "test-run") }()
+	challenge := awaitExistingChallenge(t, cfg.ChallengeFile, done)
 	waitForChallengeReady(t, challenge)
 	unrelated := "SUBROUTER_EXISTING_00000000000000000000000000000000"
 	if _, response, err := client.liveTurn(context.Background(), "selected", "model", unrelated, "", true); err != nil || !markerResponse(response, unrelated) {

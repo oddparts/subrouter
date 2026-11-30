@@ -674,6 +674,7 @@ func TestQwenTokenThrottlesKeepTheKeyAndQuotaEvidenceHoldsItOut(t *testing.T) {
 		{"coding plan 5-hour", `{"error":{"code":"Throttling.AllocationQuota","message":"hour allocated quota exceeded"}}`, 429, true, false},
 		{"coding plan week", `{"error":{"code":"insufficient_quota","message":"week allocated quota exceeded"}}`, 429, true, false},
 		{"coding plan month", `{"error":{"message":"month allocated quota exceeded"}}`, 429, true, false},
+		{"free quota spent", `{"error":{"code":"AllocationQuota.FreeTierOnly","message":"Free allocated quota exceeded."}}`, 403, true, false},
 		{"anthropic rate limit", `{"type":"error","error":{"type":"rate_limit_error","message":"Requests rate limit exceeded"}}`, 429, false, true},
 		{"anthropic overloaded", `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`, 429, false, true},
 		{"anthropic weekly quota", `{"type":"error","error":{"type":"rate_limit_error","message":"week allocated quota exceeded"}}`, 429, true, true},
@@ -712,7 +713,7 @@ func TestQwenTokenThrottlesKeepTheKeyAndQuotaEvidenceHoldsItOut(t *testing.T) {
 			if got := schedulerRef.Get().Exhausted(accounts.ProviderQwenToken, "qwen-token:only"); got != tt.exhausted {
 				t.Fatalf("exhausted = %v, want %v", got, tt.exhausted)
 			}
-			if until, held := schedulerRef.BlockedUntilFor(accounts.ProviderQwenToken, "qwen-token:only", "", time.Now()); tt.exhausted && strings.Contains(tt.body, "allocated quota") && (!held || until.Before(time.Now().Add(time.Hour))) {
+			if until, held := schedulerRef.BlockedUntilFor(accounts.ProviderQwenToken, "qwen-token:only", "", time.Now()); tt.exhausted && strings.Contains(tt.body, "allocated quota") && (!held || until.Before(time.Now().Add(20*time.Minute))) {
 				t.Fatalf("plan-window quota held until %v (%v), want past the default ten minutes", until, held)
 			}
 		})

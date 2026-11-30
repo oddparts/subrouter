@@ -452,8 +452,11 @@ func TestModelStudioPlanWindowHoldsUntilItsReset(t *testing.T) {
 	window := func(message string) (time.Time, bool) {
 		return qwenQuotaExpiry(accounts.ProviderQwenToken, []byte(`{"error":{"code":"insufficient_quota","message":"`+message+`"}}`), now)
 	}
-	if until, ok := window("hour allocated quota exceeded"); !ok || !until.Equal(now.Add(5*time.Hour)) {
-		t.Errorf("5-hour window held until %v, %v", until, ok)
+	if until, ok := window("hour allocated quota exceeded"); !ok || !until.Equal(now.Add(30*time.Minute)) {
+		t.Errorf("5-hour window held until %v, %v; want a recheck in 30 minutes, since the window may have started hours ago", until, ok)
+	}
+	if until, ok := window("Free allocated quota exceeded."); !ok || !until.Equal(now.Add(8*24*time.Hour)) {
+		t.Errorf("spent free quota held until %v, %v; want the longest hold", until, ok)
 	}
 	if until, ok := window("week allocated quota exceeded"); !ok || !until.Equal(time.Date(2026, 12, 6, 16, 0, 0, 0, time.UTC)) {
 		t.Errorf("weekly window held until %v, %v; want next Monday 00:00 UTC+8", until, ok)

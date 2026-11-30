@@ -93,10 +93,11 @@ func modelStudioProvider(provider accounts.Provider) bool {
 }
 
 // Model Studio also says "allocated quota exceeded" for per-minute, rate and
-// concurrency throttles; only a 5-hour, weekly or monthly window is spent quota.
+// concurrency throttles; only a 5-hour, weekly or monthly window, or the free
+// quota, is spent quota.
 var (
 	modelStudioAllocatedQuota = regexp.MustCompile(`(?i)allocated quota`)
-	modelStudioQuotaWindow    = regexp.MustCompile(`(?i)\b(hour|week|month)\b[^.]{0,20}allocated quota|allocated quota[^.]{0,40}\b(hour|week|month)`)
+	modelStudioQuotaWindow    = regexp.MustCompile(`(?i)\b(hour|week|month|free)\b[^.]{0,20}allocated quota|allocated quota[^.]{0,40}\b(hour|week|month)`)
 )
 
 func (p qwenErrorEnvelope) codes() []string {
@@ -105,7 +106,7 @@ func (p qwenErrorEnvelope) codes() []string {
 
 func (p qwenErrorEnvelope) message() string { return p.Error.Message + " " + p.Message }
 
-// quotaWindow is the plan window a Model Studio message names: "hour", "week" or "month".
+// quotaWindow is what a Model Studio message says is spent: "hour", "week", "month" or "free".
 func (p qwenErrorEnvelope) quotaWindow() string {
 	m := modelStudioQuotaWindow.FindStringSubmatch(p.message())
 	if m == nil {
@@ -145,13 +146,14 @@ func (p qwenErrorEnvelope) transientThrottle() bool {
 	return modelStudioAllocatedQuota.MatchString(p.message())
 }
 
-// modelStudioQuotaExpiry is when a named plan window resets: 5 hours on, the
-// next Monday 00:00 UTC+8, or for a month (whose renewal day is not in the
-// body) a daily recheck.
+// modelStudioQuotaExpiry is when to look at a spent window again. The 5-hour
+// window may have started hours ago, so recheck it every 30 minutes; the week
+// resets Monday 00:00 UTC+8; the month's renewal day is not in the body, so
+// recheck daily. A spent free quota does not come back.
 func modelStudioQuotaExpiry(window string, now time.Time) (time.Time, bool) {
 	switch window {
 	case "hour":
-		return now.Add(5 * time.Hour), true
+		return now.Add(30 * time.Minute), true
 	case "week":
 		local := now.In(time.FixedZone("UTC+8", 8*60*60))
 		midnight := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, local.Location())
@@ -162,6 +164,8 @@ func modelStudioQuotaExpiry(window string, now time.Time) (time.Time, bool) {
 		return midnight.AddDate(0, 0, days), true
 	case "month":
 		return now.Add(24 * time.Hour), true
+	case "free":
+		return now.Add(8 * 24 * time.Hour), true
 	}
 	return time.Time{}, false
 }

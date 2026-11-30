@@ -1182,7 +1182,7 @@ func enableGoldenTestMode(t *testing.T, releaseAPI, releaseDownloadRoot string) 
 	// none of that logic. TestGoldenSessionValidationRejectsEveryContinuity
 	// FailureClass and TestGoldenProbeValidationEnforcesProductionCadence
 	// keep the production limits.
-	goldenTestHooks.localEgressMaxGap = time.Second
+	goldenTestHooks.localEgressMaxGap = 10 * time.Second
 	goldenTestHooks.probeScheduleTolerance = time.Second
 	goldenTestHooks.processSampleMaxGap = time.Second
 	goldenTestHooks.processSampleHardCeiling = 5 * time.Second

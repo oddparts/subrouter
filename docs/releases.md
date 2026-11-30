@@ -3,12 +3,13 @@
 Install the client with Go:
 
 ```sh
-go install oddparts.dev/subrouter/cmd/subrouter@latest
+go install oddparts.dev/subrouter/cmd/subrouter@v0.2.0-oddparts.1
 subrouter version
 ```
 
-Use a version tag in place of `latest` to install a particular release. Go
-writes the executable to `GOBIN` or, by default, `$(go env GOPATH)/bin`.
+Replace the example tag with the release you want. Go treats tags with an
+`-oddparts.N` suffix as prereleases and can skip them when resolving `@latest`.
+Go writes the executable to `GOBIN` or, by default, `$(go env GOPATH)/bin`.
 Commands such as `subrouter status` and `subrouter server` work directly.
 
 Without Go, download the matching macOS or Linux binary and `SHA256SUMS` from
@@ -17,14 +18,16 @@ file against its entry before installing it. For example, on an Apple Silicon
 Mac, from the download directory:
 
 ```sh
-shasum -a 256 subrouter_2026.11.28_darwin_arm64
+shasum -a 256 subrouter_0.2.0-oddparts.1_darwin_arm64
 mkdir -p ~/.local/bin
-install -m 0755 subrouter_2026.11.28_darwin_arm64 ~/.local/bin/subrouter
+install -m 0755 subrouter_0.2.0-oddparts.1_darwin_arm64 ~/.local/bin/subrouter
 ```
 
 Reinstall with the same Go command to update a Go-managed install. Release
 binaries can use `subrouter update --check`, `subrouter update` and
-`subrouter rollback`. Forgejo release binaries use their private repository.
+`subrouter rollback`. For an Odd Parts prerelease, select the tag explicitly:
+`subrouter update --version v0.2.0-oddparts.1`. Forgejo release binaries use
+their private repository.
 For authenticated updates, use a repository read credential in
 `~/.config/subrouter/release-token` with mode `0600`. To select a different
 repository, set `SUBROUTER_RELEASE_SOURCE` and, if needed, set
@@ -55,11 +58,20 @@ The image targets build the existing `Dockerfile`. The snapshot also requires
 
 ## Release from a tag
 
-Push a version tag from the maintained `oddparts-fork` branch to Forgejo. The shared
-tag workflow publishes the internal release, and the mirrored tag runs the
-same workflow on GitHub for the public release. The version is the Git tag.
-On either forge, CI builds the client binaries, verifies their checksums, and
-smoke-tests the server image. CI uploads the client binaries and checksums.
+Tag a reviewed commit on `oddparts-fork` after CI passes. Odd Parts uses
+SemVer tags such as `v0.2.0-oddparts.1` on its own release line.
+
+With `forgejo` pointing to the source repository and `github` pointing to
+the public fork, push the same tag to both. Audit the commits before
+publishing them to GitHub.
+
+```sh
+git tag -a v0.2.0-oddparts.1 -m 'Subrouter v0.2.0-oddparts.1' oddparts-fork
+git push forgejo refs/tags/v0.2.0-oddparts.1
+git push --atomic github refs/heads/oddparts-fork refs/tags/v0.2.0-oddparts.1
+```
+
+The shared workflow triggers on the tag at each forge.
 
 The Forgejo job builds and tests the server image from the tagged checkout.
 It publishes the release with the immutable

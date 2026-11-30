@@ -16,7 +16,7 @@ Subrouter is a local AI coding-agent proxy. It routes traffic across Codex accou
 With Go installed:
 
 ```sh
-go install oddparts.dev/subrouter/cmd/subrouter@latest
+go install oddparts.dev/subrouter/cmd/subrouter@v0.2.0-oddparts.1
 ```
 
 Or download the macOS or Linux binary and its checksum from a published

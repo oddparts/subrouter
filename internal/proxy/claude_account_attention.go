@@ -6,13 +6,11 @@ import (
 	"io"
 	"net/http"
 
-	"github.com/manaflow-ai/subrouter/internal/accounts"
-	agentclaude "github.com/manaflow-ai/subrouter/internal/agents/claude"
+	"oddparts.dev/subrouter/internal/accounts"
+	agentclaude "oddparts.dev/subrouter/internal/agents/claude"
 )
 
-// A rejected pooled grant is an upstream account problem. Returning its 401
-// unchanged makes coding clients ask the user to log in to the client again.
-// Apply this only after recovery and original-response observation have run.
+// Explain pooled OAuth failures after recovery so clients keep their own login.
 func clarifyClaudeAccountFailure(response *http.Response, account accounts.Account) {
 	if response == nil || account.Provider != accounts.ProviderClaude || account.AuthMode != accounts.AuthModeOAuth ||
 		(response.StatusCode != http.StatusUnauthorized && response.StatusCode != http.StatusForbidden) {

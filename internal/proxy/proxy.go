@@ -6330,7 +6330,16 @@ func (s Server) proxyHandler() http.Handler {
 				return
 			}
 		}
-		r = r.WithContext(captureRecoveryAuthority(r.Context(), noRetry, forcedAccountSelection, boundLease != nil, s.CredentialBroker != nil))
+		// Model extraction restores the body on routingRequest. Keep both names
+		// on the same request when they originally shared body ownership.
+		recoveryContext := captureRecoveryAuthority(r.Context(), noRetry, forcedAccountSelection, boundLease != nil, s.CredentialBroker != nil)
+		if routingRequest == r {
+			r = r.WithContext(recoveryContext)
+			routingRequest = r
+		} else {
+			r = r.WithContext(recoveryContext)
+			routingRequest = routingRequest.WithContext(recoveryContext)
+		}
 		noRetry = noRetry || recoveryAuthorityFrom(r.Context()).noRetry
 		preferredAccountID := ""
 		if !forcedAccountSelection {
@@ -6543,6 +6552,7 @@ func (s Server) proxyHandler() http.Handler {
 			// traffic sample with no account and no class, and the log has no
 			// line for it at all.
 			reason := accountSelectionFailureReason(err)
+			noteRecoverySelectionFailure(r.Context(), err)
 			markTrafficErrorClass(r.Context(), reason)
 			if s.Logger != nil {
 				s.Logger.Warn("account selection failed",

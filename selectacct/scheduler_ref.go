@@ -1342,9 +1342,7 @@ func (r *SchedulerRef) MarkCreditExhaustedUntil(provider account.Provider, accou
 	}
 }
 
-// MarkCreditExhaustedForSnapshot records a billing refusal for the credential
-// that produced it. An account label may be re-enrolled with another funding
-// source, so a late refusal must not hold that replacement out of routing.
+// Bind billing refusals to the sent credential so a replacement stays eligible.
 func (r *SchedulerRef) MarkCreditExhaustedForSnapshot(provider account.Provider, accountID, credentialIdentity string, until time.Time, accountGeneration, credentialRevision uint64, accounts []account.Account) bool {
 	if r == nil || accountID == "" {
 		return false

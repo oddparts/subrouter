@@ -8,12 +8,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/manaflow-ai/subrouter/internal/accounts"
+	"oddparts.dev/subrouter/internal/accounts"
 )
 
-// classifyProviderFailure interprets bounded provider evidence without changing
-// account state. Applying holds and selecting another credential stay with the
-// existing executor. Similar error strings from several keys add no authority.
+// Interpret provider evidence while leaving scheduler changes to the executor.
 func classifyProviderFailure(provider accounts.Provider, mode accounts.AuthMode, pool string, status int, header http.Header, body []byte) recoveryDecision {
 	decision := recoveryDecision{Kind: recoveryNone, Scope: recoveryUnknownScope, Action: recoveryPass}
 	if len(body) > int(usageLimitInspectMaxBytes) {
@@ -74,7 +72,7 @@ func classifyProviderFailure(provider accounts.Provider, mode accounts.AuthMode,
 	}
 	if provider.Family() == accounts.ProviderQwen {
 		sample := &http.Response{StatusCode: status, Header: header, Body: io.NopCloser(bytes.NewReader(body))}
-		quota, _ := responseQwenQuotaFailure(sample)
+		quota, _ := responseQwenQuotaFailure(sample, provider)
 		if quota {
 			return observed(recoveryQuota, recoveryAccountScope, recoveryAlternate, "provider_quota_error")
 		}

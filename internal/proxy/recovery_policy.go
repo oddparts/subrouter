@@ -9,8 +9,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/manaflow-ai/subrouter/internal/accounts"
-	"github.com/manaflow-ai/subrouter/session"
+	"oddparts.dev/subrouter/internal/accounts"
+	"oddparts.dev/subrouter/session"
 )
 
 // Recovery policy describes evidence and caller authority. The existing
@@ -201,6 +201,16 @@ func recoveryOutcome(ctx context.Context) (recoveryDecision, bool) {
 	}
 	return recoveryDecision{}, false
 }
+func noteRecoverySelectionFailure(ctx context.Context, err error) {
+	var exhausted *poolExhaustedError
+	if errors.As(err, &exhausted) {
+		noteRecoveryOutcome(ctx, recoveryDecision{
+			Kind: recoveryQuota, Scope: recoveryProviderScope, Action: recoveryAlternate,
+			Evidence: "eligible_pool_exhausted", RetryAt: exhausted.nextAvailable,
+		})
+	}
+}
+
 func noteRecoveryOutcome(ctx context.Context, decision recoveryDecision) {
 	if state := recoveryState(ctx); state != nil {
 		state.mu.Lock()
@@ -219,6 +229,20 @@ func recoveryMaySwitchRoute(r *http.Request) bool {
 	_, forced, err := session.ExtractAccountIDWithPresence(r)
 	return err == nil && !forced
 }
+
+// recoveryBudgetAvailable lets adapters retain the last provider refusal when
+// another physical send cannot start. It never replenishes the shared budget.
+func recoveryBudgetAvailable(ctx context.Context) bool {
+	state := recoveryState(ctx)
+	if state == nil {
+		return true
+	}
+	if recoveryAuthorityFrom(ctx).noRetry && state.started.Load() {
+		return false
+	}
+	return state.remaining.Load() > 0
+}
+
 func consumeRecoverySend(ctx context.Context) bool {
 	state := recoveryState(ctx)
 	if state == nil {
@@ -247,9 +271,7 @@ type recoveryPhysicalTransport struct {
 }
 
 func (t recoveryPhysicalTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	// Dynamic catalogs may re-enter the same handler while a native model
-	// request is prepared. Discovery neither spends inference retries nor
-	// supplies a provider failure decision for that inference request.
+	// Discovery can re-enter the handler without spending inference attempts.
 	if req.Method != http.MethodPost {
 		return t.base.RoundTrip(req)
 	}

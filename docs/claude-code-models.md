@@ -27,9 +27,9 @@ family. You can still select a hidden variant by its full ID.
 | Other configured providers | provider name | Protocol from the provider registry |
 
 Discovery uses the caller's account permissions and enabled backend credentials.
-It returns available rows within two seconds, with a deadline on background
-refreshes. Transient catalog failures can keep last-good metadata for up to 24
-hours. Credential and policy changes invalidate cached results. Catalog reads
+A model-bound lease exposes only its model. Discovery has a two-second catalog
+deadline and limits background refresh time. Transient catalog failures can
+keep last-good metadata for up to 24 hours. Credential and policy changes invalidate cached results. Catalog reads
 skip inference quota collection.
 
 The gateway translates non-Claude requests through the existing account router.

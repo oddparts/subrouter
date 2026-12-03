@@ -664,6 +664,10 @@ func (s Server) claudeCodeRouteCatalog(r *http.Request, route claudeCodeRoute) (
 	ctx, cancel := context.WithTimeout(r.Context(), claudeCodeFetchDeadline)
 	defer cancel()
 	r = claudeCodeBackendRequest(r.Clone(ctx), route)
+	leaseModel := ""
+	if logical := s.claudeCodeLogical(r); logical != nil && logical.lease != nil {
+		leaseModel = logical.lease.Model
+	}
 	bodies := make([][]byte, len(route.ListPaths))
 	statuses := make([]int, len(route.ListPaths))
 	var wg sync.WaitGroup
@@ -702,6 +706,9 @@ func (s Server) claudeCodeRouteCatalog(r *http.Request, route claudeCodeRoute) (
 				id = stringField(m, "slug")
 			}
 			if id == "" || claudeCodeNotChat.MatchString(id) || stringField(m, "visibility") == "hide" {
+				continue
+			}
+			if leaseModel != "" && session.NormalizeModel(id) != leaseModel {
 				continue
 			}
 			alias := claudeCodeAlias(route.Name, id)

@@ -294,7 +294,7 @@ func TestClaudeCodeBoundOAuthLeaseCanDiscoverOwnModels(t *testing.T) {
 		if !strings.HasSuffix(r.URL.Path, "/models") || r.URL.Query().Get("client_version") == "" {
 			t.Errorf("catalog request=%s", r.URL.String())
 		}
-		jsonHandler(`{"data":[{"id":"gpt-test"}]}`)(w, r)
+		jsonHandler(`{"data":[{"id":"gpt-test"},{"id":"gpt-other"}]}`)(w, r)
 	}))
 	defer upstream.Close()
 	leases := newSessionLeaseStore()
@@ -308,7 +308,7 @@ func TestClaudeCodeBoundOAuthLeaseCanDiscoverOwnModels(t *testing.T) {
 	r.Header.Set("X-Subrouter-Lease", lease.Token)
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, r)
-	if w.Code != 200 || !strings.Contains(w.Body.String(), "claude-sr.codex.gpt-test") {
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "claude-sr.codex.gpt-test") || strings.Contains(w.Body.String(), "gpt-other") {
 		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
 	}
 }

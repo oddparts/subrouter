@@ -17,6 +17,8 @@ import (
 )
 
 const sharedAdmissionEnv = "SUBROUTER_ADMISSION_DIR"
+const sharedAdmissionLayoutEnv = "SUBROUTER_ADMISSION_LAYOUT"
+const tenantAdmissionLayout = "tenant-v2"
 
 // File locks keep a physical-attempt limit shared across worker generations.
 // A crashed worker releases its slots through descriptor closure, without a
@@ -26,6 +28,9 @@ type sharedAdmissionStore struct {
 	once   sync.Once
 	err    error
 	active *os.File
+	layout string
+	// The root policy lock fences layout changes against live old generations.
+	layoutGuard *sharedAdmissionStore
 }
 
 type sharedAdmissionSlot struct{ file *os.File }
@@ -66,11 +71,21 @@ func (s *sharedAdmissionStore) prepare(limit int, overrides map[admissionLimitKe
 	if s == nil {
 		return nil
 	}
-	s.once.Do(func() { s.err = s.openPolicy(limit, overrides) })
+	s.once.Do(func() {
+		if s.layoutGuard != nil {
+			if s.err = s.layoutGuard.prepare(limit, overrides); s.err != nil {
+				return
+			}
+		}
+		s.err = s.openPolicy(limit, overrides)
+	})
 	return s.err
 }
 
 func (s *sharedAdmissionStore) openPolicy(limit int, overrides map[admissionLimitKey]int) error {
+	if s.layout != "" && s.layout != tenantAdmissionLayout {
+		return fmt.Errorf("unsupported %s %q", sharedAdmissionLayoutEnv, s.layout)
+	}
 	if !filepath.IsAbs(s.dir) {
 		return fmt.Errorf("%s must be an absolute directory", sharedAdmissionEnv)
 	}
@@ -82,6 +97,9 @@ func (s *sharedAdmissionStore) openPolicy(limit int, overrides map[admissionLimi
 		Default int              `json:"default_limit"`
 		Limits  []AdmissionLimit `json:"limits"`
 	}{Version: 1, Default: limit}
+	if s.layout == tenantAdmissionLayout {
+		policy.Version = 2
+	}
 	for key, value := range overrides {
 		policy.Limits = append(policy.Limits, AdmissionLimit{Provider: key.provider, Model: key.model, Limit: value})
 	}

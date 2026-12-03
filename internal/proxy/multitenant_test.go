@@ -288,8 +288,8 @@ func TestMultiTenantIsolatesAccountPools(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	writeTenantAPIKeyAccount(t, registry, alpha.ID, "apikey:a", "sk-tenant-a")
-	writeTenantAPIKeyAccount(t, registry, beta.ID, "apikey:b", "sk-tenant-b")
+	writeTenantAPIKeyAccount(t, registry, alpha.ID, "apikey:main", "sk-tenant-a")
+	writeTenantAPIKeyAccount(t, registry, beta.ID, "apikey:main", "sk-tenant-b")
 
 	for i := 0; i < 3; i++ {
 		resp := doProxyRequest(t, handler, "/t/"+keyA+"/v1/responses", fmt.Sprintf("sess-a-%d", i))

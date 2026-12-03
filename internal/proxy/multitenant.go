@@ -6,8 +6,10 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -205,7 +207,12 @@ func (m *MultiTenant) serveResolvedTenant(
 	scoped := r.Clone(r.Context())
 	scoped.URL = cloneURL(r.URL)
 	scoped.URL.Path = path
-	scoped.URL.RawPath = ""
+	if path != r.URL.Path {
+		scoped.URL.RawPath = ""
+		if _, rest, ok := splitTenantPath(r.URL.EscapedPath()); ok {
+			scoped.URL.RawPath = rest
+		}
+	}
 	// The tenant key has served its purpose; scrub it so no downstream path
 	// (Codex forwarding keeps X-Api-Key, logging, transcripts) can see it.
 	stripTenantCredentialHeaders(scoped.Header)
@@ -380,37 +387,52 @@ func (m *MultiTenant) newTenantServer(ctx context.Context, t tenant.Tenant) (*Se
 	}
 	initial, accountGeneration, credentialRevision := ref.CredentialSnapshot()
 
-	server := m.Base
-	server.Accounts = nil
-	server.AccountRef = ref
-	// A hosted tenant is the credential authority. It must never inherit a
-	// local-egress broker from the process template and recursively lease from
-	// itself.
-	server.CredentialBroker = nil
-	// The outer tenant handler already authenticated the caller. Requiring the
-	// default pool's token here rejects valid tenant inference requests.
-	server.LocalProxyToken = ""
-	// Metered fallback credentials belong to the default pool, just like its
-	// account store. A tenant must spend only credentials enrolled in its pool.
-	server.Bedrock = nil
-	server.AzureCodex = nil
-	server.ClaudeFableAPIKey = ""
-	server.FableBedrockPrimary = false
-	server.Sessions = sessions
-	server.Scheduler = selectacct.Scheduler{}
-	server.SchedulerRef = selectacct.NewSchedulerRef(selectacct.NewScheduler(tenantFallbackScores(initial)))
+	// Copy process configuration so credentials and handler state stay tenant-owned.
+	server := Server{
+		Upstream: m.Base.Upstream, CodexUpstream: m.Base.CodexUpstream,
+		APIUpstream: m.Base.APIUpstream, ClaudeUpstream: m.Base.ClaudeUpstream,
+		KimiUpstream: m.Base.KimiUpstream, ZAIUpstream: m.Base.ZAIUpstream,
+		OpenRouterUpstream: m.Base.OpenRouterUpstream, DeepSeekUpstream: m.Base.DeepSeekUpstream,
+		TogetherUpstream: m.Base.TogetherUpstream, FireworksUpstream: m.Base.FireworksUpstream,
+		OpenCodeZenUpstream: m.Base.OpenCodeZenUpstream, GrokUpstream: m.Base.GrokUpstream,
+		GrokSubscriptionUpstream: m.Base.GrokSubscriptionUpstream,
+		QwenUpstream:             m.Base.QwenUpstream, QwenOAuthUpstream: m.Base.QwenOAuthUpstream,
+		QwenTokenUpstream: m.Base.QwenTokenUpstream, QwenAnthropicUpstream: m.Base.QwenAnthropicUpstream,
+		AntigravityUpstream: m.Base.AntigravityUpstream,
+		Transport:           m.Base.Transport, Logger: m.Base.Logger,
+		MaxBodyBytes: m.Base.MaxBodyBytes, UsageScoreTTL: m.Base.UsageScoreTTL,
+		AdmissionLimits: append([]AdmissionLimit(nil), m.Base.AdmissionLimits...),
+		ReadyCheck:      m.Base.ReadyCheck, Lifecycle: m.Base.Lifecycle,
+		RefreshAccountFn: m.Base.RefreshAccountFn,
+		PublicURL:        m.Base.PublicURL, ForwardSessionHeaders: m.Base.ForwardSessionHeaders,
+		RequireSessionLease:   m.Base.RequireSessionLease,
+		CodexOverloadFailover: m.Base.CodexOverloadFailover,
+		ClaudeOverloadReroute: m.Base.ClaudeOverloadReroute, ClaudeOverloadRetry: m.Base.ClaudeOverloadRetry,
+		ClaudeFableCacheTTLUpgradeOff:  m.Base.ClaudeFableCacheTTLUpgradeOff,
+		antigravityImportAttestForTest: m.Base.antigravityImportAttestForTest,
+		AccountRef:                     ref, Sessions: sessions,
+		SchedulerRef:                  selectacct.NewSchedulerRef(selectacct.NewScheduler(tenantFallbackScores(initial))),
+		admission:                     newAdmissionControlWithLimits(m.Base.AdmissionLimits),
+		CodexCapacityEventsPath:       filepath.Join(dir, "codex-capacity-events.jsonl"),
+		ActiveSessions:                NewActiveSessions(),
+		CacheFlight:                   newSingleFlight(),
+		tenantAccountImportAuthorized: true,
+	}
+	if m.Base.CodexEgress != nil {
+		egress := *m.Base.CodexEgress
+		egress.Proxies = append([]*url.URL(nil), m.Base.CodexEgress.Proxies...)
+		egress.PinStorePath = filepath.Join(dir, "codex-egress-sessions.json")
+		server.CodexEgress = &egress
+	}
 	server.SchedulerRef.AdvanceAccountGenerationWithAccounts(accountGeneration, credentialRevision, SchedulerAccounts(initial))
-	server.ActiveSessions = NewActiveSessions()
-	server.CacheFlight = newSingleFlight()
-	// Reaching a tenant handler already proves possession of the tenant key,
-	// so the tenant-visible _subrouter read endpoints need no admin token.
-	server.AdminToken = ""
-	server.AccountImportToken = ""
-	server.tenantAccountImportAuthorized = true
-	// Token usage is an operator view of the global pool; tenants neither
-	// share nor persist into it.
-	server.TokenUsage = nil
-	server.Transcripts = nil
+	if shared := server.admission.shared; shared != nil && shared.layout == tenantAdmissionLayout {
+		// The queue follows the tenant across key rotation and worker replacement.
+		namespace := sha256.Sum256([]byte(t.ID))
+		server.admission.shared = &sharedAdmissionStore{
+			dir:    filepath.Join(shared.dir, "tenants", fmt.Sprintf("%x", namespace)),
+			layout: tenantAdmissionLayout, layoutGuard: shared,
+		}
+	}
 	if m.TranscriptDir != "" {
 		server.Transcripts = transcript.NewRecorder(filepath.Join(m.TranscriptDir, "tenants", t.ID))
 	}
@@ -478,6 +500,10 @@ func tenantScopedHandler(server Server, t tenant.Tenant) http.Handler {
 		}
 		if r.URL.Path == "/_subrouter/qwen-console" && r.Method == http.MethodPost {
 			server.handleQwenConsoleImport(w, r)
+			return
+		}
+		if _, _, qualified := accountPolicyPath(r); qualified {
+			server.handleAccountPolicy(w, r)
 			return
 		}
 		if strings.HasPrefix(r.URL.Path, "/_subrouter/accounts/") && r.Method == http.MethodDelete {
@@ -987,9 +1013,9 @@ func handleTenantMigrationActivate(server *Server, w http.ResponseWriter, r *htt
 		http.Error(w, "activate migration accounts", http.StatusConflict)
 		return
 	}
-	if _, _, err := server.reloadAccounts(r.Context()); err != nil {
+	if _, _, err := server.reloadAccountsPassive(r.Context()); err != nil {
 		_ = server.AccountRef.store.RollbackMigrationBatch(batchID)
-		_, _, _ = server.reloadAccounts(r.Context())
+		_, _, _ = server.reloadAccountsPassive(r.Context())
 		http.Error(w, "activate migration accounts", http.StatusInternalServerError)
 		return
 	}
@@ -1312,6 +1338,23 @@ func handleTenantAccountDelete(server *Server, w http.ResponseWriter, r *http.Re
 		http.NotFound(w, r)
 		return
 	}
+	// The legacy route has no provider segment. Never let an ambiguous label
+	// remove credentials from more than one provider.
+	loaded, _, err := server.AccountRef.ReloadSnapshot()
+	if err != nil {
+		http.Error(w, "load accounts", http.StatusInternalServerError)
+		return
+	}
+	matches := 0
+	for _, account := range loaded {
+		if account.ID == id {
+			matches++
+		}
+	}
+	if matches > 1 {
+		http.Error(w, "account is ambiguous; use the provider-qualified path", http.StatusConflict)
+		return
+	}
 	removed, removeErr := removeTenantAccounts(r.Context(), server.AccountRef, id)
 	if !removed {
 		if removeErr != nil {
@@ -1321,7 +1364,7 @@ func handleTenantAccountDelete(server *Server, w http.ResponseWriter, r *http.Re
 		http.Error(w, "account not found", http.StatusNotFound)
 		return
 	}
-	if _, _, err := server.reloadAccounts(r.Context()); err != nil {
+	if _, _, err := server.reloadAccountsPassive(r.Context()); err != nil {
 		http.Error(w, "account removed but reload failed", http.StatusInternalServerError)
 		return
 	}

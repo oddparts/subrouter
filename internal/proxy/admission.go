@@ -318,7 +318,7 @@ func newAdmissionControl() *admissionControl {
 		buckets:    make(map[admissionKey]*admissionBucket),
 	}
 	if dir := strings.TrimSpace(os.Getenv(sharedAdmissionEnv)); dir != "" {
-		a.shared = &sharedAdmissionStore{dir: dir}
+		a.shared = &sharedAdmissionStore{dir: dir, layout: strings.TrimSpace(os.Getenv(sharedAdmissionLayoutEnv))}
 	}
 	return a
 }

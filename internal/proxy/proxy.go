@@ -3502,7 +3502,10 @@ func decodeAccountPolicyPatch(r io.Reader) (accountPolicyPatch, error) {
 
 func accountPolicyPath(r *http.Request) (accounts.Provider, string, bool) {
 	const prefix = "/_subrouter/accounts/"
-	escaped := strings.TrimPrefix(r.URL.EscapedPath(), prefix)
+	escaped, ok := strings.CutPrefix(r.URL.EscapedPath(), prefix)
+	if !ok {
+		return "", "", false
+	}
 	parts := strings.Split(escaped, "/")
 	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
 		return "", "", false
@@ -3572,9 +3575,8 @@ func (s Server) updateAccountPolicy(ctx context.Context, provider accounts.Provi
 	closeErr := transactionLock.Close()
 	transactionLock = nil
 	s.AccountRef.InvalidateUsageStatusCache()
-	_, _, finishErr := s.finishAccountReload(ctx, loaded, generation)
-	if err := errors.Join(closeErr, finishErr); err != nil {
-		return accounts.AccountPolicy{}, err
+	if closeErr != nil {
+		return accounts.AccountPolicy{}, closeErr
 	}
 	return policy, nil
 }
@@ -3604,7 +3606,7 @@ func (s Server) removeAccountPolicyCredential(ctx context.Context, provider acco
 	if !removed {
 		return errAccountPolicyNotFound
 	}
-	_, _, err = s.reloadAccounts(ctx)
+	_, _, err = s.reloadAccountsPassive(ctx)
 	return err
 }
 
@@ -4936,6 +4938,14 @@ func validateClaudeAccountImport(input claudeAccountImport) (string, agentclaude
 }
 
 func (s Server) reloadAccounts(ctx context.Context) (accountCount int, scoredCount int, err error) {
+	return s.reloadAccountSnapshot(ctx, true)
+}
+
+func (s Server) reloadAccountsPassive(ctx context.Context) (int, int, error) {
+	return s.reloadAccountSnapshot(ctx, false)
+}
+
+func (s Server) reloadAccountSnapshot(ctx context.Context, score bool) (accountCount int, scoredCount int, err error) {
 	if s.AccountRef == nil {
 		return 0, 0, fmt.Errorf("account reload is not configured")
 	}
@@ -4962,6 +4972,10 @@ func (s Server) reloadAccounts(ctx context.Context) (accountCount int, scoredCou
 	}
 	if err := transactionLock.Close(); err != nil {
 		return 0, 0, err
+	}
+	s.AccountRef.InvalidateUsageStatusCache()
+	if !score {
+		return len(loaded), 0, nil
 	}
 	return s.finishAccountReload(ctx, loaded, accountGeneration)
 }

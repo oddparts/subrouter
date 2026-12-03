@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"oddparts.dev/subrouter/internal/accounts"
@@ -145,20 +146,26 @@ func TestAccountFetchSweepsUseOneDeadlineAcrossAllBatches(t *testing.T) {
 		},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
-			ref, available, _ := accountFetchConcurrencyFixture(t)
-			transport := &contextBlockingTransport{}
-			ref.client = &http.Client{Transport: transport}
-			ctx, cancel := context.WithTimeout(context.Background(), 75*time.Millisecond)
-			defer cancel()
-			started := time.Now()
-			testCase.run(ctx, ref, available)
-			if elapsed := time.Since(started); elapsed > time.Second {
-				t.Fatalf("sweep exceeded its shared deadline: %v", elapsed)
-			}
-			calls, maximum := transport.counts()
-			if calls != accountFetchConcurrency || maximum != accountFetchConcurrency {
-				t.Fatalf("blocked sweep calls/max = %d/%d, want %d/%d", calls, maximum, accountFetchConcurrency, accountFetchConcurrency)
-			}
+			synctest.Test(t, func(t *testing.T) {
+				ref, available, _ := accountFetchConcurrencyFixture(t)
+				lifecycle := NewLifecycle()
+				ref.collectionLifecycle.Store(lifecycle)
+				defer lifecycle.Retire()
+				transport := &contextBlockingTransport{}
+				ref.client = &http.Client{Transport: transport}
+				const deadline = 75 * time.Millisecond
+				ctx, cancel := context.WithTimeout(t.Context(), deadline)
+				defer cancel()
+				started := time.Now()
+				testCase.run(ctx, ref, available)
+				if elapsed := time.Since(started); elapsed != deadline {
+					t.Fatalf("sweep elapsed = %v, want one shared deadline of %v", elapsed, deadline)
+				}
+				calls, maximum := transport.counts()
+				if calls != accountFetchConcurrency || maximum != accountFetchConcurrency {
+					t.Fatalf("blocked sweep calls/max = %d/%d, want %d/%d", calls, maximum, accountFetchConcurrency, accountFetchConcurrency)
+				}
+			})
 		})
 	}
 }

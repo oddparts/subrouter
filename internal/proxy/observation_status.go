@@ -11,10 +11,16 @@ func (r *AccountRef) pendingUsageStatuses() []AccountUsageStatus {
 	loaded, _, _ := r.CredentialSnapshot()
 	rows := make([]AccountUsageStatus, 0, len(loaded))
 	for _, account := range loaded {
-		rows = append(rows, AccountUsageStatus{AccountStatus: AccountStatus{
+		row := AccountUsageStatus{AccountStatus: AccountStatus{
 			ID: account.ID, Provider: account.Provider, AuthMode: account.AuthMode,
 			Label: account.Label, Email: account.Email, Source: account.Source,
-		}, UsageObservation: &accounts.ObservationMeta{State: accounts.ObservationUnknown}})
+		}, UsageObservation: &accounts.ObservationMeta{State: accounts.ObservationUnknown}}
+		// Clients route API-key accounts by these endpoints, as in the live sweep.
+		if entry, keyed := keyedProviderForName(string(account.Provider)); keyed && account.AuthMode == accounts.AuthModeAPIKey {
+			row.Provider = accountProviderFor(entry.Provider)
+			row.ProviderEndpoints = ProviderEndpoints(entry.Provider)
+		}
+		rows = append(rows, row)
 	}
 	return rows
 }

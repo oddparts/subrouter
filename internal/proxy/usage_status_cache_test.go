@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -600,6 +601,101 @@ func TestRefreshUsageStatusSnapshotFromWindowsPublishesResetWindows(t *testing.T
 	if len(persisted.Rows) != 1 || !persisted.Rows[0].Status.UsageFetchedAt.Equal(observedAt) {
 		t.Fatalf("persisted snapshot regressed observation: %+v", persisted.Rows)
 	}
+}
+
+func TestRefreshUsageStatusSnapshotFromWindowsKeepsUnscoredAccountsAfterInvalidation(t *testing.T) {
+	ref := cacheTestAccountRef(t, &usageRoundTripper{})
+	ref.accounts = []accounts.Account{
+		{ID: "codex@example.com", Provider: accounts.ProviderCodex, AuthMode: accounts.AuthModeOAuth, Email: "codex@example.com"},
+		{ID: "qwen-token:key", Provider: accounts.ProviderQwenToken, AuthMode: accounts.AuthModeAPIKey},
+	}
+	ref.usageWindows = map[string]usageWindowsEntry{
+		"codex@example.com\x00codex": {
+			windows: []accounts.UsageWindow{{Name: "5h", UsedPercent: 10}},
+			at:      time.Now().UTC(),
+		},
+	}
+	ref.InvalidateUsageStatusCache()
+	ref.RefreshUsageStatusSnapshotFromWindows(selectacct.Score{
+		AccountID: "codex@example.com", Provider: accounts.ProviderCodex, Fresh: true,
+	})
+	statuses, ok := ref.UsageStatusSnapshot()
+	if !ok || len(statuses) != 2 {
+		t.Fatalf("snapshot = (%+v, %v), want codex and qwen-token rows", statuses, ok)
+	}
+	var qwen *AccountUsageStatus
+	for i := range statuses {
+		if statuses[i].ID == "qwen-token:key" {
+			qwen = &statuses[i]
+		}
+	}
+	if qwen == nil {
+		t.Fatalf("snapshot = %+v, want qwen-token row", statuses)
+	}
+	if qwen.Provider != accounts.ProviderQwenToken || qwen.AuthMode != accounts.AuthModeAPIKey ||
+		!reflect.DeepEqual(qwen.ProviderEndpoints, []string{"/qwen-anthropic", "/qwen-token"}) {
+		t.Fatalf("qwen-token row = %+v, want API-key row with both Qwen endpoints", qwen.AccountStatus)
+	}
+	if qwen.UsageFresh || qwen.UsageObservation == nil || qwen.UsageObservation.State != accounts.ObservationUnknown {
+		t.Fatalf("qwen-token observation = fresh %v, %+v; want unknown", qwen.UsageFresh, qwen.UsageObservation)
+	}
+}
+
+func TestRefreshUsageStatusSnapshotFromWindowsRestoresLastGoodForUnscoredAccounts(t *testing.T) {
+	ref := cacheTestAccountRef(t, &usageRoundTripper{})
+	ref.accounts = []accounts.Account{
+		{ID: "codex@example.com", Provider: accounts.ProviderCodex, AuthMode: accounts.AuthModeOAuth, Email: "codex@example.com"},
+		{ID: "qwen-token:key", Provider: accounts.ProviderQwenToken, AuthMode: accounts.AuthModeAPIKey},
+	}
+	now := time.Now().UTC()
+	ref.usageWindows = map[string]usageWindowsEntry{
+		"codex@example.com\x00codex": {windows: []accounts.UsageWindow{{Name: "5h", UsedPercent: 10}}, at: now},
+	}
+	ref.lastGoodUsage = map[string]usageStatusSnapshot{
+		"qwen-token:key\x00qwen-token": {status: AccountUsageStatus{
+			AccountStatus: AccountStatus{ID: "qwen-token:key", Provider: accounts.ProviderQwenToken},
+			Windows:       []accounts.UsageWindow{{Name: "5h", UsedPercent: 40}},
+			UsageFresh:    true, UsageFetchedAt: now.Add(-time.Minute),
+		}, at: now.Add(-time.Minute)},
+	}
+	ref.InvalidateUsageStatusCache()
+	ref.RefreshUsageStatusSnapshotFromWindows()
+	statuses, _ := ref.UsageStatusSnapshot()
+	for _, status := range statuses {
+		if status.ID == "qwen-token:key" {
+			if status.UsageFresh || len(status.Windows) != 1 || status.Windows[0].UsedPercent != 40 {
+				t.Fatalf("qwen-token row = %+v, want stale last-good windows", status)
+			}
+			return
+		}
+	}
+	t.Fatalf("snapshot = %+v, want qwen-token row", statuses)
+}
+
+func TestRefreshUsageStatusSnapshotFromWindowsChecksPendingRowOnFirstWindows(t *testing.T) {
+	ref := cacheTestAccountRef(t, &usageRoundTripper{})
+	ref.accounts = []accounts.Account{
+		{ID: "a@example.com", Provider: accounts.ProviderCodex, AuthMode: accounts.AuthModeOAuth, Email: "a@example.com"},
+		{ID: "b@example.com", Provider: accounts.ProviderCodex, AuthMode: accounts.AuthModeOAuth, Email: "b@example.com"},
+	}
+	now := time.Now().UTC()
+	ref.usageWindows = map[string]usageWindowsEntry{
+		"a@example.com\x00codex": {windows: []accounts.UsageWindow{{Name: "5h", UsedPercent: 10}}, at: now},
+	}
+	ref.InvalidateUsageStatusCache()
+	ref.RefreshUsageStatusSnapshotFromWindows(selectacct.Score{AccountID: "a@example.com", Provider: accounts.ProviderCodex, Fresh: true})
+	ref.usageWindows["b@example.com\x00codex"] = usageWindowsEntry{windows: []accounts.UsageWindow{{Name: "5h", UsedPercent: 20}}, at: now}
+	ref.RefreshUsageStatusSnapshotFromWindows(selectacct.Score{AccountID: "b@example.com", Provider: accounts.ProviderCodex, Fresh: true})
+	statuses, _ := ref.UsageStatusSnapshot()
+	for _, status := range statuses {
+		if status.ID == "b@example.com" {
+			if !status.AuthChecked || !status.AuthValid || !status.UsageFresh {
+				t.Fatalf("b row = checked %v valid %v fresh %v, want a checked, valid, fresh row", status.AuthChecked, status.AuthValid, status.UsageFresh)
+			}
+			return
+		}
+	}
+	t.Fatalf("snapshot = %+v, want b row", statuses)
 }
 
 func TestRefreshUsageStatusSnapshotFromWindowsPreservesAccountWindowsOnPartialRefresh(t *testing.T) {

@@ -2031,10 +2031,14 @@ func (r *AccountRef) RefreshUsageStatusSnapshotFromWindows(scores ...selectacct.
 	}
 	filterFresh := len(scores) > 0
 
+	pending := r.pendingUsageStatuses()
 	r.usageStatusMu.Lock()
 	if publishEpoch != r.usageStatusEpoch {
 		r.usageStatusMu.Unlock()
 		return
+	}
+	if r.usageStatusCache != nil {
+		pending = nil
 	}
 	rows := append([]AccountUsageStatus(nil), r.usageStatusCache...)
 	rowByKey := make(map[string]int, len(rows))
@@ -2085,6 +2089,10 @@ func (r *AccountRef) RefreshUsageStatusSnapshotFromWindows(scores ...selectacct.
 			continue
 		}
 		row.Provider = provider
+		if !row.AuthChecked {
+			// A pending row's first windows prove the credential, as for a new row.
+			row.AuthChecked, row.AuthValid = true, true
+		}
 		// A score refresh can observe only Claude's model-specific buckets
 		// (the supplemental probe deliberately caches those separately). Keep
 		// account-wide 5h/7d and other previously observed buckets when a newer
@@ -2114,6 +2122,21 @@ func (r *AccountRef) RefreshUsageStatusSnapshotFromWindows(scores ...selectacct.
 		row.ExtraUsage = extraUsageFromWindows(mergedWindows)
 		row.Error = ""
 		rows[idx] = row
+	}
+	// An invalidated cache must not be republished as only the scored
+	// accounts; keep every configured account, with its last good numbers.
+	for _, row := range pending {
+		key := row.ID + "\x00" + string(row.Provider)
+		if _, exists := rowByKey[key]; exists {
+			continue
+		}
+		if snapshot, ok := r.lastGoodUsage[key]; ok && time.Since(snapshot.at) <= usageStatusLastGoodTTL {
+			restored := snapshot.status
+			restored.UsageFresh = false
+			restored.Error = ""
+			row = restored
+		}
+		rows = append(rows, row)
 	}
 	if len(rows) > 0 {
 		r.usageStatusCache = rows

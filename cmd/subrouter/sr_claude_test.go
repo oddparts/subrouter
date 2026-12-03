@@ -106,7 +106,7 @@ exit 1
 	}
 }
 
-func TestClaudeLoginExistingProfileReloginsInPlace(t *testing.T) {
+func TestClaudeLoginExistingProfileAdoptsVerifiedAuthorization(t *testing.T) {
 	root := t.TempDir()
 	store := claude.Store{Dir: root}
 	if _, err := store.CreateProfile("work@example.com"); err != nil {
@@ -197,7 +197,7 @@ func TestClaudeRemovePublishesProfileToRunningAccountRef(t *testing.T) {
 	}
 }
 
-func TestClaudeFailedAddPublishesRollbackToRunningAccountRef(t *testing.T) {
+func TestClaudeFailedAddNeverPublishesIncompleteAccount(t *testing.T) {
 	root := t.TempDir()
 	store := claude.Store{Dir: root}
 	accountStore := accounts.CodexStore{Dir: filepath.Join(root, "accounts")}
@@ -222,53 +222,25 @@ func TestClaudeFailedAddPublishesRollbackToRunningAccountRef(t *testing.T) {
 		t.Fatal("failed Claude login retained its temporary profile")
 	}
 	triggerClaudeAccountReload(t, ref)
-	if ref.Generation() <= beforeGeneration {
-		t.Fatalf("account generation = %d, want rollback greater than %d", ref.Generation(), beforeGeneration)
+	if ref.Generation() != beforeGeneration {
+		t.Fatalf("failed browser login published generation %d, want unchanged %d", ref.Generation(), beforeGeneration)
 	}
 	if containsClaudeAccount(ref.All(), "incomplete") {
 		t.Fatalf("running account snapshot retained rolled-back Claude profile: %+v", ref.All())
 	}
 }
 
-func TestClaudeNamedAddReconcilesCanceledCompletionPublication(t *testing.T) {
-	root := t.TempDir()
-	store := claude.Store{Dir: root}
-	accountStore := accounts.CodexStore{Dir: filepath.Join(root, "accounts")}
-	ref, err := proxy.OpenAccountRef(accountStore, store, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	beforeGeneration := ref.Generation()
-	installSuccessfulClaudeLoginCLI(t, root, "work@example.com")
-
+func TestClaudeNamedAddCancellationNeverPublishesVerifiedStage(t *testing.T) {
+	runner, _, original := oauthLoginOwnershipRunner(t)
 	ctx, cancel := context.WithCancel(t.Context())
-	runner := claudeRunner{
-		store: store, in: strings.NewReader(""), out: io.Discard, errOut: io.Discard,
-		afterAuthVerified: cancel,
+	runner.afterAuthVerified = cancel
+	if err := runner.addOAuth(ctx, "work@example.com"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled login = %v", err)
 	}
-	if err := runner.run(ctx, []string{"login", "work"}); err != nil {
-		t.Fatalf("completed Claude login was not reconciled after cancellation: %v", err)
-	}
-	if ctx.Err() == nil {
-		t.Fatal("test did not cancel the original command context")
-	}
-	triggerClaudeAccountReload(t, ref)
-	if ref.Generation() <= beforeGeneration {
-		t.Fatalf("account generation = %d, want greater than %d", ref.Generation(), beforeGeneration)
-	}
-	if !containsClaudeAccount(ref.All(), "work") {
-		t.Fatalf("running account snapshot did not load reconciled Claude profile: %+v", ref.All())
-	}
-	credential, err := store.ReadCredential(t.Context(), store.ClaudeConfigDir("work"))
-	if err != nil || credential == nil || credential.AccessToken != "claude-access" {
-		t.Fatalf("reconciled credential = %+v, err = %v", credential, err)
-	}
+	assertWorkingOAuthCredential(t, runner, original)
 }
 
-func TestClaudeNamedAddRemovesCredentialAfterPersistentPublicationFailure(t *testing.T) {
-	if runtime.GOOS != "darwin" {
-		t.Skip("macOS Keychain is only available on Darwin")
-	}
+func TestClaudeNamedAddPublicationFailureNeverPublishesOrRetainsStage(t *testing.T) {
 	root := t.TempDir()
 	store := claude.Store{Dir: root}
 	accountStore := accounts.CodexStore{Dir: filepath.Join(root, "accounts")}
@@ -277,74 +249,31 @@ func TestClaudeNamedAddRemovesCredentialAfterPersistentPublicationFailure(t *tes
 		t.Fatal(err)
 	}
 	installSuccessfulClaudeLoginCLI(t, root, "work@example.com")
-	// Force secret deletion to fail. Ordinary RemoveProfileContext restores the
-	// profile in this case, which lets a later unrelated generation expose the
-	// never-published authenticated credential.
-	securityPath := filepath.Join(root, "bin", "security")
-	if err := os.WriteFile(securityPath, []byte("#!/bin/sh\necho 'forced keychain deletion failure' >&2\nexit 1\n"), 0o755); err != nil {
+	wantErr := errors.New("publication unavailable")
+	runner := claudeRunner{store: store, in: strings.NewReader(""), out: io.Discard, errOut: io.Discard,
+		mutateProfileInventoryForTest: func(context.Context, func() (bool, error)) error { return wantErr },
+	}
+	if err := runner.addOAuth(t.Context(), "work"); !errors.Is(err, wantErr) {
+		t.Fatalf("publication failure = %v", err)
+	}
+	if len(store.ListProfiles()) != 0 {
+		t.Fatal("failed publication retained a target profile")
+	}
+	entries, err := os.ReadDir(store.InstancesDir())
+	if err != nil {
 		t.Fatal(err)
 	}
-	generationPath := filepath.Join(root, ".account-generation")
-	credentialDir := ""
-
-	runner := claudeRunner{
-		store: store, in: strings.NewReader(""), out: io.Discard, errOut: io.Discard,
-		afterAuthVerified: func() {
-			profile, ok := store.FindProfile("work")
-			if !ok {
-				t.Fatal("named profile disappeared before completion publication")
-			}
-			credentialDir = store.PreferredInstancePath(filepath.Join(store.InstancesDir(), profile.Dir))
-			if err := os.Remove(generationPath); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.Mkdir(generationPath, 0o700); err != nil {
-				t.Fatal(err)
-			}
-		},
+	for _, entry := range entries {
+		if entry.IsDir() {
+			t.Fatalf("failed publication retained temporary authorization %s", entry.Name())
+		}
 	}
-	if err := runner.run(t.Context(), []string{"login", "work"}); err == nil {
-		t.Fatal("named add unexpectedly succeeded with persistent publication failure")
-	}
-	if _, ok := store.FindProfile("work"); ok {
-		t.Fatal("failed named add retained its profile")
-	}
-	if credentialDir == "" {
-		t.Fatal("test did not capture the authenticated credential directory")
-	}
-	if _, err := os.Stat(credentialDir); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("failed named add retained credential directory: %v", err)
-	}
-	rollbackMarker := filepath.Join(root, ".account-rollback-active")
-	if _, err := os.Stat(rollbackMarker); err != nil {
-		t.Fatalf("incomplete Keychain cleanup did not retain fail-closed rollback marker: %v", err)
-	}
-
-	// Repair both synthetic failures. The next transaction must replay the exact
-	// path-keyed Keychain cleanup before clearing the marker and publishing any
-	// unrelated account state.
-	keychainRetryRecord := filepath.Join(root, "keychain-cleanup-retry")
-	securityScript := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"" + keychainRetryRecord + "\"\nexit 0\n"
-	if err := os.WriteFile(securityPath, []byte(securityScript), 0o755); err != nil {
+	if err := proxy.PublishAccountDiskMutation(t.Context(), root, func() (bool, error) { return true, nil }); err != nil {
 		t.Fatal(err)
-	}
-	if err := os.RemoveAll(generationPath); err != nil {
-		t.Fatal(err)
-	}
-	if err := proxy.PublishAccountDiskMutation(t.Context(), root, func() (bool, error) {
-		return true, nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(rollbackMarker); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("successful cleanup retained rollback marker: %v", err)
-	}
-	if record, err := os.ReadFile(keychainRetryRecord); err != nil || !strings.Contains(string(record), "delete-generic-password") {
-		t.Fatalf("Keychain cleanup replay = %q, err %v", record, err)
 	}
 	triggerClaudeAccountReload(t, ref)
 	if containsClaudeAccount(ref.All(), "work") {
-		t.Fatalf("later unrelated generation exposed failed Claude add: %+v", ref.All())
+		t.Fatal("later publication exposed failed OAuth stage")
 	}
 }
 
@@ -367,7 +296,7 @@ func TestClaudeNamedAddPreservesCredentialAfterCompletionPublicationTeardownErro
 			if err := proxy.PublishAccountDiskMutation(ctx, store.Dir, mutate); err != nil {
 				return err
 			}
-			if mutations >= 2 {
+			if mutations >= 1 {
 				return wantErr
 			}
 			return nil
@@ -456,7 +385,7 @@ func TestClaudeUnnamedAddPreservesRegisteredCredentialAfterPublicationTeardownEr
 	}
 }
 
-func TestClaudeNamedAddRemovesCreatedProfileAfterPublicationTeardownError(t *testing.T) {
+func TestClaudeNamedAddPreservesPublishedProfileAfterTeardownError(t *testing.T) {
 	root := t.TempDir()
 	store := claude.Store{Dir: root}
 	accountStore := accounts.CodexStore{Dir: filepath.Join(root, "accounts")}
@@ -480,12 +409,12 @@ func TestClaudeNamedAddRemovesCreatedProfileAfterPublicationTeardownError(t *tes
 	if !errors.Is(err, wantErr) {
 		t.Fatalf("error = %v, want post-commit teardown error", err)
 	}
-	if _, ok := store.FindProfile("work"); ok {
-		t.Fatal("post-commit teardown error retained the incomplete named profile")
+	if _, ok := store.FindProfile("work"); !ok {
+		t.Fatal("post-commit teardown error removed the verified published profile")
 	}
 	triggerClaudeAccountReload(t, ref)
-	if containsClaudeAccount(ref.All(), "work") {
-		t.Fatalf("published account snapshot retained rolled-back Claude profile: %+v", ref.All())
+	if !containsClaudeAccount(ref.All(), "work") {
+		t.Fatalf("published account snapshot lost verified Claude profile: %+v", ref.All())
 	}
 }
 func installSuccessfulClaudeLoginCLI(t *testing.T, root, email string) {

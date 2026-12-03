@@ -48,7 +48,7 @@ func TestUploadServerClaudeProfileUsesProtectedHTTPOnly(t *testing.T) {
 				http.Error(w, "bad request", http.StatusBadRequest)
 				return
 			}
-			if payload.Provider != "claude" || payload.Claude == nil || payload.Claude.Name != "founders@manaflow.ai" {
+			if payload.Provider != "claude" || payload.Claude == nil || payload.Claude.Name != "work@example.test" {
 				t.Errorf("unexpected Claude import payload: provider=%q profile set=%t", payload.Provider, payload.Claude != nil)
 				http.Error(w, "bad request", http.StatusBadRequest)
 				return
@@ -71,15 +71,17 @@ func TestUploadServerClaudeProfileUsesProtectedHTTPOnly(t *testing.T) {
 	var out bytes.Buffer
 	fake := &recordingSRCommandRunner{}
 	runner := srRunner{out: &out, errOut: &out, cmd: fake, client: server.Client()}
-	err := runner.uploadServerClaudeProfile(
+	upload, err := runner.uploadStagedClaudeToServer(
 		t.Context(),
 		srServerConfig{Name: "gcp-team", URL: server.URL, AdminToken: "import-secret"},
-		claude.Store{Dir: t.TempDir()},
-		claude.Profile{Name: "founders@manaflow.ai", CreatedAt: time.Now().UTC().Format(time.RFC3339)},
+		"work@example.test",
 		claude.CredentialInfo{AccessToken: "claude-access", RefreshToken: "claude-refresh", ExpiresAt: time.Now().Add(time.Hour).UnixMilli()},
 	)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !upload.committed || upload.configure == nil {
+		t.Fatal("successful server response did not enable local proxy publication")
 	}
 	if preflightRequests.Load() != 1 || importRequests.Load() != 1 {
 		t.Fatalf("account import requests = preflight:%d post:%d, want 1 each", preflightRequests.Load(), importRequests.Load())

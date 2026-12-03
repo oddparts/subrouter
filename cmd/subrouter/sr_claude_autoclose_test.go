@@ -32,34 +32,14 @@ func TestCloseInteractiveProcessEndsRunningProcess(t *testing.T) {
 	}
 }
 
-func TestClaudeReloginWaitsForNewCredential(t *testing.T) {
+func TestClaudeLoginRejectsExistingCredentialAsCompletionEvidence(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, ".credentials.json"), []byte(`{"claudeAiOauth":{"accessToken":"old-access","scopes":["user:inference"]}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	store := claude.Store{Dir: t.TempDir()}
-	runner := claudeRunner{store: store, out: io.Discard, errOut: io.Discard}
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	done := make(chan bool, 1)
-	go func() {
-		_, closed := runner.runClaudeUntilCredential(ctx, exec.Command("sleep", "30"), dir)
-		done <- closed
-	}()
-	select {
-	case <-done:
-		t.Fatal("login closed before a new credential was issued")
-	case <-time.After(2500 * time.Millisecond):
-	}
-	if err := store.WriteCredential(ctx, dir, claude.CredentialInfo{AccessToken: "new-access", RefreshToken: "new-refresh", Scopes: []string{"user:inference", "user:profile"}}); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case closed := <-done:
-		if !closed {
-			t.Fatal("login process exited without detecting the new credential")
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("login did not close after the new credential was issued")
+	runner := claudeRunner{store: claude.Store{Dir: t.TempDir()}, out: io.Discard, errOut: io.Discard}
+	cmd := exec.Command("sleep", "30")
+	if err, closed := runner.runClaudeUntilCredential(context.Background(), cmd, dir); err == nil || closed || cmd.Process != nil {
+		t.Fatalf("existing credential accepted: err=%v, closed=%v, process=%v", err, closed, cmd.Process)
 	}
 }

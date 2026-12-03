@@ -84,10 +84,12 @@ type Store struct {
 }
 
 type Profile struct {
-	Name      string `json:"name"`
-	CreatedAt string `json:"createdAt"`
-	LastUsed  string `json:"lastUsed,omitempty"`
-	Dir       string `json:"dir"`
+	Name        string `json:"name"`
+	CreatedAt   string `json:"createdAt"`
+	LastUsed    string `json:"lastUsed,omitempty"`
+	Dir         string `json:"dir"`
+	OAuthEmail  string `json:"oauthEmail,omitempty"`
+	RemoteOAuth bool   `json:"remoteOAuth,omitempty"`
 }
 
 type profilesFile struct {
@@ -1833,12 +1835,30 @@ func (s Store) CreateProfile(name string) (string, error) {
 }
 
 func (s Store) CreateTempInstance() (string, string, error) {
-	dir := fmt.Sprintf("_p%d", time.Now().UnixMilli())
-	instancePath := s.PreferredInstancePath(filepath.Join(s.InstancesDir(), dir))
-	return instancePath, dir, s.initInstanceDir(instancePath)
+	if err := os.MkdirAll(s.InstancesDir(), 0o700); err != nil {
+		return "", "", err
+	}
+	instancePath, err := os.MkdirTemp(s.InstancesDir(), "_p")
+	if err != nil {
+		return "", "", err
+	}
+	dir := filepath.Base(instancePath)
+	if err := s.initInstanceDir(instancePath); err != nil {
+		_ = os.RemoveAll(instancePath)
+		return "", "", err
+	}
+	return instancePath, dir, nil
 }
 
 func (s Store) RegisterProfile(name, dir string) error {
+	return s.registerProfile(name, dir, "", false)
+}
+
+func (s Store) RegisterOAuthProfile(name, dir, email string, remote bool) error {
+	return s.registerProfile(name, dir, email, remote)
+}
+
+func (s Store) registerProfile(name, dir, email string, remote bool) error {
 	if err := ValidateProfileNameAllowEmail(name); err != nil {
 		return err
 	}
@@ -1864,6 +1884,10 @@ func (s Store) RegisterProfile(name, dir string) error {
 			CreatedAt: time.Now().UTC().Format(time.RFC3339),
 			Dir:       dir,
 		}
+	}
+	if email != "" {
+		profile.OAuthEmail = email
+		profile.RemoteOAuth = remote
 	}
 	data.Profiles[name] = profile
 	if data.Active == "" {
@@ -4065,6 +4089,22 @@ func (s Store) WriteCredential(ctx context.Context, instancePath string, credent
 		}
 	}()
 	return s.writeCredential(ctx, instancePath, credential)
+}
+
+func (s Store) ClearCredential(ctx context.Context, instancePath string) (err error) {
+	lock, err := lockProfileCredential(ctx, instancePath)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, lock.Close()) }()
+	if err := deleteKeychainCredentialContext(ctx, instancePath); err != nil {
+		return err
+	}
+	err = os.Remove(filepath.Join(instancePath, ".credentials.json"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
 }
 
 func (s Store) writeCredential(ctx context.Context, instancePath string, credential CredentialInfo) error {

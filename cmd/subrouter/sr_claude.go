@@ -80,9 +80,10 @@ type claudeRunner struct {
 	// one is configured. nil when the claude runner is built without server
 	// support (tests). pushAfterAdd is the same upload but no-ops silently
 	// when no default server is configured.
-	pushToServer func(ctx context.Context, name string) error
-	pushAfterAdd func(ctx context.Context, name string) error
-	pick         func(ctx context.Context) error
+	pushToServer       func(ctx context.Context, name string) error
+	pushAfterAdd       func(ctx context.Context, name string) error
+	pushStagedAfterAdd func(context.Context, string, claude.CredentialInfo) (claudeOAuthUpload, error)
+	pick               func(ctx context.Context) error
 	// ephemeral is used by hosted account onboarding. OAuth runs in a
 	// temporary store, the credential is uploaded, and no local profile or
 	// trajectory directory survives the command.
@@ -155,14 +156,15 @@ func (r srRunner) claude(ctx context.Context, args []string) error {
 		return r.proxyClaudeSelectedRemote(ctx, launchArgs, options)
 	}
 	cr := claudeRunner{
-		store:        claude.DefaultStore(),
-		in:           r.in,
-		out:          r.out,
-		errOut:       r.errOut,
-		client:       r.client,
-		pushToServer: r.pushClaudeProfileToServer,
-		pushAfterAdd: r.pushClaudeProfileAfterAdd,
-		pick:         r.pickClaudeProfile,
+		store:              claude.DefaultStore(),
+		in:                 r.in,
+		out:                r.out,
+		errOut:             r.errOut,
+		client:             r.client,
+		pushToServer:       r.pushClaudeProfileToServer,
+		pushAfterAdd:       r.pushClaudeProfileAfterAdd,
+		pushStagedAfterAdd: r.pushStagedClaudeProfileAfterAdd,
+		pick:               r.pickClaudeProfile,
 	}
 	return cr.run(ctx, args)
 }
@@ -1441,205 +1443,194 @@ func formatSetupTokenExpiry(expiresAt, now time.Time) string {
 	}
 }
 
-// addOAuth is the classic browser OAuth login. Claude Code writes a refreshable
-// credential into the profile directory and Subrouter adopts it.
-func (r claudeRunner) addOAuth(ctx context.Context, name string) error {
+func (r claudeRunner) addOAuth(ctx context.Context, name string) (returnErr error) {
+	if r.pushStagedAfterAdd == nil && (r.ephemeral || r.pushAfterAdd != nil) {
+		return fmt.Errorf("Claude OAuth upload requires staged credential ownership")
+	}
 	claudePath, ok := claude.DetectCLI()
 	if !ok {
 		return fmt.Errorf("Claude CLI not found. Install from https://claude.ai/download")
 	}
-
-	var instancePath string
-	var tempDir string
-	var err error
-	createdProfile := false
 	if name != "" {
 		if err := claude.ValidateProfileNameAllowEmail(name); err != nil {
 			return err
 		}
-		profileName := name
-		if _, ok := r.store.FindProfile(profileName); !ok {
-			for _, profile := range r.store.ListProfiles() {
-				if strings.EqualFold(profile.Name, name) {
-					profileName = profile.Name
-					break
-				}
+		for _, profile := range r.store.ListProfiles() {
+			if strings.EqualFold(profile.Name, name) {
+				name = profile.Name
+				break
 			}
 		}
-		if _, ok := r.store.FindProfile(profileName); ok {
-			// Re-login into the existing profile in place: the OAuth flow
-			// overwrites its credential without churning the registry.
-			instancePath = r.store.InstancePath(profileName)
-		} else {
-			created, createErr := r.mutateProfileInventory(ctx, func() (bool, error) {
-				var createErr error
-				instancePath, createErr = r.store.CreateProfile(name)
-				return createErr == nil, createErr
-			})
-			if createErr != nil {
-				if created {
-					rollbackErr := r.rollbackProfileInventory(ctx, name)
-					return errors.Join(createErr, wrapClaudeReconcileError("remove Claude profile committed before publication teardown failed", rollbackErr))
-				}
-				return createErr
+	}
+	statusForPath := r.authStatus
+	if statusForPath == nil {
+		statusForPath = claude.AuthStatusForPath
+	}
+	profile, exists := r.store.FindProfile(name)
+	expectedEmail := profile.OAuthEmail
+	if strings.Contains(name, "@") {
+		expectedEmail = name
+	}
+	if exists && expectedEmail == "" {
+		resolver := claudeProfileEmailResolver{store: &r.store}
+		expectedEmail = resolver.lookup(name)
+		if expectedEmail == "" {
+			previous, err := statusForPath(ctx, claudePath, r.store.ClaudeConfigDir(name))
+			if err != nil {
+				return err
 			}
-			createdProfile = true
-		}
-	} else {
-		instancePath, tempDir, err = r.store.CreateTempInstance()
-		if err != nil {
-			return err
+			if previous == nil || !previous.LoggedIn || previous.Email == "" {
+				return fmt.Errorf("cannot verify the existing Claude account identity; use an email-named profile")
+			}
+			expectedEmail = previous.Email
 		}
 	}
-	claudeConfigDir := r.store.PreferredInstancePath(instancePath)
-	if err := prepareClaudeLoginFastPath(claudeConfigDir); err != nil {
-		fmt.Fprintf(r.errOut, "Warning: could not pre-seed the login fast path: %s\n", err)
+	// Routine refreshes cannot write to this browser operation's directory.
+	instancePath, tempDir, err := r.store.CreateTempInstance()
+	if err != nil {
+		return err
 	}
-
+	configDir := instancePath
+	registered := false
+	defer func() {
+		if tempDir != "" && !registered && !r.profileInventoryReferencesDir(tempDir) {
+			returnErr = errors.Join(returnErr, r.cleanupTemporaryInstance(ctx, tempDir))
+		}
+	}()
+	if err := prepareClaudeLoginFastPath(configDir); err != nil {
+		return err
+	}
 	fmt.Fprintln(r.out, "Starting Claude Code...")
 	fmt.Fprintln(r.out, "Complete the OAuth login in your browser; Claude closes automatically once the login lands.")
-	fmt.Fprintln(r.out)
-
-	// Passing "/login" as the initial prompt triggers the login flow; with
-	// forceLoginMethod seeded, Claude opens the browser directly.
 	cmd := exec.CommandContext(ctx, claudePath, "/login")
-	cmd.Dir = claudeConfigDir
-	cmd.Stdin = r.in
-	cmd.Stdout = r.out
-	cmd.Stderr = r.errOut
-	cmd.Env = claude.EnvForConfigDir(claudeConfigDir)
-	exitErr, autoClosed := r.runClaudeUntilCredential(ctx, cmd, claudeConfigDir)
+	cmd.Dir, cmd.Stdin, cmd.Stdout, cmd.Stderr = configDir, r.in, r.out, r.errOut
+	cmd.Env = claude.EnvForConfigDir(configDir)
+	exitErr, autoClosed := r.runClaudeUntilCredential(ctx, cmd, configDir)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if exitErr != nil && !autoClosed {
-		if createdProfile {
-			if rollbackErr := r.rollbackProfileInventory(ctx, name); rollbackErr != nil {
-				return errors.Join(fmt.Errorf("Claude login did not complete: %w", exitErr), fmt.Errorf("remove incomplete Claude profile: %w", rollbackErr))
-			}
-		} else if name == "" {
-			_ = r.store.CleanupInstance(tempDir)
-		}
 		return fmt.Errorf("Claude login did not complete: %w", exitErr)
 	}
-
-	status, err := claude.AuthStatusForPath(ctx, claudePath, claudeConfigDir)
+	status, err := statusForPath(ctx, claudePath, configDir)
 	if err != nil || status == nil || !status.LoggedIn {
-		if createdProfile {
-			if rollbackErr := r.rollbackProfileInventory(ctx, name); rollbackErr != nil {
-				return errors.Join(errors.New("login was not completed"), fmt.Errorf("remove incomplete Claude profile: %w", rollbackErr))
+		return errors.Join(fmt.Errorf("login was not completed with a verified account identity"), err)
+	}
+	email := strings.TrimSpace(status.Email)
+	if !strings.Contains(email, "@") || claude.ValidateProfileNameAllowEmail(email) != nil {
+		return fmt.Errorf("Claude login did not report a valid account email")
+	}
+	credential, err := r.store.ReadCredential(ctx, configDir)
+	if err != nil || credential == nil || strings.TrimSpace(credential.AccessToken) == "" || strings.TrimSpace(credential.RefreshToken) == "" {
+		return errors.Join(fmt.Errorf("Claude OAuth login did not produce a complete credential"), err)
+	}
+	if expectedEmail != "" && !strings.EqualFold(email, strings.TrimSpace(expectedEmail)) {
+		return fmt.Errorf("Claude login used %q, expected %q", email, expectedEmail)
+	}
+	if name == "" {
+		name = email
+		for _, candidate := range r.store.ListProfiles() {
+			if strings.EqualFold(candidate.Name, name) {
+				name = candidate.Name
+				profile, exists = candidate, true
+				break
 			}
-		} else if name == "" {
-			_ = r.store.CleanupInstance(tempDir)
 		}
-		return fmt.Errorf("login was not completed")
+	}
+	if err := claude.ValidateProfileNameAllowEmail(name); err != nil {
+		return err
 	}
 	if r.afterAuthVerified != nil {
 		r.afterAuthVerified()
 	}
-
-	profileName := name
-	if profileName == "" {
-		profileName = status.Email
-		if profileName == "" {
-			profileName = "default"
-		}
-		registered := false
-		_, registerErr := r.mutateProfileInventory(ctx, func() (bool, error) {
-			if _, ok := r.store.FindProfile(profileName); ok {
-				removed, removeErr := r.store.RemoveProfile(profileName)
-				if removeErr != nil {
-					return removed, removeErr
-				}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	targetConfigDir := r.store.PreferredInstancePath(r.store.InstancePath(name))
+	upload := claudeOAuthUpload{}
+	if r.pushStagedAfterAdd != nil {
+		upload, err = r.pushStagedAfterAdd(ctx, name, *credential)
+		if err != nil {
+			if upload.committed {
+				return fmt.Errorf("Claude credential uploaded; local proxy setup failed: %w", err)
 			}
-			err := r.store.RegisterProfile(profileName, tempDir)
-			registered = err == nil
-			return registered, err
-		})
-		if registerErr != nil {
-			// The outer publication lock can report a teardown error after the
-			// registry write committed. Never delete a credential directory that
-			// the durable registry can still name. The explicit committed bit also
-			// fails closed if the registry cannot subsequently be read or changes
-			// concurrently after this transaction releases its lock.
-			if registered || r.profileInventoryReferencesDir(tempDir) {
-				return fmt.Errorf("register Claude profile committed before publication teardown failed: %w", registerErr)
-			}
-			if cleanupErr := r.cleanupTemporaryInstance(ctx, tempDir); cleanupErr != nil {
-				return errors.Join(registerErr, fmt.Errorf("clean up authenticated temporary Claude profile: %w", cleanupErr))
-			}
-			return registerErr
-		}
-	} else if published, err := r.publishProfileCompletion(ctx); err != nil {
-		// OAuth has already committed outside Subrouter's process. A cancellation
-		// at this boundary must not leave the profile usable on disk but invisible
-		// to a worker that consumed the earlier, credential-less generation.
-		reconcileCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), claudeProfileReconcileTimeout)
-		retryPublished, reconcileErr := r.publishProfileCompletion(reconcileCtx)
-		cancel()
-		if reconcileErr != nil {
-			if published || retryPublished {
-				// At least one generation was durably written and its completion
-				// mutation ran. A teardown failure must not reclassify that credential
-				// as unpublished and delete a profile a worker can already observe.
-				return errors.Join(
-					fmt.Errorf("publish completed Claude profile: %w", err),
-					fmt.Errorf("retry completed Claude profile publication: %w", reconcileErr),
-				)
-			}
-			if !createdProfile {
-				// A re-login refreshed a pre-existing profile's credential in
-				// place. A publication failure must not journal-delete a profile
-				// that predates this command.
-				return errors.Join(
-					fmt.Errorf("publish completed Claude profile: %w", err),
-					fmt.Errorf("retry completed Claude profile publication: %w", reconcileErr),
-				)
-			}
-			// A persistent generation-path failure would make the normal published
-			// rollback fail for the same reason as both completion attempts. Journal
-			// the exact profile identity before removing it so a restarted worker can
-			// complete the deletion while every worker remains fail-closed.
-			rollbackCtx, rollbackCancel := context.WithTimeout(context.WithoutCancel(ctx), claudeProfileReconcileTimeout)
-			removed, rollbackErr := proxy.RollbackUnpublishedClaudeProfileDiskMutation(rollbackCtx, r.store.Dir, name)
-			rollbackCancel()
-			if !removed && rollbackErr == nil {
-				rollbackErr = fmt.Errorf("Claude profile %q was not present for unpublished rollback", name)
-			}
-			return errors.Join(
-				fmt.Errorf("publish completed Claude profile: %w", err),
-				fmt.Errorf("retry completed Claude profile publication: %w", reconcileErr),
-				wrapClaudeReconcileError("remove unpublished Claude profile", rollbackErr),
-			)
+			return fmt.Errorf("upload staged Claude credential: %w", err)
 		}
 	}
-
-	plan := ""
-	if status.SubscriptionType != "" {
-		plan = " [" + status.SubscriptionType + "]"
-	}
-	email := ""
-	if status.Email != "" {
-		email = " (" + status.Email + ")"
+	if upload.committed {
+		// The server owns the grant after acknowledging the upload.
+		if err := r.cleanupTemporaryInstance(ctx, tempDir); err != nil {
+			return fmt.Errorf("Claude credential uploaded; remove staged grant: %w", err)
+		}
+		tempDir = ""
 	}
 	if r.ephemeral {
-		if r.pushAfterAdd == nil {
-			return fmt.Errorf("hosted Claude upload is unavailable")
+		if !upload.committed {
+			return fmt.Errorf("hosted Claude OAuth requires staged credential upload")
 		}
-		if err := r.pushAfterAdd(ctx, profileName); err != nil {
-			return fmt.Errorf("upload Claude credential: %w", err)
-		}
-		fmt.Fprintf(r.out, "\nAdded Claude account %q to hosted cmux.%s%s\n", profileName, email, plan)
-		fmt.Fprintln(r.out, "Local Claude auth was left unchanged.")
+		fmt.Fprintf(r.out, "\nAdded Claude account %q to hosted cmux.\n", name)
 		return nil
 	}
-
-	fmt.Fprintf(r.out, "\nAdded Claude profile %q.%s%s\n", profileName, email, plan)
-	if r.pushAfterAdd != nil {
-		if err := r.pushAfterAdd(ctx, profileName); err != nil {
-			fmt.Fprintf(r.errOut, "warning: server upload failed (profile stays local-only): %v\n", err)
-			fmt.Fprintf(r.errOut, "Retry with: sr claude push %s\n", profileName)
+	if upload.committed {
+		if upload.configure == nil {
+			return fmt.Errorf("Claude credential uploaded without a managed proxy configuration")
+		}
+		if exists {
+			configDir = targetConfigDir
+		} else {
+			configDir, tempDir, err = r.store.CreateTempInstance()
+			if err != nil {
+				return fmt.Errorf("Claude credential uploaded; create local proxy profile: %w", err)
+			}
 		}
 	}
-	fmt.Fprintf(r.out, "\n  sr claude switch %s\n", profileName)
-	fmt.Fprintf(r.out, "  sr claude run %s\n", profileName)
+	committed, publishErr := r.mutateProfileInventory(ctx, func() (bool, error) {
+		current, found := r.store.FindProfile(name)
+		if found != exists || (found && (current.Dir != profile.Dir || current.CreatedAt != profile.CreatedAt || current.OAuthEmail != profile.OAuthEmail || current.RemoteOAuth != profile.RemoteOAuth)) {
+			return false, fmt.Errorf("Claude profile %q changed during login", name)
+		}
+		if upload.committed {
+			if err := upload.configure(configDir); err != nil {
+				return false, err
+			}
+		} else if exists {
+			previous, err := r.store.ReadCredential(ctx, targetConfigDir)
+			if err != nil {
+				return false, err
+			}
+			if previous == nil {
+				err = r.store.ImportProfileCredential(name, *credential)
+			} else {
+				err = r.store.WriteCredential(ctx, targetConfigDir, *credential)
+			}
+			if err != nil {
+				return false, err
+			}
+		}
+		dir := tempDir
+		if exists {
+			dir = filepath.Base(r.store.InstancePath(name))
+		}
+		err := r.store.RegisterOAuthProfile(name, dir, email, upload.committed)
+		if !exists {
+			registered = err == nil || errors.Is(err, claude.ErrProfileRegistryWriteCommitted)
+		}
+		if err == nil && exists && upload.committed {
+			err = r.store.ClearCredential(ctx, targetConfigDir)
+		}
+		return exists || registered, err
+	})
+	if publishErr != nil {
+		if upload.committed {
+			return fmt.Errorf("Claude credential uploaded; local profile publication failed: %w", publishErr)
+		}
+		if committed {
+			return fmt.Errorf("Claude profile published before transaction teardown failed: %w", publishErr)
+		}
+		return fmt.Errorf("publish Claude profile: %w", publishErr)
+	}
+	fmt.Fprintf(r.out, "\nAdded Claude profile %q (%s).\n", name, email)
+	fmt.Fprintf(r.out, "\n  sr claude switch %s\n  sr claude run %s\n", name, name)
 	return nil
 }
 
@@ -1849,40 +1840,6 @@ func (r claudeRunner) removeProfileInventory(ctx context.Context, name string) e
 	return err
 }
 
-func (r claudeRunner) rollbackProfileInventory(ctx context.Context, name string) error {
-	rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), claudeProfileReconcileTimeout)
-	defer cancel()
-	return r.removeProfileInventory(rollbackCtx, name)
-}
-
-func (r claudeRunner) removeUnpublishedProfile(ctx context.Context, name string) (bool, error) {
-	removed, err := r.store.RemoveUnpublishedProfileContext(ctx, name)
-	if err != nil {
-		return removed, err
-	}
-	if !removed {
-		return false, fmt.Errorf("profile %q not found", name)
-	}
-	return true, nil
-}
-
-func wrapClaudeReconcileError(operation string, err error) error {
-	if err == nil {
-		return nil
-	}
-	return fmt.Errorf("%s: %w", operation, err)
-}
-
-func (r claudeRunner) publishProfileCompletion(ctx context.Context) (bool, error) {
-	return r.mutateProfileInventory(ctx, func() (bool, error) {
-		// Claude writes the credential outside Subrouter's process during the
-		// interactive login. Publish a completion generation after verifying it
-		// so a worker that observed profile creation before credential landing
-		// receives a second, usable snapshot.
-		return true, nil
-	})
-}
-
 func (r claudeRunner) cleanupTemporaryInstance(ctx context.Context, dir string) error {
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), claudeProfileReconcileTimeout)
 	defer cancel()
@@ -1928,6 +1885,9 @@ func (r claudeRunner) runClaudeUntilCredential(ctx context.Context, cmd *exec.Cm
 	if err != nil {
 		return fmt.Errorf("read Claude credential before login: %w", err), false
 	}
+	if before != nil && (before.AccessToken != "" || before.RefreshToken != "") {
+		return fmt.Errorf("Claude browser login requires an empty profile"), false
+	}
 	if err := cmd.Start(); err != nil {
 		return err, false
 	}
@@ -1944,12 +1904,7 @@ func (r claudeRunner) runClaudeUntilCredential(ctx context.Context, cmd *exec.Cm
 			return err, true
 		case <-ticker.C:
 			credential, _ := r.store.ReadCredential(ctx, claudeConfigDir)
-			if credential == nil || credential.AccessToken == "" {
-				continue
-			}
-			// Re-login starts with a usable credential already on disk. Only
-			// a new token pair proves that browser authorization completed.
-			if before != nil && credential.AccessToken == before.AccessToken && credential.RefreshToken == before.RefreshToken {
+			if credential == nil || credential.AccessToken == "" || credential.RefreshToken == "" {
 				continue
 			}
 			fmt.Fprintln(r.errOut, "\nLogin detected; closing Claude...")
@@ -2019,23 +1974,34 @@ func (r claudeRunner) runClaude(ctx context.Context, name string, extra []string
 	if !ok {
 		return fmt.Errorf("Claude CLI not found. Install from https://claude.ai/download")
 	}
-	authStatus := r.authStatus
-	if authStatus == nil {
-		authStatus = claude.AuthStatusForPath
+	var secureBaseURL string
+	if profile.RemoteOAuth {
+		secureBaseURL, err = secureManagedClaudeProfileTransport(configDir)
+		if err != nil {
+			return err
+		}
 	}
-	auth, err := authStatus(ctx, claudePath, configDir)
-	if err != nil {
-		return fmt.Errorf("check local Claude profile %q login: %w", profile.Name, err)
-	}
-	if auth == nil || !auth.LoggedIn {
-		return fmt.Errorf("local managed Claude profile %q is not logged in; server-pool availability is separate. Resume through the pool with 'sr claude proxy --resume <session-id>', pin the server-pool account with 'sr claude proxy --account %s', or create a logged-in local profile with 'sr add claude <new-name>'", profile.Name, shellQuote(profile.Name))
+	if secureBaseURL == "" {
+		authStatus := r.authStatus
+		if authStatus == nil {
+			authStatus = claude.AuthStatusForPath
+		}
+		auth, err := authStatus(ctx, claudePath, configDir)
+		if err != nil {
+			return fmt.Errorf("check local Claude profile %q login: %w", profile.Name, err)
+		}
+		if auth == nil || !auth.LoggedIn {
+			return fmt.Errorf("local managed Claude profile %q is not logged in; server-pool availability is separate. Resume through the pool with 'sr claude proxy --resume <session-id>', pin the server-pool account with 'sr claude proxy --account %s', or create a logged-in local profile with 'sr add claude <new-name>'", profile.Name, shellQuote(profile.Name))
+		}
 	}
 	// Login is accepted; profile preparation and the remaining launch mutations
 	// are now allowed.
 	configDir = r.store.ClaudeConfigDir(profile.Name)
-	secureBaseURL, err := secureManagedClaudeProfileTransport(configDir)
-	if err != nil {
-		return err
+	if secureBaseURL == "" {
+		secureBaseURL, err = secureManagedClaudeProfileTransport(configDir)
+		if err != nil {
+			return err
+		}
 	}
 	if err := r.store.SetActiveProfile(profile.Name); err != nil {
 		return err

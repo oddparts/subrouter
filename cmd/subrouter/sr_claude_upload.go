@@ -37,6 +37,9 @@ func (r srRunner) addClaudeToServer(ctx context.Context, server srServerConfig, 
 	store := claude.DefaultStore()
 	cr := claudeRunner{
 		store: store, in: r.in, out: r.out, errOut: r.errOut, client: r.client,
+		pushStagedAfterAdd: func(ctx context.Context, name string, credential claude.CredentialInfo) (claudeOAuthUpload, error) {
+			return r.uploadStagedClaudeToServer(ctx, server, name, credential)
+		},
 		pushAfterAdd: func(ctx context.Context, name string) error {
 			profile, ok, err := store.MatchProfile(name)
 			if err != nil {
@@ -52,7 +55,7 @@ func (r srRunner) addClaudeToServer(ctx context.Context, server srServerConfig, 
 			if credential == nil {
 				return fmt.Errorf("Claude credential was not created")
 			}
-			return r.uploadServerClaudeProfile(ctx, server, store, profile, *credential)
+			return r.uploadServerClaudeAccount(ctx, server, profile.Name, *credential)
 		},
 	}
 	return cr.run(ctx, append([]string{"add"}, args...))
@@ -64,10 +67,37 @@ func (r srRunner) pushClaudeProfileAfterAdd(ctx context.Context, name string) er
 	return r.pushClaudeProfile(ctx, name, false)
 }
 
-func (r srRunner) pushClaudeProfile(ctx context.Context, name string, requireServer bool) error {
+// Acknowledged upload and local routing publication are separate outcomes.
+type claudeOAuthUpload struct {
+	committed bool
+	configure func(string) error
+}
+
+func (r srRunner) pushStagedClaudeProfileAfterAdd(ctx context.Context, name string, credential claude.CredentialInfo) (claudeOAuthUpload, error) {
+	server, ok, err := r.claudeUploadServer(name, false)
+	if err != nil || !ok {
+		return claudeOAuthUpload{}, err
+	}
+	return r.uploadStagedClaudeToServer(ctx, server, name, credential)
+}
+
+func (r srRunner) uploadStagedClaudeToServer(ctx context.Context, server srServerConfig, name string, credential claude.CredentialInfo) (claudeOAuthUpload, error) {
+	if err := requireManagedClaudeServerIdentity(server); err != nil {
+		return claudeOAuthUpload{}, err
+	}
+	if err := r.uploadServerClaudeAccount(ctx, server, name, credential); err != nil {
+		return claudeOAuthUpload{}, err
+	}
+	return claudeOAuthUpload{
+		committed: true,
+		configure: func(dir string) error { return writeClaudeProxyEnvForServer(dir, server) },
+	}, nil
+}
+
+func (r srRunner) claudeUploadServer(name string, requireServer bool) (srServerConfig, bool, error) {
 	config, err := cloudModeConfig()
 	if err != nil {
-		return err
+		return srServerConfig{}, false, err
 	}
 	switch source := config.EffectiveCredentialSource(); source {
 	case broker.CredentialSourceTeam, broker.CredentialSourceHosted:
@@ -76,29 +106,34 @@ func (r srRunner) pushClaudeProfile(ctx context.Context, name string, requireSer
 			if source == broker.CredentialSourceHosted {
 				label = "hosted cmux"
 			}
-			return fmt.Errorf(
+			return srServerConfig{}, false, fmt.Errorf(
 				"%s uses '%s account import --only claude:%s'",
 				label,
 				r.programOrSubrouter(),
 				name,
 			)
 		}
-		return nil
+		return srServerConfig{}, false, nil
 	case broker.CredentialSourceLocal:
 		if requireServer {
-			return fmt.Errorf("credential storage is local; the profile already stays on this machine")
+			return srServerConfig{}, false, fmt.Errorf("credential storage is local; the profile already stays on this machine")
 		}
-		return nil
+		return srServerConfig{}, false, nil
 	}
 	server, ok, err := r.defaultRemoteServer()
 	if err != nil {
-		return err
+		return srServerConfig{}, false, err
 	}
-	if !ok {
-		if !requireServer {
-			return nil
-		}
-		return fmt.Errorf("no default Subrouter server configured; run '%s server use <name>'", r.programOrSubrouter())
+	if !ok && requireServer {
+		return srServerConfig{}, false, fmt.Errorf("no default Subrouter server configured; run '%s server use <name>'", r.programOrSubrouter())
+	}
+	return server, ok, nil
+}
+
+func (r srRunner) pushClaudeProfile(ctx context.Context, name string, requireServer bool) error {
+	server, ok, err := r.claudeUploadServer(name, requireServer)
+	if err != nil || !ok {
+		return err
 	}
 	if err := requireManagedClaudeServerIdentity(server); err != nil {
 		return err
@@ -119,7 +154,7 @@ func (r srRunner) pushClaudeProfile(ctx context.Context, name string, requireSer
 	if credential == nil || credential.AccessToken == "" {
 		return fmt.Errorf("Claude profile %q has no credential to upload", profile.Name)
 	}
-	if err := r.uploadServerClaudeProfile(ctx, server, store, profile, *credential); err != nil {
+	if err := r.uploadServerClaudeAccount(ctx, server, profile.Name, *credential); err != nil {
 		r.printUploadOutcome(false, fmt.Sprintf("Upload of Claude profile %s to server %s failed.", profile.Name, server.Name))
 		return err
 	}
@@ -128,10 +163,6 @@ func (r srRunner) pushClaudeProfile(ctx context.Context, name string, requireSer
 	}
 	r.printUploadOutcome(true, fmt.Sprintf("Uploaded Claude profile %s to server %s and switched local runs to the server pool.", profile.Name, server.Name))
 	return nil
-}
-
-func (r srRunner) uploadServerClaudeProfile(ctx context.Context, server srServerConfig, _ claude.Store, profile claude.Profile, credential claude.CredentialInfo) error {
-	return r.uploadServerClaudeAccount(ctx, server, profile.Name, credential)
 }
 
 // writeClaudeProxyEnv merges the Subrouter proxy env into the profile's

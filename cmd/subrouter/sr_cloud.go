@@ -1166,6 +1166,16 @@ func (r srRunner) hostedClaudeAdd(
 		errOut:    r.errOut,
 		client:    r.client,
 		ephemeral: true,
+		pushStagedAfterAdd: func(ctx context.Context, name string, credential agentclaude.CredentialInfo) (claudeOAuthUpload, error) {
+			upload, ok := claudeAccountUpload(name, &credential)
+			if !ok {
+				return claudeOAuthUpload{}, fmt.Errorf("Claude login wrote an incomplete credential")
+			}
+			if _, err := client.UploadAccount(ctx, upload.body); err != nil {
+				return claudeOAuthUpload{}, err
+			}
+			return claudeOAuthUpload{committed: true}, nil
+		},
 		pushAfterAdd: func(ctx context.Context, profileName string) error {
 			profile, ok := store.FindProfile(profileName)
 			if !ok {

@@ -23,6 +23,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -6218,6 +6219,10 @@ func (s Server) proxyHandler() http.Handler {
 		// Model extraction restores the body on routingRequest. Keep both names
 		// on the same request when they originally shared body ownership.
 		recoveryContext := captureRecoveryAuthority(r.Context(), noRetry, forcedAccountSelection, boundLease != nil, s.CredentialBroker != nil)
+		platformChat := requestProvider == accounts.ProviderCodex && r.Method == http.MethodPost && codexChatCompletionsPath(r.URL.Path)
+		if platformChat {
+			recoveryContext = context.WithValue(recoveryContext, codexPlatformChatContextKey{}, true)
+		}
 		if routingRequest == r {
 			r = r.WithContext(recoveryContext)
 			routingRequest = r
@@ -6347,7 +6352,9 @@ func (s Server) proxyHandler() http.Handler {
 		var err error
 		if s.CredentialBroker != nil {
 			requiredAuthMode := accounts.AuthMode("")
-			if requestProvider == accounts.ProviderCodex &&
+			if platformChat {
+				requiredAuthMode = accounts.AuthModeAPIKey
+			} else if requestProvider == accounts.ProviderCodex &&
 				(codexOAuthRequiredPath(r.URL.Path) || modelCatalogRequest) {
 				requiredAuthMode = accounts.AuthModeOAuth
 			}
@@ -11139,7 +11146,13 @@ func (s Server) accountPolicyCandidatesForProvider(ctx context.Context, provider
 	if err != nil {
 		return nil, err
 	}
-	return filterAccountPoliciesForProvider(decorated, provider), nil
+	candidates := filterAccountPoliciesForProvider(decorated, provider)
+	if provider == accounts.ProviderCodex && ctx.Value(codexPlatformChatContextKey{}) == true {
+		candidates = slices.DeleteFunc(candidates, func(candidate accounts.AccountWithPolicy) bool {
+			return candidate.Account.AuthMode != accounts.AuthModeAPIKey
+		})
+	}
+	return candidates, nil
 }
 
 func (s Server) refreshAccount(ctx context.Context, account accounts.Account) (accounts.Account, error) {

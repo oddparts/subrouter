@@ -135,12 +135,18 @@ func recoveryEligibilityFor(provider accounts.Provider, mode accounts.AuthMode, 
 	return recoveryEligibility{Reason: "credential_mode_not_supported"}
 }
 
+type codexPlatformChatContextKey struct{}
+
+func codexChatCompletionsPath(path string) bool {
+	return path == "/chat/completions" || path == "/v1/chat/completions"
+}
+
 func recoveryOperationSupported(provider accounts.Provider, mode accounts.AuthMode, r *http.Request) bool {
 	if r == nil || r.Method != http.MethodPost {
 		return false
 	}
 	// Platform's Chat Completions is independent of ChatGPT's Responses routes.
-	if provider == accounts.ProviderCodex && mode == accounts.AuthModeAPIKey && (r.URL.Path == "/v1/chat/completions" || r.URL.Path == "/chat/completions") {
+	if provider == accounts.ProviderCodex && mode == accounts.AuthModeAPIKey && codexChatCompletionsPath(r.URL.Path) {
 		return true
 	}
 	return retryableUpstreamPostRequest(provider, r)

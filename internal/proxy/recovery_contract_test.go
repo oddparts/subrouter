@@ -70,6 +70,45 @@ func TestOpenAIAPIRecoveryAcrossOperations(t *testing.T) {
 	}
 }
 
+func TestPlatformChatCompletionsStaysInAPIKeyPool(t *testing.T) {
+	for _, sticky := range []string{"apikey:platform", "subscription"} {
+		t.Run(sticky, func(t *testing.T) {
+			const refusal = `{"error":{"code":"rate_limit_exceeded"}}`
+			var upstreams []string
+			sessions := newSessionStore(t)
+			if _, err := sessions.Put("codex", "platform-chat", sticky, ""); err != nil {
+				t.Fatal(err)
+			}
+			server := Server{
+				Accounts: []accounts.Account{
+					{ID: "apikey:platform", Provider: accounts.ProviderCodex, AuthMode: accounts.AuthModeAPIKey, Token: "platform-key"},
+					{ID: "subscription", Provider: accounts.ProviderCodex, AuthMode: accounts.AuthModeOAuth, Token: "subscription-fixture"},
+				},
+				Sessions:      sessions,
+				SchedulerRef:  selectacct.NewSchedulerRef(selectacct.NewScheduler(nil)),
+				APIUpstream:   mustParseURL(t, "http://platform.example"),
+				CodexUpstream: mustParseURL(t, "http://subscription.example"),
+				MaxBodyBytes:  4096,
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					upstreams = append(upstreams, req.URL.Host)
+					status, body := http.StatusOK, `{"choices":[]}`
+					if req.URL.Host == "platform.example" {
+						status, body = http.StatusTooManyRequests, refusal
+					}
+					return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+				}),
+			}
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-test","messages":[]}`))
+			req.Header.Set("X-Subrouter-Session", "platform-chat")
+			rec := httptest.NewRecorder()
+			server.Handler().ServeHTTP(rec, req)
+			if !reflect.DeepEqual(upstreams, []string{"platform.example"}) || rec.Code != http.StatusTooManyRequests || rec.Body.String() != refusal {
+				t.Fatalf("upstreams=%v status=%d body=%s", upstreams, rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
+
 func TestOpenAIAPIRequestErrorsDoNotFailOver(t *testing.T) {
 	for _, code := range []string{"model_not_found", "permission_denied", "invalid_request_error"} {
 		t.Run(code, func(t *testing.T) {

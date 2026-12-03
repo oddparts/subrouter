@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"oddparts.dev/subrouter/internal/accounts"
 	"oddparts.dev/subrouter/selectacct"
@@ -303,5 +305,79 @@ func TestPromoteUsableClaudeStatusSkipsErroredActiveProfile(t *testing.T) {
 	}
 	if statuses[2].Active {
 		t.Fatal("cooked Claude profile was promoted to active")
+	}
+}
+
+func TestLifecycleRetirementIsPermanent(t *testing.T) {
+	lifecycle := NewLifecycle()
+	end, ok := lifecycle.TryBeginProxyRequest()
+	if !ok {
+		t.Fatal("initial request rejected")
+	}
+	retired := lifecycle.RetirementDone()
+	lifecycle.Retire()
+	lifecycle.Retire()
+	lifecycle.Resume()
+	if !lifecycle.Retired() || !lifecycle.Draining() {
+		t.Fatal("resume reversed retirement")
+	}
+	select {
+	case <-retired:
+	default:
+		t.Fatal("retirement not signaled")
+	}
+	if (Server{Lifecycle: lifecycle}).OptionalCollectionAllowed() {
+		t.Fatal("retired generation can collect")
+	}
+	if lifecycle.ActiveProxyRequests() != 1 {
+		t.Fatal("retirement lost accepted request")
+	}
+	if finish, admitted := lifecycle.TryBeginProxyRequest(); admitted {
+		finish()
+		t.Fatal("retired generation admitted a new request")
+	}
+	end()
+	if lifecycle.ActiveProxyRequests() != 0 {
+		t.Fatal("request did not finish")
+	}
+	if !(Server{}).OptionalCollectionAllowed() {
+		t.Fatal("nil lifecycle suppressed collection")
+	}
+}
+
+func TestRetirementCancelsUsageScoreRefresh(t *testing.T) {
+	lifecycle := NewLifecycle()
+	started, done := make(chan struct{}), make(chan struct{})
+	server := Server{
+		Lifecycle: lifecycle, SchedulerRef: selectacct.NewSchedulerRef(selectacct.NewScheduler(nil)), UsageScoreTTL: time.Minute,
+		ScoreAccounts: func(ctx context.Context, _ []accounts.Account) ([]selectacct.Score, int) {
+			close(started)
+			<-ctx.Done()
+			return nil, 0
+		},
+	}
+	server.SchedulerRef.SetUpdatedAt(time.Now().Add(-time.Hour))
+	go func() {
+		defer close(done)
+		server.refreshUsageScoresIfStale(t.Context())
+	}()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("usage refresh did not start")
+	}
+	lifecycle.Retire()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("retirement left the detached usage refresh running")
+	}
+	server.ScoreAccounts = func(context.Context, []accounts.Account) ([]selectacct.Score, int) {
+		t.Error("retired generation started another usage refresh")
+		return nil, 0
+	}
+	server.refreshUsageScoresIfStale(t.Context())
+	if t.Context().Err() != nil {
+		t.Fatal("retirement canceled the caller")
 	}
 }

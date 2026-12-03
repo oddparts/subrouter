@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -10,7 +11,20 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/gorilla/websocket"
 )
+
+func TestRetireServerReconnectsIdleResponsesSocket(t *testing.T) {
+	server, lifecycle, conn := shutdownWebSocketServer(t)
+	assertShutdownTurn(t, conn, "before-retirement")
+	retireServer(server.Config, lifecycle, nil)
+	_, _, err := conn.ReadMessage()
+	var closed *websocket.CloseError
+	if !errors.As(err, &closed) || closed.Code != websocket.CloseServiceRestart {
+		t.Fatalf("retirement close = %v, want service restart", err)
+	}
+}
 
 // A retired generation may keep serving an in-flight stream, but it no longer
 // owns shared background mutations such as the active Codex account sweep.
@@ -18,7 +32,7 @@ func TestRetireServerStopsActiveGenerationTasks(t *testing.T) {
 	ctx, stopActiveGenerationTasks := context.WithCancel(context.Background())
 	server := &http.Server{}
 
-	retireServer(server, nil, stopActiveGenerationTasks)
+	retireServer(server, nil, nil, stopActiveGenerationTasks)
 
 	select {
 	case <-ctx.Done():
@@ -73,7 +87,7 @@ func TestRetireServerStopsConnectionReuse(t *testing.T) {
 		t.Fatalf("opened %d connections for two sequential requests, want 1; keep-alive is not working", beforeRetire)
 	}
 
-	retireServer(server.Config, nil)
+	retireServer(server.Config, nil, nil)
 
 	// After retirement the response tells the client to close, and the next
 	// request must therefore land on a new connection.
@@ -125,7 +139,7 @@ func TestRetireServerDoesNotInterruptInFlightRequest(t *testing.T) {
 	}()
 
 	<-started
-	retireServer(server.Config, nil) // retire mid-stream
+	retireServer(server.Config, nil, nil) // retire mid-stream
 	close(release)
 
 	select {

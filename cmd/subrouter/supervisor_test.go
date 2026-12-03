@@ -131,7 +131,7 @@ func runFakeWorker() {
 		defer signal.Stop(signals)
 		go func() {
 			for range signals {
-				retireServer(server, nil)
+				retireServer(server, nil, nil)
 				retiredOnce.Do(func() { close(retired) })
 			}
 		}()

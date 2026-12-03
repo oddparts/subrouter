@@ -1502,17 +1502,18 @@ func listenAndServeWithSignalsExtra(server *http.Server, lifecycle *proxy.Lifecy
 				// response carry "Connection: close", so each client finishes
 				// its current request and reconnects onto the new generation.
 				// In-flight requests and streams are unaffected.
-				retireServer(server, logger, stopActiveGenerationTasks...)
+				retireServer(server, lifecycle, logger, stopActiveGenerationTasks...)
 				continue
 			}
-			retireServer(server, logger, stopActiveGenerationTasks...)
+			retireServer(server, lifecycle, logger, stopActiveGenerationTasks...)
 			return shutdownOnSignal(server, lifecycle, sig, shutdownTimeout, logger, errCh)
 		}
 	}
 }
 
 // retireServer stops connection reuse without interrupting anything in flight.
-func retireServer(server *http.Server, logger *slog.Logger, stopActiveGenerationTasks ...func()) {
+func retireServer(server *http.Server, lifecycle *proxy.Lifecycle, logger *slog.Logger, stopActiveGenerationTasks ...func()) {
+	lifecycle.Retire()
 	for _, stop := range stopActiveGenerationTasks {
 		if stop != nil {
 			stop()

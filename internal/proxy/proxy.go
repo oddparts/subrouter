@@ -372,12 +372,15 @@ func (a *ActiveSessions) Active(agentType, sessionID string) bool {
 }
 
 type Lifecycle struct {
-	startedAt time.Time
-	gateMu    sync.Mutex
-	draining  atomic.Bool
-	quiesced  atomic.Bool
-	active    atomic.Int64
-	idle      chan struct{}
+	startedAt     time.Time
+	gateMu        sync.Mutex
+	draining      atomic.Bool
+	quiesced      atomic.Bool
+	retired       atomic.Bool
+	retirementCtx context.Context
+	cancelRetired context.CancelFunc
+	active        atomic.Int64
+	idle          chan struct{}
 }
 
 func NewLifecycle() *Lifecycle {
@@ -449,14 +452,72 @@ func (l *Lifecycle) Quiesce() {
 	l.gateMu.Unlock()
 }
 
+// Retire permanently stops optional collection and new work. Accepted requests
+// can finish, including credential repair needed for inference.
+func (l *Lifecycle) Retire() {
+	if l == nil {
+		return
+	}
+	l.gateMu.Lock()
+	defer l.gateMu.Unlock()
+	l.draining.Store(true)
+	l.quiesced.Store(true)
+	if !l.retired.Swap(true) {
+		l.retirementContextLocked()
+		l.cancelRetired()
+	}
+}
+
+func (l *Lifecycle) Retired() bool { return l != nil && l.retired.Load() }
+
+// RetirementDone is closed permanently when this generation retires.
+func (l *Lifecycle) RetirementDone() <-chan struct{} {
+	if l == nil {
+		return nil
+	}
+	l.gateMu.Lock()
+	defer l.gateMu.Unlock()
+	return l.retirementContextLocked().Done()
+}
+
+func (s Server) OptionalCollectionAllowed() bool { return !s.Lifecycle.Retired() }
+
+func (l *Lifecycle) retirementContextLocked() context.Context {
+	if l.retirementCtx == nil {
+		l.retirementCtx, l.cancelRetired = context.WithCancel(context.Background())
+	}
+	return l.retirementCtx
+}
+
+func (l *Lifecycle) collectionContext(parent context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(parent)
+	if l == nil {
+		return ctx, cancel
+	}
+	l.gateMu.Lock()
+	defer l.gateMu.Unlock()
+	if l.Retired() {
+		cancel()
+		return ctx, cancel
+	}
+	stop := context.AfterFunc(l.retirementContextLocked(), cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+	}
+}
+
 func (l *Lifecycle) Resume() {
 	if l == nil {
 		return
 	}
 	l.gateMu.Lock()
+	defer l.gateMu.Unlock()
+	if l.retired.Load() {
+		return
+	}
 	l.quiesced.Store(false)
 	l.draining.Store(false)
-	l.gateMu.Unlock()
 }
 
 func (l *Lifecycle) Draining() bool {
@@ -479,6 +540,7 @@ func (l *Lifecycle) Status() map[string]any {
 		return map[string]any{
 			"draining":                 false,
 			"quiesced":                 false,
+			"retired":                  false,
 			"accepting_proxy_requests": true,
 			"active_proxy_requests":    int64(0),
 		}
@@ -486,6 +548,7 @@ func (l *Lifecycle) Status() map[string]any {
 	return map[string]any{
 		"draining":                 l.Draining(),
 		"quiesced":                 l.Quiesced(),
+		"retired":                  l.Retired(),
 		"accepting_proxy_requests": !l.Quiesced(),
 		"active_proxy_requests":    l.ActiveProxyRequests(),
 		"started_at":               l.startedAt.Format(time.RFC3339),
@@ -493,6 +556,7 @@ func (l *Lifecycle) Status() map[string]any {
 }
 
 type AccountRef struct {
+	collectionLifecycle atomic.Pointer[Lifecycle]
 	// sweepRotation advances once per usage/score sweep to rotate the spawn
 	// order of fetch goroutines across sweeps.
 	sweepRotation atomic.Uint64
@@ -1129,8 +1193,10 @@ func (r *AccountRef) fetchUsageWindowsShared(ctx context.Context, client *http.C
 		}
 		r.usageWindowsLatest[cacheKey] = flightKey
 		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), usageStatusFetchTimeout)
+		fetchCtx, stop := r.collectionLifecycle.Load().collectionContext(fetchCtx)
 		go func() {
 			defer cancel()
+			defer stop()
 			defer func() {
 				if recovered := recover(); recovered != nil {
 					flight.windows, flight.err = nil, fmt.Errorf("usage fetch panicked: %v", recovered)
@@ -1192,7 +1258,8 @@ func (r *AccountRef) fetchUsageWindowsShared(ctx context.Context, client *http.C
 				}
 				close(flight.done)
 			}()
-			if account.Provider == accounts.ProviderClaude && account.AuthMode == accounts.AuthModeOAuth {
+			flight.err = fetchCtx.Err()
+			if flight.err == nil && account.Provider == accounts.ProviderClaude && account.AuthMode == accounts.AuthModeOAuth {
 				flight.windows, flight.supplementalFresh, flight.observation, flight.err = r.fetchClaudeUsageWithBudget(fetchCtx, client, account)
 				var deferred *usageCollectionDeferred
 				if errors.As(flight.err, &deferred) {
@@ -1200,7 +1267,7 @@ func (r *AccountRef) fetchUsageWindowsShared(ctx context.Context, client *http.C
 					flight.err = nil
 					flight.fetchedAt = flight.observation.ObservedAt
 				}
-			} else {
+			} else if flight.err == nil {
 				flight.windows, flight.supplementalFresh, flight.err = r.fetchAccountUsageWindowsLiveWithFreshness(fetchCtx, client, account)
 			}
 		}()
@@ -1852,6 +1919,10 @@ func (r *AccountRef) UsageStatuses(ctx context.Context) []AccountUsageStatus {
 	if r == nil {
 		return nil
 	}
+	if r.collectionLifecycle.Load().Retired() {
+		statuses, _ := r.UsageStatusSnapshot()
+		return statuses
+	}
 	r.usageStatusMu.Lock()
 	if !r.usageStatusAt.IsZero() && time.Since(r.usageStatusAt) < usageStatusCacheTTL && r.usageStatusCache != nil {
 		out := append([]AccountUsageStatus(nil), r.usageStatusCache...)
@@ -1886,6 +1957,10 @@ func (r *AccountRef) UsageStatuses(ctx context.Context) []AccountUsageStatus {
 func (r *AccountRef) UsageStatusesFresh(ctx context.Context) []AccountUsageStatus {
 	if r == nil {
 		return nil
+	}
+	if r.collectionLifecycle.Load().Retired() {
+		statuses, _ := r.UsageStatusSnapshot()
+		return statuses
 	}
 	r.usageStatusMu.Lock()
 	sweep := r.usageStatusSweep
@@ -2075,7 +2150,18 @@ func (r *AccountRef) runUsageStatusSweep(ctx context.Context, sweep *usageStatus
 			sweep.result = nil
 		}
 	}()
+	lifecycle := r.collectionLifecycle.Load()
+	ctx, stop := lifecycle.collectionContext(ctx)
+	defer stop()
+	if ctx.Err() != nil {
+		sweep.result, _ = r.UsageStatusSnapshot()
+		return
+	}
 	out := r.withObservationClocks(r.usageStatusesLive(ctx))
+	if lifecycle.Retired() {
+		sweep.result, _ = r.UsageStatusSnapshot()
+		return
+	}
 	r.usageStatusMu.Lock()
 	sweep.result = r.mergeUsageStatusesLocked(out, sweep.epoch)
 	persist := sweep.epoch == r.usageStatusEpoch && len(sweep.result) > 0
@@ -3004,6 +3090,9 @@ func (s Server) Handler() http.Handler {
 	if s.Lifecycle == nil {
 		s.Lifecycle = NewLifecycle()
 	}
+	if s.AccountRef != nil {
+		s.AccountRef.collectionLifecycle.Store(s.Lifecycle)
+	}
 	if s.sessionLeases == nil {
 		s.sessionLeases = newSessionLeaseStore()
 	}
@@ -3150,6 +3239,9 @@ func (s Server) handleHealth(w http.ResponseWriter, request *http.Request) {
 		"auth":           s.AuthMode(),
 		"version":        buildversion.Version(),
 		"build":          buildversion.Get(),
+	}
+	if s.Lifecycle != nil {
+		payload["generation_started_at"] = s.Lifecycle.startedAt.Format(time.RFC3339Nano)
 	}
 	// Compatibility for v1 bindings and direct local daemons. v2 clients use
 	// the mutually authenticated private-socket handshake and never accept this
@@ -7338,6 +7430,9 @@ func (s Server) proxyWebSocket(w http.ResponseWriter, r *http.Request, account a
 		autonomousRetrying: autonomousRetry && account.Provider == accounts.ProviderCodex,
 	}
 	defer modelState.releaseReplayBodies()
+	if turnScoped && s.Lifecycle != nil {
+		modelState.retirement = newWebSocketRetirement(s.Lifecycle)
+	}
 	// The broker owns leased accounts. Keep their pre-existing exclusion
 	// from the local pool's admission policy and scheduler counters.
 	if turnScoped && s.CredentialBroker == nil {
@@ -7419,6 +7514,30 @@ func (s Server) proxyWebSocket(w http.ResponseWriter, r *http.Request, account a
 	var wg sync.WaitGroup
 	copyContext, cancelCopy := context.WithCancel(r.Context())
 	defer cancelCopy()
+	// Either peer can disappear while the other copy is blocked in output.
+	// Cancellation must interrupt both transports rather than wait for a writer.
+	stopCopy := context.AfterFunc(copyContext, func() {
+		_ = clientConn.Close()
+		link.close()
+	})
+	defer stopCopy()
+	if retirement := modelState.retirement; retirement != nil {
+		go func() {
+			select {
+			case <-s.Lifecycle.RetirementDone():
+				retirement.retire()
+			case <-copyContext.Done():
+				return
+			}
+			select {
+			case <-retirement.done:
+				closeWebSocketWithServiceRestart(clientConn, "subrouter generation retired; reconnect")
+				_ = clientConn.Close()
+				cancelCopy()
+			case <-copyContext.Done():
+			}
+		}()
+	}
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
@@ -7497,10 +7616,11 @@ func cloneWebSocketResponseHeaders(headers http.Header) http.Header {
 }
 
 type webSocketModelState struct {
-	admission *webSocketTurnAdmission
-	mu        sync.RWMutex
-	model     string
-	pending   []string
+	retirement *webSocketRetirement
+	admission  *webSocketTurnAdmission
+	mu         sync.RWMutex
+	model      string
+	pending    []string
 	// Voice events are not Responses turns. Pass their errors through without
 	// replay, quota reroutes, or Responses token accounting.
 	realtime bool
@@ -7831,6 +7951,7 @@ func codexWebSocketResponseFinished(body []byte) bool {
 }
 
 func (s Server) copyWebSocketMessages(ctx context.Context, provider accounts.Provider, agentType, sessionID, userEmail, accountID, poolModel string, modelState *webSocketModelState, direction string, client *websocket.Conn, link *webSocketUpstreamLink, reportLeaseFailure func(int), azureDivert func(model string) bool) {
+	terminalDelivered := false
 	observeMessage := func(messageType int, body []byte) error {
 		if modelState.realtime {
 			return nil
@@ -8022,6 +8143,7 @@ func (s Server) copyWebSocketMessages(ctx context.Context, provider accounts.Pro
 					s.recordCodexCapacityOutcome(webSocketTurnModel(modelState, poolModel), modelState.currentTier(), false)
 				}
 				if codexWebSocketResponseFinished(body) {
+					terminalDelivered = true
 					modelState.admission.finish()
 					modelState.complete()
 					// A turn's capacity count ends with the turn.
@@ -8033,11 +8155,15 @@ func (s Server) copyWebSocketMessages(ctx context.Context, provider accounts.Pro
 	}
 	toUpstream := direction == "client_to_upstream"
 	var clientMessages *webSocketClientMessages
-	if toUpstream && modelState.admission != nil {
+	if toUpstream && (modelState.admission != nil || modelState.retirement != nil) {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithCancel(ctx)
 		defer cancel()
-		clientMessages = newWebSocketClientMessages(ctx, cancel, client, webSocketAdmissionBuffers)
+		if modelState.retirement != nil {
+			clientMessages = newWebSocketClientMessages(ctx, cancel, client, webSocketAdmissionBuffers, modelState.retirement.accept)
+		} else {
+			clientMessages = newWebSocketClientMessages(ctx, cancel, client, webSocketAdmissionBuffers, nil)
+		}
 	}
 	// reconnectVisible records a 1012 close that ends a turn which hit
 	// capacity: the client sees the turn fail and reconnects.
@@ -8120,6 +8246,10 @@ func (s Server) copyWebSocketMessages(ctx context.Context, provider accounts.Pro
 			}
 			forwardWebSocketClose(dst, err)
 			return
+		}
+		if terminalDelivered {
+			modelState.retirement.finish()
+			terminalDelivered = false
 		}
 	}
 }
@@ -10723,6 +10853,9 @@ func (s Server) nextUsageScoreRefreshDelay() time.Duration {
 // stale. A true result obliges the caller to run runClaimedUsageScoreRefresh,
 // which releases it.
 func (s Server) claimUsageScoreRefresh(ctx context.Context) ([]accounts.Account, uint64, bool) {
+	if !s.OptionalCollectionAllowed() {
+		return nil, 0, false
+	}
 	// See reloadAccounts: in team mode refreshing local OAuth accounts rotates
 	// refresh tokens the vault owns, which invalidates them for both sides.
 	if s.CredentialBroker != nil {
@@ -10759,7 +10892,15 @@ func (s Server) runClaimedUsageScoreRefresh(ctx context.Context, allAccounts []a
 	// bound the sweep on its own clock.
 	scoreCtx, cancelScore := context.WithTimeout(ctx, usageScoreRefreshTimeout)
 	defer cancelScore()
+	scoreCtx, stop := s.Lifecycle.collectionContext(scoreCtx)
+	defer stop()
+	if scoreCtx.Err() != nil {
+		return
+	}
 	scores, scored := scoreAccounts(scoreCtx, availableAccounts)
+	if !s.OptionalCollectionAllowed() {
+		return
+	}
 	if scored == 0 {
 		s.SchedulerRef.FinishRefreshForAccountGeneration(selectacct.Scheduler{}, false, accountGeneration)
 		finished = true

@@ -51,7 +51,7 @@ type webSocketClientMessages struct {
 	err      error
 }
 
-func newWebSocketClientMessages(ctx context.Context, cancel context.CancelFunc, conn *websocket.Conn, budget *webSocketByteBudget) *webSocketClientMessages {
+func newWebSocketClientMessages(ctx context.Context, cancel context.CancelFunc, conn *websocket.Conn, budget *webSocketByteBudget, accept func(int, []byte) bool) *webSocketClientMessages {
 	q := &webSocketClientMessages{ctx: ctx, cancel: cancel, messages: make(chan webSocketQueuedMessage, defaultAdmissionQueue)}
 	go func() {
 		defer func() {
@@ -70,6 +70,12 @@ func newWebSocketClientMessages(ctx context.Context, cancel context.CancelFunc, 
 			if err != nil {
 				q.fail(err)
 				return
+			}
+			if accept != nil && !accept(opcode, message.body) {
+				message.release()
+				// Keep reading disconnects while accepted output is blocked.
+				// Retirement closes the socket after that output is delivered.
+				continue
 			}
 			select {
 			case q.messages <- message:

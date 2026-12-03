@@ -31,7 +31,6 @@ import (
 	"oddparts.dev/subrouter/internal/proxy"
 	"oddparts.dev/subrouter/internal/storepath"
 	"oddparts.dev/subrouter/selectacct"
-	"oddparts.dev/subrouter/session"
 )
 
 const srUsageCacheTTL = time.Hour
@@ -267,6 +266,7 @@ type srRunner struct {
 }
 
 type srGrokStore interface {
+	Provider() accounts.Provider
 	Authorize(context.Context, *http.Client, io.Writer) (agentgrok.CredentialInfo, error)
 	SaveCredential(agentgrok.CredentialInfo) (baseaccount.Account, error)
 	RemoveCredential() (baseaccount.Account, bool, error)
@@ -274,23 +274,8 @@ type srGrokStore interface {
 	RefreshAccount(context.Context, *http.Client, baseaccount.Account) (baseaccount.Account, error)
 }
 
-type srGrokRefreshStore interface {
-	srGrokStore
-	RefreshAccountIfNeeded(context.Context, *http.Client, baseaccount.Account) (baseaccount.Account, bool, error)
-}
-
-type srOAuthRefreshPreflight interface {
-	AccountRefreshState(baseaccount.Account, time.Time) (baseaccount.Account, bool, error)
-}
-
 type srKimiUsageStore interface {
-	ListAccounts(context.Context) ([]baseaccount.Account, error)
-	FetchUsage(context.Context, *http.Client, baseaccount.Account) (string, []accounts.UsageWindow, error)
-}
-
-type srKimiRefreshStore interface {
-	srKimiUsageStore
-	RefreshAccountIfNeeded(context.Context, *http.Client, baseaccount.Account) (baseaccount.Account, bool, error)
+	proxy.OAuthUsageSource
 }
 
 type srSwitchOptions struct {
@@ -336,6 +321,9 @@ type srUsageRow struct {
 	credits            *accounts.CreditsInfo
 	complimentaryReset *accounts.ComplimentaryResetInfo
 	limitResets        *accounts.LimitResetStatus
+	usageObservation   *accounts.ObservationMeta
+	resetObservation   *accounts.ObservationMeta
+	servingHolds       []accounts.ServingHold
 	extraUsage         *accounts.ExtraUsageInfo
 	// costTier and costTierRank are the server's Claude cost tier for this
 	// account (see proxy.ClaudeCostOrder); empty when the server predates it.
@@ -788,6 +776,7 @@ func (r srRunner) runTeamCredentialCommand(
 		if err != nil {
 			return true, err
 		}
+		ctx = withSRObservationRefresh(ctx, opts.refresh)
 		if opts.json {
 			return true, r.cloudStatusJSON(ctx)
 		}
@@ -875,6 +864,7 @@ func (r srRunner) runRemoteAccountCommand(ctx context.Context, server srServerCo
 		if err != nil {
 			return err
 		}
+		ctx = withSRObservationRefresh(ctx, opts.refresh)
 		if opts.json {
 			return r.serverStatusJSONFor(ctx, server)
 		}
@@ -1406,6 +1396,7 @@ func appendKV(parts *[]string, key, value string) {
 }
 
 func (r srRunner) status(ctx context.Context, opts srStatusOptions) error {
+	ctx = withSRObservationRefresh(ctx, opts.refresh)
 	config, err := cloudModeConfig()
 	if err != nil {
 		return err
@@ -1452,9 +1443,6 @@ func (r srRunner) status(ctx context.Context, opts srStatusOptions) error {
 		return r.localStatusJSON(ctx)
 	}
 	if err := printCodexIsolationStatus(r.out, r.store); err != nil {
-		return err
-	}
-	if err := r.autoImportIfEmpty(ctx); err != nil {
 		return err
 	}
 	rows, err := r.fetchUsageRows(ctx)
@@ -1533,6 +1521,11 @@ func (r srRunner) pick(ctx context.Context, opts srSwitchOptions) error {
 	target := recommendedUsableUsageRow(rows)
 	if target == nil {
 		displayUsageRows(r.out, rows, false)
+		for _, row := range rows {
+			if usageMeasurementPending(row) {
+				return fmt.Errorf("usage measurements are pending. Run '%s status --refresh' before picking an account", r.programOrSubrouter())
+			}
+		}
 		return fmt.Errorf("no recommended account has quota for a new session")
 	}
 	if target.active {
@@ -1706,423 +1699,10 @@ func recommendedUsableUsageRow(rows []srUsageRow) *srUsageRow {
 }
 
 func (r srRunner) fetchUsageRows(ctx context.Context) ([]srUsageRow, error) {
-	kimiStore := r.kimi
-	if kimiStore == nil {
-		kimiStore = agentkimi.ServingStore()
+	if srObservationRefresh(ctx) {
+		return r.fetchUsageRowsRefresh(ctx)
 	}
-	all, err := r.store.ListStored()
-	if err != nil {
-		return nil, err
-	}
-	active, err := r.store.DetectActiveAccount()
-	if err != nil {
-		return nil, err
-	}
-	admins, err := r.store.ListAdminKeys()
-	if err != nil {
-		return nil, err
-	}
-
-	rows := make([]srUsageRow, len(all))
-	var wg sync.WaitGroup
-	for i, account := range all {
-		i, account := i, account
-		display := ""
-		if !account.IsAPIKey() {
-			display = strings.TrimSpace(account.LoginEmail())
-		}
-		rows[i] = srUsageRow{email: account.Email, displayAccount: display, active: account.Email == active, provider: account.ProviderOrDefault()}
-		if account.IsAPIKey() {
-			rowProvider := rows[i].provider
-			rows[i].authMode = accounts.AuthModeAPIKey
-			rows[i].keyFingerprint = accounts.APIKeyFingerprint(account.Auth.OpenAIAPIKey)
-			rows[i].score = selectacct.Score{AccountID: account.Email, Headroom: 0.01, ShortHeadroom: 0.01}
-			rows[i].planType = apiKeyPlanLabel(rowProvider)
-			rows[i].providerModels = -1
-			// The standalone status process does not know whether serve overrides
-			// this provider to a gateway. Sending a gateway key to the built-in
-			// vendor default would disclose it, so validation must remain explicit
-			// until it can run through the configured daemon upstream.
-			if isKeyedProviderSection(rowProvider) {
-				rows[i].providerHealth = "not checked"
-			}
-			if metering := proxy.ProviderMetering(rowProvider); metering != "" {
-				rows[i].planType = metering
-			}
-			if rowProvider == accounts.ProviderQwenToken {
-				wg.Add(1)
-				go func(idx int, accountID string) {
-					defer wg.Done()
-					rows[idx].accountIdentity = agentqwen.ConsoleAccount(accountID)
-					hasCredential, credentialErr := agentqwen.HasConsoleCredential(accountID)
-					if credentialErr != nil {
-						rows[idx].quotaStatus = "error"
-						return
-					}
-					if !hasCredential {
-						rows[idx].quotaStatus = "login needed"
-						return
-					}
-					usage, usageErr := agentqwen.FetchUsage(ctx, r.client, accountID)
-					subscription, subscriptionErr := agentqwen.FetchSubscription(ctx, r.client, accountID)
-					extraCredits, extraErr := agentqwen.FetchExtraCreditsIn(ctx, r.client, agentqwen.DefaultConsoleRoot(), accountID)
-					rows[idx].credits = extraCredits
-					if subscriptionErr == nil {
-						rows[idx].planType = subscription.Plan
-						if rows[idx].accountIdentity == "" {
-							rows[idx].accountIdentity = subscription.InstanceCode
-						}
-						if subscription.Status != "" && subscription.Status != "valid" {
-							rows[idx].quotaStatus = subscription.Status
-						} else {
-							rows[idx].quotaStatus = "live"
-						}
-					}
-					if usageErr == nil {
-						rows[idx].quotaUsageKnown = len(usage.Windows) > 0
-						if !rows[idx].quotaUsageKnown {
-							rows[idx].quotaStatus = "not reported"
-						}
-						rows[idx].usageFetchedAt = time.Now().UTC()
-						rows[idx].windows = append(rows[idx].windows, usage.Windows...)
-					}
-					if usageErr != nil || subscriptionErr != nil || extraErr != nil {
-						rows[idx].err = agentqwen.StatusError(accountID, usageErr, subscriptionErr, extraErr)
-						if errors.Is(rows[idx].err, agentqwen.ErrConsoleLoginRequired) {
-							rows[idx].quotaStatus = "login needed"
-						} else if usageErr != nil && subscriptionErr != nil {
-							rows[idx].quotaStatus = "error"
-						} else if subscriptionErr != nil || subscription.Status == "" || subscription.Status == "valid" {
-							rows[idx].quotaStatus = "partial"
-						}
-					}
-				}(i, account.Email)
-			}
-			rows[i].apiKeyHint = r.apiKeyHint(account, admins)
-			if admin, ok, err := r.store.PickAdminKeyFor(account); err == nil && ok {
-				if fresh, ok, err := r.store.ReadUsageCache(admin.Label, account.ProjectID, srUsageCacheTTL); err == nil && ok {
-					rows[i].apiKeySpend = &fresh
-					rows[i].apiKeyHint = ""
-				} else if stale, ok, err := r.store.ReadUsageCacheStale(admin.Label, account.ProjectID); err == nil && ok {
-					rows[i].apiKeySpend = &stale
-					rows[i].apiKeyHint = ""
-				}
-			}
-			continue
-		}
-
-		rows[i].authMode = accounts.AuthModeOAuth
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			refreshCtx := accounts.WithCodexRefreshReason(ctx, "sr.status")
-			refreshed, _, refreshErr := r.store.RefreshStoredIfExpired(refreshCtx, r.client, account)
-			if refreshErr != nil {
-				rows[i].err = refreshErr
-				rows[i].score = selectacct.Score{AccountID: account.Email, Headroom: 0, ShortHeadroom: 0}
-				return
-			}
-			rows[i].displayAccount = refreshed.LoginEmail()
-			acct := accountFromStored(refreshed)
-			details, err := accounts.FetchCodexUsageDetails(ctx, r.client, acct)
-			if err != nil {
-				rows[i].err = err
-				rows[i].score = selectacct.Score{AccountID: account.Email, Headroom: 0, ShortHeadroom: 0}
-				return
-			}
-			rows[i].planType = details.PlanType
-			rows[i].windows = details.Windows
-			rows[i].usageFetchedAt = time.Now().UTC()
-			rows[i].credits = details.Credits
-			rows[i].complimentaryReset = details.ComplimentaryReset
-			rows[i].score = scoreFromWindows(account.Email, details.Windows)
-			rows[i].cooked, rows[i].cookedReason = cookedFromWindows(details.Windows)
-			rows[i].tempCooked, rows[i].tempCookedReason = tempCookedFromWindows(details.Windows)
-		}()
-	}
-	wg.Wait()
-	qwenStore := qwensubscription.Store{}
-	qwenAccounts, qwenErr := qwenStore.ListAccounts(ctx)
-	if qwenErr != nil {
-		rows = append(rows, srUsageRow{email: "qwen-oauth", provider: accounts.ProviderQwenOAuth, authMode: accounts.AuthModeOAuth, planType: "subscription", err: qwenErr})
-	}
-	for _, acct := range qwenAccounts {
-		row := srUsageRow{email: acct.ID, displayAccount: acct.Label, provider: accounts.ProviderQwenOAuth, authMode: accounts.AuthModeOAuth, planType: "subscription", score: selectacct.Score{AccountID: acct.ID, Headroom: 1, ShortHeadroom: 1}}
-		refreshed, err := r.refreshStatusOAuthAccount(ctx, acct, qwenStore)
-		row.authChecked = true
-		row.authValid = err == nil
-		if err == nil {
-			var quotaErr error
-			usageStore := qwenStore
-			// A pre-expiry userinfo rejection can rotate the grant. Keep that
-			// repair under the same mutation publication as login and removal.
-			usageStore.RefreshTransaction = func(ctx context.Context, refresh func() error) error {
-				return proxy.PublishAccountDiskMutation(ctx, r.store.StoreDir(), func() (bool, error) {
-					return true, refresh()
-				})
-			}
-			row.planType, row.windows, quotaErr = usageStore.FetchUsage(ctx, r.client, refreshed)
-			row.quotaUsageKnown = len(row.windows) > 0
-			if errors.Is(quotaErr, qwensubscription.ErrQuotaLoginRequired) {
-				row.quotaStatus = "login needed"
-			} else if quotaErr != nil {
-				row.quotaStatus = "unavailable"
-			}
-		}
-		row.err = err
-		rows = append(rows, row)
-	}
-	kimiAccounts, kimiErr := kimiStore.ListAccounts(ctx)
-	if kimiErr != nil {
-		rows = append(rows, srUsageRow{
-			email: "kimi", displayAccount: "credential source", provider: accounts.ProviderKimi,
-			authMode: accounts.AuthModeOAuth, planType: "subscription", err: kimiErr,
-			score: selectacct.Score{AccountID: "kimi"},
-		})
-	}
-	kimiOffset := len(rows)
-	for _, account := range kimiAccounts {
-		accountID := strings.TrimSpace(account.ID)
-		if accountID == "" {
-			accountID = "kimi-code"
-		}
-		rows = append(rows, srUsageRow{
-			email: accountID, displayAccount: strings.TrimSpace(account.Label), provider: accounts.ProviderKimi,
-			authMode: accounts.AuthModeOAuth, planType: "subscription",
-			score: selectacct.Score{AccountID: accountID, Headroom: 1, ShortHeadroom: 1},
-		})
-	}
-	// Finalize the slice before workers receive row indices. Appending another
-	// Kimi row while a worker writes rows[idx] could reallocate the backing
-	// array and race the slice header or strand an update in the old allocation.
-	for i, account := range kimiAccounts {
-		rowIndex := kimiOffset + i
-		wg.Add(1)
-		go func(idx int, acct baseaccount.Account) {
-			defer wg.Done()
-			if refresher, ok := kimiStore.(srKimiRefreshStore); ok {
-				refreshed, refreshErr := r.refreshStatusOAuthAccount(ctx, acct, refresher)
-				if refreshErr != nil {
-					rows[idx].err = refreshErr
-					rows[idx].score = selectacct.Score{AccountID: rows[idx].email}
-					return
-				}
-				acct = refreshed
-			}
-			plan, windows, usageErr := kimiStore.FetchUsage(ctx, r.client, acct)
-			if plan != "" {
-				rows[idx].planType = plan
-			}
-			if usageErr != nil {
-				rows[idx].err = usageErr
-				rows[idx].score = selectacct.Score{AccountID: rows[idx].email}
-				return
-			}
-			rows[idx].windows = windows
-			rows[idx].usageFetchedAt = time.Now().UTC()
-			rows[idx].score = scoreFromWindows(rows[idx].email, windows)
-			rows[idx].cooked, rows[idx].cookedReason = cookedFromWindows(windows)
-			rows[idx].tempCooked, rows[idx].tempCookedReason = tempCookedFromWindows(windows)
-		}(rowIndex, account)
-	}
-	wg.Wait()
-	grokStore := r.grokStore()
-	grokAccounts, grokErr := grokStore.ListAccounts(ctx)
-	if grokErr != nil {
-		rows = append(rows, srUsageRow{
-			email: "grok", displayAccount: "credential source", provider: accounts.ProviderGrok,
-			authMode: accounts.AuthModeOAuth, planType: "subscription", err: grokErr,
-			score: selectacct.Score{AccountID: "grok"},
-		})
-	}
-	for _, account := range grokAccounts {
-		accountID := strings.TrimSpace(account.ID)
-		if accountID == "" {
-			accountID = "grok-subscription"
-		}
-		display := strings.TrimSpace(account.Email)
-		if display == "" {
-			display = strings.TrimSpace(account.Label)
-		}
-		row := srUsageRow{
-			email: accountID, displayAccount: display, provider: accounts.ProviderGrok,
-			authMode: accounts.AuthModeOAuth, planType: "subscription",
-			score: selectacct.Score{AccountID: accountID, Headroom: 1, ShortHeadroom: 1},
-		}
-		var refreshed baseaccount.Account
-		var refreshErr error
-		if refresher, ok := grokStore.(srGrokRefreshStore); ok {
-			refreshed, refreshErr = r.refreshStatusOAuthAccount(ctx, account, refresher)
-		} else {
-			refreshed, refreshErr = grokStore.RefreshAccount(ctx, r.client, account)
-		}
-		if refreshErr != nil {
-			row.err = refreshErr
-			row.score = selectacct.Score{AccountID: accountID}
-		} else {
-			// RefreshAccount validates and rotates locally stored token material;
-			// it does not make a live Grok API request. Describe only what was
-			// observed instead of claiming that the credential is currently valid.
-			row.providerHealth = "stored"
-			if identity := strings.TrimSpace(refreshed.Email); identity != "" {
-				row.displayAccount = identity
-			}
-		}
-		rows = append(rows, row)
-	}
-	for i := range rows {
-		if (rows[i].provider != accounts.ProviderQwenToken && rows[i].provider != accounts.ProviderKimi && rows[i].provider != accounts.ProviderQwenOAuth) || !rows[i].quotaUsageKnown {
-			continue
-		}
-		rows[i].score = scoreFromWindows(rows[i].email, rows[i].windows)
-		rows[i].cooked, rows[i].cookedReason = cookedFromWindows(rows[i].windows)
-		rows[i].tempCooked, rows[i].tempCookedReason = tempCookedFromWindows(rows[i].windows)
-	}
-	// A standalone local status process cannot discover an arbitrary --sessions
-	// flag used by a separately launched daemon. Installed daemons export the
-	// same path as SUBROUTER_SESSIONS; without that explicit shared setting,
-	// leave session activity unknown instead of reading the default store and
-	// presenting unrelated assignments as current.
-	sessionsPath := strings.TrimSpace(os.Getenv("SUBROUTER_SESSIONS"))
-	if sessionsPath != "" {
-		if sessionStore, sessionErr := session.NewStore(sessionsPath); sessionErr == nil {
-			pool := make([]accounts.Account, 0, len(rows))
-			for _, row := range rows {
-				id := row.accountID
-				if id == "" {
-					id = row.email
-				}
-				pool = append(pool, accounts.Account{ID: id, Provider: usageProvider(row)})
-			}
-			counts := proxy.SchedulerSessionCounts(sessionStore, pool...)
-			for i := range rows {
-				if rows[i].authMode == accounts.AuthModeAPIKey ||
-					((rows[i].provider == accounts.ProviderKimi || rows[i].provider == accounts.ProviderQwenOAuth || rows[i].provider == accounts.ProviderGrok) && rows[i].authMode == accounts.AuthModeOAuth) {
-					rows[i].assignedSessions = counts[selectacct.ScoreKey(rows[i].provider, rows[i].email)]
-					rows[i].sessionsKnown = true
-					if rows[i].provider == accounts.ProviderKimi || rows[i].provider == accounts.ProviderQwenOAuth || rows[i].provider == accounts.ProviderGrok {
-						rows[i].active = rows[i].assignedSessions > 0
-					}
-				}
-			}
-		}
-	}
-	claudeStore := agentclaude.DefaultStore()
-	claudeProfiles := claudeStore.ListProfiles()
-	claudeOffset := len(rows)
-	rows = append(rows, make([]srUsageRow, len(claudeProfiles))...)
-	activeClaude := claudeStore.ActiveProfile()
-	for i, profile := range claudeProfiles {
-		i, profile := claudeOffset+i, profile
-		rows[i] = srUsageRow{
-			email:    profile.Name,
-			active:   profile.Name == activeClaude,
-			planType: "unknown",
-			authMode: accounts.AuthModeOAuth,
-			provider: accounts.ProviderClaude,
-			score:    selectacct.Score{AccountID: profile.Name, Headroom: 1, ShortHeadroom: 1},
-		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			account, credential, err := r.refreshStatusClaudeCredential(ctx, claudeStore, profile)
-			if err != nil {
-				rows[i].err = err
-				rows[i].score = selectacct.Score{AccountID: profile.Name, Headroom: 0, ShortHeadroom: 0}
-				return
-			}
-			rows[i].planType = credential.PlanType()
-			windows, resets, err := fetchClaudeUsageWindowsWithResets(ctx, r.client, account.Token)
-			rows[i].limitResets = resets
-			if err != nil {
-				rows[i].err = err
-				rows[i].score = selectacct.Score{AccountID: profile.Name, Headroom: 0, ShortHeadroom: 0}
-				return
-			}
-			rows[i].windows = windows
-			rows[i].score = scoreFromWindows(profile.Name, rows[i].windows)
-		}()
-	}
-	wg.Wait()
-	enrichClaudeRowsWithWebBalances(ctx, rows)
-	rankUsageRows(rows)
-	return rows, nil
-}
-
-type srStatusOAuthRefresher interface {
-	RefreshAccountIfNeeded(context.Context, *http.Client, baseaccount.Account) (baseaccount.Account, bool, error)
-}
-
-func (r srRunner) refreshStatusOAuthAccount(
-	ctx context.Context,
-	account baseaccount.Account,
-	refresher srStatusOAuthRefresher,
-) (baseaccount.Account, error) {
-	if preflight, ok := refresher.(srOAuthRefreshPreflight); ok {
-		// This re-read returns one complete atomic credential snapshot; it does
-		// not claim to pin that token through the later usage request. The old
-		// refresh path also released the account transaction before FetchUsage.
-		// Its purpose here is to avoid publishing unchanged state while still
-		// using a rotation that committed after ListAccounts.
-		current, needsRefresh, err := preflight.AccountRefreshState(account, time.Now())
-		if err != nil {
-			return account, err
-		}
-		account = current
-		if !needsRefresh {
-			return account, nil
-		}
-	}
-	var refreshed baseaccount.Account
-	var didRefresh bool
-	err := proxy.PublishAccountDiskMutation(ctx, r.store.StoreDir(), func() (bool, error) {
-		var refreshErr error
-		refreshed, didRefresh, refreshErr = refresher.RefreshAccountIfNeeded(ctx, r.client, account)
-		return didRefresh, refreshErr
-	})
-	if err != nil {
-		if didRefresh {
-			return refreshed, err
-		}
-		return account, err
-	}
-	return refreshed, nil
-}
-
-func (r srRunner) refreshStatusClaudeCredential(
-	ctx context.Context,
-	store agentclaude.Store,
-	profile agentclaude.Profile,
-) (baseaccount.Account, *agentclaude.CredentialInfo, error) {
-	account, credential, needsRefresh, err := store.CredentialRefreshState(ctx, profile, time.Now())
-	if err != nil || !needsRefresh {
-		return account, credential, err
-	}
-
-	var refreshedAccount baseaccount.Account
-	var refreshedCredential *agentclaude.CredentialInfo
-	err = proxy.WithAccountDiskMutationPublication(ctx, r.store.StoreDir(), func(publish func() error) error {
-		var refreshErr error
-		refreshedAccount, refreshedCredential, _, refreshErr = store.RefreshCredentialDetailsIfExpiredBeforeRefresh(
-			ctx, r.client, profile, publish,
-		)
-		return refreshErr
-	})
-	if err != nil {
-		return account, credential, err
-	}
-	return refreshedAccount, refreshedCredential, nil
-}
-
-func (r srRunner) apiKeyHint(account accounts.StoredCodexAccount, admins []accounts.AdminKeyEntry) string {
-	if len(admins) == 0 {
-		return "no admin key, run 'subrouter add-admin-key' to enable spend display"
-	}
-	admin, ok, err := r.store.PickAdminKeyFor(account)
-	if err != nil || !ok {
-		return "no admin key linked"
-	}
-	return fmt.Sprintf("no cached usage, run 'subrouter usage' (admin: %s)", admin.Label)
+	return r.fetchUsageRowsSnapshot(ctx)
 }
 
 func (r srRunner) switchAccount(ctx context.Context, selector string, opts srSwitchOptions) error {
@@ -2879,7 +2459,7 @@ func rankUsageRows(rows []srUsageRow) {
 }
 
 func displayRecommendedForNewSession(row srUsageRow) bool {
-	if row.disabled || row.ended {
+	if row.disabled || row.ended || accountServingHeld(row) || usageMeasurementPending(row) {
 		return false
 	}
 	if usageProvider(row) == accounts.ProviderKimi && row.authMode == accounts.AuthModeOAuth {
@@ -3099,7 +2679,7 @@ func usageRowTier(row srUsageRow) int {
 }
 
 func recommendedForNewSession(row srUsageRow) bool {
-	if row.disabled || row.ended {
+	if row.disabled || row.ended || accountServingHeld(row) || usageMeasurementPending(row) {
 		return false
 	}
 	if row.provider != "" && row.provider != accounts.ProviderCodex {
@@ -3112,6 +2692,11 @@ func recommendedForNewSession(row srUsageRow) bool {
 		return true
 	}
 	return row.authMode == accounts.AuthModeOAuth && usableForNewSession(row.score)
+}
+
+func usageMeasurementPending(row srUsageRow) bool {
+	return row.usageObservation != nil && row.usageObservation.State == accounts.ObservationUnknown &&
+		row.usageObservation.ObservedAt.IsZero() && len(row.windows) == 0 && !row.authChecked
 }
 
 func usableForNewSession(score selectacct.Score) bool {
@@ -3129,6 +2714,9 @@ func exhaustedForNewSession(score selectacct.Score) bool {
 }
 
 func gtoReason(row srUsageRow) string {
+	if usageMeasurementPending(row) {
+		return "usage pending"
+	}
 	if row.ended {
 		return "subscription ended"
 	}
@@ -3269,6 +2857,11 @@ func displayUsageRowsGrid(out io.Writer, rows []srUsageRow, numbered, perGroupNu
 			fmt.Fprintf(out, "  %s: %s\n", displayUsageAccountName(row), dates)
 		}
 	}
+	for _, row := range rows {
+		if _, message := usageAccountAttention(row); message != "" {
+			fmt.Fprintf(out, "  %s [%s] %s\n", displayUsageAccountName(row), usageProvider(row), message)
+		}
+	}
 	if usageRowsHaveErrors(rows) {
 		for _, row := range rows {
 			if row.err != nil {
@@ -3397,6 +2990,9 @@ func authErrorNeedsReadd(err error) bool {
 // with authoritative quota state. Authentication failures remain last because
 // they require re-verification before the account can be considered usable.
 func usageRowStatusTier(row srUsageRow) int {
+	if row.usageThrottled && row.err != nil && serverUsageThrottleError(row.err.Error()) {
+		row.err = nil
+	}
 	if row.ended {
 		return 6
 	}
@@ -3412,9 +3008,7 @@ func usageRowStatusTier(row srUsageRow) int {
 	if row.cooked {
 		return 4
 	}
-	if row.usageThrottled || (row.err != nil && serverUsageThrottleError(row.err.Error())) {
-		return 5
-	}
+
 	if row.err != nil || (row.authChecked && !row.authValid) || usageRowProviderFailure(row) {
 		return 6
 	}
@@ -3441,6 +3035,15 @@ func usageGridColumns(out io.Writer, numbered bool, row srUsageRow) []usageGridC
 }
 
 func usageGridColumnsForRows(out io.Writer, numbered bool, rows []srUsageRow) []usageGridColumn {
+	columns := baseUsageGridColumnsForRows(out, numbered, rows)
+	if usageGridRowsHaveValue(rows, "UsageData") {
+		columns = append(columns, usageGridColumn{Key: "UsageData", Title: "Usage data", Width: usageGridDesiredWidth(rows, "UsageData", "Usage data", 28)})
+		shrinkUsageGridColumnsToFit(columns, terminalColumns(out), []string{"Account", "Pick", "Detail", "Tier", "UsageData"})
+	}
+	return columns
+}
+
+func baseUsageGridColumnsForRows(out io.Writer, numbered bool, rows []srUsageRow) []usageGridColumn {
 	if len(rows) == 0 {
 		return nil
 	}
@@ -3749,6 +3352,7 @@ func usageGridValues(row srUsageRow, rowIndex string) map[string]usageGridCell {
 		"7d":                 usageGridProviderLongWindowCell(row),
 		"Reset":              usageGridResetCell(row),
 		"LimitResets":        usageGridClaudeLimitResetCell(row),
+		"UsageData":          usageGridObservationCell(row),
 		"Credits":            usageGridCreditsCell(row),
 		"CodexCredits":       usageGridCodexCreditsCell(row),
 		"Detail":             usageGridClaudeDetailCell(row),
@@ -3785,15 +3389,14 @@ func usageGridValues(row srUsageRow, rowIndex string) map[string]usageGridCell {
 	}
 }
 
-// usageGridClaudeCreditCell shows a Claude API key's free credit:
-// "$187.20/$200 left, exp 10-24, behind, promoted" (expiry date in UTC). A "~" marks a defaulted
-// grant or expiry (set the real one with `sr key-credit set`).
+// Credit figures are metered budget estimates, not a provider wallet balance.
+// A trailing "~" marks a defaulted grant or expiry.
 func usageGridClaudeCreditCell(row srUsageRow) usageGridCell {
 	credit := row.credit
 	if credit == nil {
 		return usageGridCell{}
 	}
-	text := fmt.Sprintf("$%.2f/$%.0f left, exp %s", credit.RemainingUSD, credit.GrantUSD, credit.ExpiresAt.UTC().Format("01-02"))
+	text := fmt.Sprintf("budget ~$%.2f/$%.0f, exp %s", credit.RemainingUSD, credit.GrantUSD, credit.ExpiresAt.UTC().Format("01-02"))
 	if credit.Defaulted {
 		text += "~"
 	}
@@ -3832,7 +3435,7 @@ func usageGridClaudeDetailCell(row srUsageRow) usageGridCell {
 	if credit == nil {
 		return usageGridCell{}
 	}
-	text := fmt.Sprintf("$%.2f/$%.0f exp %s", credit.RemainingUSD, credit.GrantUSD, credit.ExpiresAt.UTC().Format("01-02"))
+	text := fmt.Sprintf("budget ~$%.2f/$%.0f %s", credit.RemainingUSD, credit.GrantUSD, credit.ExpiresAt.UTC().Format("01-02"))
 	if credit.Defaulted {
 		text += "~"
 	}
@@ -4173,14 +3776,27 @@ func printUsageGridSeparator(out io.Writer, columns []usageGridColumn, colored b
 }
 
 func usageGridState(row srUsageRow) string {
-	if row.ended {
+	attention, _ := usageAccountAttention(row)
+	if attention == "subscription_expired" {
 		return "expired"
 	}
 	if row.disabled {
 		return "disabled"
 	}
-	if usageProvider(row) == accounts.ProviderClaude && !row.revokedSince.IsZero() {
+	if attention == "credential_revoked" || attention == "organization_oauth_disabled" {
 		return revokedLabel(row)
+	}
+	if row.usageObservation != nil && row.usageObservation.State == accounts.ObservationUnknown && !row.authChecked && len(row.windows) == 0 && len(row.servingHolds) == 0 && !row.active {
+		return "unchecked"
+	}
+	if row.usageThrottled && (row.err == nil || serverUsageThrottleError(row.err.Error())) {
+		row.err = nil
+	}
+	if accountServingHeld(row) {
+		return "paused"
+	}
+	if len(row.servingHolds) > 0 {
+		return "model hold"
 	}
 	if usageProvider(row) == accounts.ProviderClaude {
 		if claudeCreditCooldownActive(row) {
@@ -4199,15 +3815,7 @@ func usageGridState(row srUsageRow) string {
 			return "temp"
 		}
 	}
-	if row.usageThrottled {
-		if row.err != nil {
-			return "error"
-		}
-		if row.active {
-			return "active, throttled"
-		}
-		return "throttled"
-	}
+
 	if usageProvider(row) == accounts.ProviderClaude && row.authMode == accounts.AuthModeAPIKey {
 		if row.active || (row.sessionsKnown && row.assignedSessions > 0) {
 			return "active, API key fallback"
@@ -4369,8 +3977,6 @@ func usageGridStateColor(row srUsageRow) string {
 		return ansiDim
 	case usageProvider(row) == accounts.ProviderGrok && row.authMode == accounts.AuthModeOAuth && row.providerHealth == "stored" && row.err == nil:
 		return ansiDim
-	case row.usageThrottled:
-		return ansiYellow
 	case row.providerHealth != "" && row.providerHealth != "auth ok" && row.providerHealth != "ok" && row.providerHealth != "not checked":
 		return ansiRed
 	case row.err != nil || row.cooked:
@@ -4389,8 +3995,6 @@ func usageGridStateColor(row srUsageRow) string {
 func usageGridPickColor(row srUsageRow) string {
 	switch {
 	case claudeCreditCooldownActive(row):
-		return ansiYellow
-	case row.usageThrottled:
 		return ansiYellow
 	case row.cooked && row.err == nil && codexCreditsServing(row):
 		return ansiYellow
@@ -4416,6 +4020,9 @@ func usageGridError(row srUsageRow) string {
 }
 
 func compactPickReason(row srUsageRow) string {
+	if usageMeasurementPending(row) {
+		return "usage pending"
+	}
 	if row.ended {
 		return "subscription ended"
 	}
@@ -4437,19 +4044,9 @@ func compactPickReason(row srUsageRow) string {
 		}
 	}
 	if row.usageThrottled || (row.err != nil && serverUsageThrottleError(row.err.Error())) {
-		// Model-scoped headers (for example Fable's weekly bucket) can be
-		// present on a plain telemetry 429. They are useful in their own
-		// column, but they do not prove that the account-wide subscription
-		// quota is exhausted or that the account is otherwise unavailable.
-		// Keep the high-signal Use text as "usage throttled" until an
-		// account-wide window or a successful usage read supplies routing
-		// evidence.
-		if len(row.windows) > 0 && hasAccountWideQuotaEvidence(row.windows) {
-			row.err = nil
-			row.usageThrottled = false
-			return compactPickReason(row)
-		}
-		return "usage throttled"
+		row.err = nil
+		row.usageThrottled = false
+		return compactPickReason(row)
 	}
 	// A usage refresh can fail after the server has retained a last-known-good
 	// quota snapshot. Keep the reset-aware Use text in that case; State and the

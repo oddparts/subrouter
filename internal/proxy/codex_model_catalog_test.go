@@ -577,7 +577,7 @@ func TestCodexModelCatalogCallerAccountPrefersOwnerRecordAndFallsBack(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	newHandler := func(t *testing.T, ownerHeadroom float64) http.Handler {
+	newHandler := func(t *testing.T, ownerHeadroom float64, unavailable bool) http.Handler {
 		t.Helper()
 		store, err := session.NewStore(filepath.Join(t.TempDir(), "sessions.json"))
 		if err != nil {
@@ -597,7 +597,7 @@ func TestCodexModelCatalogCallerAccountPrefersOwnerRecordAndFallsBack(t *testing
 			Scheduler: selectacct.NewScheduler([]selectacct.Score{
 				{AccountID: "pro@example.com", Headroom: 0.99, ShortHeadroom: 0.99},
 				{AccountID: "me@example.com", Headroom: 0, ShortHeadroom: 0},
-				{AccountID: "codex-owner-abc", Headroom: ownerHeadroom, ShortHeadroom: ownerHeadroom},
+				{AccountID: "codex-owner-abc", Headroom: ownerHeadroom, ShortHeadroom: ownerHeadroom, CredentialUnavailable: unavailable},
 			}),
 			MaxBodyBytes: 1024,
 		}.Handler()
@@ -615,10 +615,13 @@ func TestCodexModelCatalogCallerAccountPrefersOwnerRecordAndFallsBack(t *testing
 		return response.Body.String()
 	}
 
-	if got := fetch(t, newHandler(t, 0.5)); got != `{"models":[{"slug":"Bearer owner-token"}]}` {
+	if got := fetch(t, newHandler(t, 0.5, false)); got != `{"models":[{"slug":"Bearer owner-token"}]}` {
 		t.Fatalf("catalog = %s, want the owner-keyed record", got)
 	}
-	if got := fetch(t, newHandler(t, 0)); got == `{"models":[{"slug":"Bearer owner-token"}]}` {
-		t.Fatalf("catalog = %s, want a pool fallback while the caller's account is exhausted", got)
+	if got := fetch(t, newHandler(t, 0, false)); got != `{"models":[{"slug":"Bearer owner-token"}]}` {
+		t.Fatalf("catalog = %s, quota exhaustion must not change catalog ownership", got)
+	}
+	if got := fetch(t, newHandler(t, 0, true)); got == `{"models":[{"slug":"Bearer owner-token"}]}` {
+		t.Fatalf("catalog = %s, want a pool fallback for an unavailable credential", got)
 	}
 }

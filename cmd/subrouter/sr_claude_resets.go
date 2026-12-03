@@ -13,12 +13,22 @@ func usageGridClaudeLimitResetCell(row srUsageRow) usageGridCell {
 		return usageGridCell{}
 	}
 	status := row.limitResets
+	if row.resetObservation != nil && row.resetObservation.State != accounts.ObservationFresh {
+		switch row.resetObservation.State {
+		case accounts.ObservationCooldown:
+			return usageGridCell{Text: "reset data cooldown", Style: ansiDim}
+		case accounts.ObservationStale:
+			return usageGridCell{Text: "last known, stale", Style: ansiDim}
+		case accounts.ObservationUnsupported:
+			return usageGridCell{Text: "reporting unsupported", Style: ansiDim}
+		}
+	}
 	if status == nil {
 		return usageGridCell{}
 	}
 	if !status.Known {
 		if status.Status == "throttled" {
-			return usageGridCell{Text: "throttled", Style: ansiDim}
+			return usageGridCell{Text: "reset data cooldown", Style: ansiDim}
 		}
 		if status != nil && status.Status == "scope_required" {
 			return usageGridCell{Text: "needs profile", Style: ansiDim}

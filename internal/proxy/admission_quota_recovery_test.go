@@ -85,7 +85,7 @@ func TestClaudeQuotaRecoveryPreservesOtherCooldowns(t *testing.T) {
 		source           string
 	}{
 		{name: "fresh account quota", windows: healthyClaudeUpgradeWindows()},
-		{name: "status snapshot reconciles fresh quota", windows: healthyClaudeUpgradeWindows(), source: "status"},
+		{name: "status snapshot does not mutate serving holds", windows: healthyClaudeUpgradeWindows(), source: "status", wantPaused: true},
 		{name: "successful response reconciles fresh quota", windows: healthyClaudeUpgradeWindows(), source: "response"},
 		{name: "observation predates quota rejection", windows: healthyClaudeUpgradeWindows(), oldObservation: true, wantPaused: true},
 		{name: "fetch started before newer rejection", windows: healthyClaudeUpgradeWindows(), oldStart: true, wantPaused: true},

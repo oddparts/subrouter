@@ -87,7 +87,8 @@ func (t *partialSupplementalTransport) RoundTrip(req *http.Request) (*http.Respo
 
 func TestPassiveClaudeReplyEliminatesSupplementaryQuotaProbe(t *testing.T) {
 	account := passiveClaudeAccount("access-token", "grant-v1")
-	ref := &AccountRef{accounts: []accounts.Account{account}}
+	ref := claudeCollectionTestRef(t)
+	ref.accounts = []accounts.Account{account}
 	ref.observeClaudeQuotaHeaders(account, passiveClaudeHeader("7d_oi", "0.4"), time.Now())
 	transport := &countingTransport{responses: claudeUsageOK}
 	client := &http.Client{Transport: transport}
@@ -123,7 +124,8 @@ func TestObservedClaudeResponseQuotaIncludesAccountAndModelWindows(t *testing.T)
 
 func TestPassiveOpusEvidenceStillProbesMissingFableQuota(t *testing.T) {
 	account := passiveClaudeAccount("access-token", "grant-v1")
-	ref := &AccountRef{accounts: []accounts.Account{account}}
+	ref := claudeCollectionTestRef(t)
+	ref.accounts = []accounts.Account{account}
 	ref.observeClaudeQuotaHeaders(account, passiveClaudeHeader("7d_opus", "0.6"), time.Now())
 	transport := &partialSupplementalTransport{}
 	windows, fresh, err := ref.FetchUsageWindowsCached(context.Background(), &http.Client{Transport: transport}, account)

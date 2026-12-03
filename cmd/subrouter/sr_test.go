@@ -53,6 +53,8 @@ type fakeGrokStore struct {
 	account    baseaccount.Account
 }
 
+func (*fakeGrokStore) Provider() accounts.Provider { return accounts.ProviderGrok }
+
 func (s *fakeGrokStore) Authorize(context.Context, *http.Client, io.Writer) (agentgrok.CredentialInfo, error) {
 	s.authorized = true
 	return s.credential, nil
@@ -81,8 +83,13 @@ func (s *fakeGrokStore) ListAccounts(context.Context) ([]baseaccount.Account, er
 	return []baseaccount.Account{s.account}, nil
 }
 
-func (s *fakeGrokStore) RefreshAccount(_ context.Context, _ *http.Client, account baseaccount.Account) (baseaccount.Account, error) {
-	return account, nil
+func (s *fakeGrokStore) RefreshAccount(ctx context.Context, client *http.Client, account baseaccount.Account) (baseaccount.Account, error) {
+	current, refresh, err := s.AccountRefreshState(account, time.Now())
+	if err != nil || !refresh {
+		return current, err
+	}
+	refreshed, _, err := s.RefreshAccountIfNeeded(ctx, client, current)
+	return refreshed, err
 }
 
 func (s *fakeGrokStore) RefreshAccountIfNeeded(_ context.Context, _ *http.Client, account baseaccount.Account) (baseaccount.Account, bool, error) {
@@ -396,16 +403,13 @@ type refreshingKimiUsageStore struct {
 	preflightToken string
 }
 
-type committedRefreshErrorRefresher struct {
-	refreshed baseaccount.Account
-	err       error
-}
-
-func (s committedRefreshErrorRefresher) RefreshAccountIfNeeded(context.Context, *http.Client, baseaccount.Account) (baseaccount.Account, bool, error) {
-	return s.refreshed, true, s.err
-}
-
 type partialKimiUsageStore struct{}
+
+func (partialKimiUsageStore) Provider() accounts.Provider { return accounts.ProviderKimi }
+
+func (partialKimiUsageStore) RefreshAccount(_ context.Context, _ *http.Client, account baseaccount.Account) (baseaccount.Account, error) {
+	return account, nil
+}
 
 func (partialKimiUsageStore) ListAccounts(context.Context) ([]baseaccount.Account, error) {
 	return []baseaccount.Account{{
@@ -421,6 +425,17 @@ func (*refreshingKimiUsageStore) ListAccounts(context.Context) ([]baseaccount.Ac
 	return []baseaccount.Account{{
 		ID: "kimi-subscription:work", Provider: baseaccount.ProviderKimi, AuthMode: baseaccount.AuthModeOAuth, Token: "stale",
 	}}, nil
+}
+
+func (*refreshingKimiUsageStore) Provider() accounts.Provider { return accounts.ProviderKimi }
+
+func (s *refreshingKimiUsageStore) RefreshAccount(ctx context.Context, client *http.Client, account baseaccount.Account) (baseaccount.Account, error) {
+	current, refresh, err := s.AccountRefreshState(account, time.Now())
+	if err != nil || !refresh {
+		return current, err
+	}
+	refreshed, _, err := s.RefreshAccountIfNeeded(ctx, client, current)
+	return refreshed, err
 }
 
 func (s *refreshingKimiUsageStore) RefreshAccountIfNeeded(_ context.Context, _ *http.Client, acct baseaccount.Account) (baseaccount.Account, bool, error) {
@@ -493,7 +508,7 @@ func TestLocalKimiStatusRefreshesBeforeFetchingUsage(t *testing.T) {
 		store: accounts.CodexStore{Dir: filepath.Join(root, "codex", "accounts")},
 		kimi:  store,
 	}
-	rows, err := runner.fetchUsageRows(t.Context())
+	rows, err := runner.fetchUsageRowsRefresh(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -514,29 +529,6 @@ func TestLocalKimiStatusRefreshesBeforeFetchingUsage(t *testing.T) {
 	}
 }
 
-func TestStatusRefreshPublishesAndReturnsCommittedAccountWithPostCommitError(t *testing.T) {
-	store := accounts.CodexStore{Dir: filepath.Join(t.TempDir(), "accounts")}
-	original := baseaccount.Account{ID: "kimi-code", Provider: baseaccount.ProviderKimi, AuthMode: baseaccount.AuthModeOAuth, Token: "stale"}
-	committed := original
-	committed.Token = "fresh"
-	postCommitErr := errors.New("post-commit lock release failed")
-	runner := srRunner{store: store, client: http.DefaultClient}
-
-	got, err := runner.refreshStatusOAuthAccount(t.Context(), original, committedRefreshErrorRefresher{
-		refreshed: committed,
-		err:       postCommitErr,
-	})
-	if !errors.Is(err, postCommitErr) {
-		t.Fatalf("status refresh error = %v, want post-commit error", err)
-	}
-	if got.Token != "fresh" {
-		t.Fatalf("status refresh returned token %q, want committed token", got.Token)
-	}
-	if _, statErr := os.Stat(filepath.Join(store.StoreDir(), ".account-generation")); statErr != nil {
-		t.Fatalf("committed refresh was not published: %v", statErr)
-	}
-}
-
 func TestLocalProviderStatusDoesNotPublishFreshOAuthCredentials(t *testing.T) {
 	root := t.TempDir()
 	store := accounts.CodexStore{Dir: filepath.Join(root, "codex", "accounts")}
@@ -548,7 +540,7 @@ func TestLocalProviderStatusDoesNotPublishFreshOAuthCredentials(t *testing.T) {
 		ID: "grok-subscription", Provider: baseaccount.ProviderGrok,
 		AuthMode: baseaccount.AuthModeOAuth, Token: "fresh-grok",
 	}}
-	if _, err := (srRunner{store: store, kimi: kimi, grok: grok}).fetchUsageRows(t.Context()); err != nil {
+	if _, err := (srRunner{store: store, kimi: kimi, grok: grok}).fetchUsageRowsRefresh(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if kimi.preflights != 1 || kimi.refreshes != 0 {
@@ -611,7 +603,7 @@ func TestLocalClaudeStatusRefreshPublishesBeforeUsageAndReloadsAccount(t *testin
 		}
 	})}
 
-	rows, err := (srRunner{store: store, client: client}).fetchUsageRows(t.Context())
+	rows, err := (srRunner{store: store, client: client}).fetchUsageRowsRefresh(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -651,7 +643,7 @@ func TestLocalClaudeStatusDoesNotPublishFreshCredential(t *testing.T) {
 		}
 		return srJSONResponse(req, http.StatusOK, `{"seven_day_oauth_apps":{"utilization":0.1,"resets_at":""}}`), nil
 	})}
-	rows, err := (srRunner{store: store, client: client}).fetchUsageRows(t.Context())
+	rows, err := (srRunner{store: store, client: client}).fetchUsageRowsRefresh(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -682,12 +674,9 @@ func TestLocalClaudeStatusPublicationFailurePreventsRefresh(t *testing.T) {
 		requests.Add(1)
 		return nil, fmt.Errorf("credential request ran after publication failure: %s", req.URL)
 	})}
-	rows, err := (srRunner{store: store, client: client}).fetchUsageRows(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if row := usageRowFor(rows, accounts.ProviderClaude, profile.Name); row == nil || row.err == nil {
-		t.Fatalf("Claude publication failure row = %+v", row)
+	_, err := (srRunner{store: store, client: client}).fetchUsageRowsRefresh(t.Context())
+	if err == nil {
+		t.Fatal("explicit refresh accepted an invalid account-generation marker")
 	}
 	if requests.Load() != 0 {
 		t.Fatalf("Claude publication failure made %d credential requests, want 0", requests.Load())
@@ -756,7 +745,7 @@ func TestLocalKimiStatusSeparatesPartialSourceErrorFromHealthyAccount(t *testing
 		store: accounts.CodexStore{Dir: filepath.Join(root, "codex", "accounts")},
 		kimi:  partialKimiUsageStore{},
 	}
-	rows, err := runner.fetchUsageRows(t.Context())
+	rows, err := runner.fetchUsageRowsRefresh(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -848,7 +837,7 @@ func TestFetchUsageRowsExcludesKimiCLICredentialWithoutRefreshingIt(t *testing.T
 		return nil, errors.New("unexpected network request")
 	})}
 	runner := srRunner{store: accounts.CodexStore{Dir: filepath.Join(root, "codex", "accounts")}, client: client}
-	rows, err := runner.fetchUsageRows(t.Context())
+	rows, err := runner.fetchUsageRowsRefresh(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -888,6 +877,12 @@ func TestFetchUsageRowsExcludesKimiCLICredentialWithoutRefreshingIt(t *testing.T
 	}
 }
 
+func (fakeKimiUsageStore) Provider() accounts.Provider { return accounts.ProviderKimi }
+
+func (fakeKimiUsageStore) RefreshAccount(_ context.Context, _ *http.Client, account baseaccount.Account) (baseaccount.Account, error) {
+	return account, nil
+}
+
 func (f fakeKimiUsageStore) ListAccounts(context.Context) ([]baseaccount.Account, error) {
 	return f.accounts, f.err
 }
@@ -908,8 +903,12 @@ func TestFetchUsageRowsDoesNotSendKimiAPIKeyToUnconfiguredVendorQuota(t *testing
 		t.Fatal(err)
 	}
 	fetches := 0
-	runner := srRunner{store: store, kimi: fakeKimiUsageStore{fetches: &fetches}}
-	rows, err := runner.fetchUsageRows(t.Context())
+	client := &http.Client{Transport: srRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		t.Errorf("standalone status disclosed a Kimi gateway credential to %s", req.URL)
+		return nil, errors.New("unconfigured provider upstream")
+	})}
+	runner := srRunner{store: store, kimi: fakeKimiUsageStore{fetches: &fetches}, client: client}
+	rows, err := runner.fetchUsageRowsRefresh(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1048,7 +1047,7 @@ func TestFetchUsageRowsIncludesLocalKimiSubscription(t *testing.T) {
 			plan:     "subscription", windows: windows,
 		},
 	}
-	rows, err := runner.fetchUsageRows(context.Background())
+	rows, err := runner.fetchUsageRowsRefresh(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1088,7 +1087,7 @@ func TestFetchUsageRowsKeepsMultipleKimiAccountsDistinct(t *testing.T) {
 			}},
 		},
 	}
-	rows, err := runner.fetchUsageRows(context.Background())
+	rows, err := runner.fetchUsageRowsRefresh(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1125,7 +1124,7 @@ func TestFetchUsageRowsIncludesAuthOnlyGrokSubscriptionActivity(t *testing.T) {
 		store: accounts.CodexStore{Dir: filepath.Join(root, "codex", "accounts")},
 		grok:  grokStore,
 	}
-	rows, err := runner.fetchUsageRows(t.Context())
+	rows, err := runner.fetchUsageRowsRefresh(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1197,7 +1196,7 @@ func TestFetchUsageRowsUsesOnlyConfiguredSessionStore(t *testing.T) {
 			ID: "kimi-code", Provider: baseaccount.ProviderKimi, AuthMode: baseaccount.AuthModeOAuth,
 		}}, plan: "subscription"},
 	}
-	rows, err := runner.fetchUsageRows(t.Context())
+	rows, err := runner.fetchUsageRowsRefresh(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1221,7 +1220,7 @@ func TestFetchUsageRowsLeavesSessionsUnknownWithoutConfiguredStore(t *testing.T)
 			ID: "kimi-code", Provider: baseaccount.ProviderKimi, AuthMode: baseaccount.AuthModeOAuth,
 		}}, plan: "subscription"},
 	}
-	rows, err := runner.fetchUsageRows(t.Context())
+	rows, err := runner.fetchUsageRowsRefresh(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2129,9 +2128,13 @@ func TestUsageRowsKeepProviderAPIKeysOutOfCodexSwitching(t *testing.T) {
 	if _, _, err := store.AddProviderAPIKey(accounts.ProviderOpenRouter, "work", "sk-or-v1-test"); err != nil {
 		t.Fatal(err)
 	}
-	runner := srRunner{store: store, client: http.DefaultClient}
+	client := &http.Client{Transport: srRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		t.Errorf("standalone status disclosed a provider key to %s", req.URL)
+		return nil, errors.New("unconfigured provider upstream")
+	})}
+	runner := srRunner{store: store, client: client}
 
-	rows, err := runner.fetchUsageRows(context.Background())
+	rows, err := runner.fetchUsageRowsRefresh(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3302,6 +3305,24 @@ func TestSRAddUsesIsolatedLoginAndLeavesActiveAccountUnchanged(t *testing.T) {
 	}
 }
 
+// Seed observations through the same explicit collector used by status --refresh.
+// The command under test then consumes the credential-fenced durable snapshot.
+func primeUsageRowsSnapshot(t *testing.T, runner srRunner) {
+	t.Helper()
+	rows, err := runner.fetchUsageRowsRefresh(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) == 0 {
+		t.Fatal("explicit collection produced no account observations")
+	}
+	for _, row := range rows {
+		if row.err != nil || len(row.windows) == 0 || row.usageFetchedAt.IsZero() {
+			t.Fatalf("explicit collection did not seed measured quota: %+v", row)
+		}
+	}
+}
+
 func TestSRAutoSwitchesWhenActiveAccountIsExhausted(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
@@ -3340,6 +3361,8 @@ func TestSRAutoSwitchesWhenActiveAccountIsExhausted(t *testing.T) {
 			return usageResponse(used), nil
 		})},
 	}
+
+	primeUsageRowsSnapshot(t, runner)
 
 	if err := runner.run(context.Background(), nil); err != nil {
 		t.Fatal(err)
@@ -3406,6 +3429,8 @@ func TestSRPickSwitchesToRecommendedAccount(t *testing.T) {
 		})},
 	}
 
+	primeUsageRowsSnapshot(t, runner)
+
 	if err := runner.run(context.Background(), []string{"pick"}); err != nil {
 		t.Fatal(err)
 	}
@@ -3460,6 +3485,8 @@ func TestSRPickSucceedsWhenRecommendedActiveHasQuota(t *testing.T) {
 		})},
 	}
 
+	primeUsageRowsSnapshot(t, runner)
+
 	if err := runner.run(context.Background(), []string{"pick"}); err != nil {
 		t.Fatal(err)
 	}
@@ -3495,6 +3522,8 @@ func TestSRPickFailsWhenNoRecommendedAccountHasQuota(t *testing.T) {
 			return usageResponseWindows(100, 100), nil
 		})},
 	}
+
+	primeUsageRowsSnapshot(t, runner)
 
 	err := runner.run(context.Background(), []string{"pick"})
 	if err == nil || !strings.Contains(err.Error(), "no recommended account has quota") {
@@ -3544,6 +3573,12 @@ func TestSRDefaultShowsCookedAccountAndDoesNotPromptWhenAllCooked(t *testing.T) 
 		})},
 	}
 
+	primeUsageRowsSnapshot(t, runner)
+	runner.client = &http.Client{Transport: srRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		t.Errorf("passive cooked-account view issued %s", req.URL)
+		return nil, errors.New("display must use the saved observation")
+	})}
+
 	if err := runner.run(context.Background(), nil); err != nil {
 		t.Fatal(err)
 	}
@@ -3587,6 +3622,12 @@ func TestSRDefaultShowsTemporarilyCookedAccountWhenShortWindowConsumed(t *testin
 			return usageResponseWindows(100, 55), nil
 		})},
 	}
+
+	primeUsageRowsSnapshot(t, runner)
+	runner.client = &http.Client{Transport: srRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		t.Errorf("passive temporarily-cooked view issued %s", req.URL)
+		return nil, errors.New("display must use the saved observation")
+	})}
 
 	if err := runner.run(context.Background(), nil); err != nil {
 		t.Fatal(err)
@@ -3996,7 +4037,7 @@ func TestSRRankRowsGroupsProvidersSeparately(t *testing.T) {
 	}
 }
 
-func TestSRRankRowsMovesClaudeTelemetryThrottlesToBottom(t *testing.T) {
+func TestSRRankRowsDoesNotDemoteClaudeTelemetryCooldown(t *testing.T) {
 	rows := []srUsageRow{
 		{
 			email: "throttled@example.com", provider: accounts.ProviderClaude,
@@ -4012,13 +4053,13 @@ func TestSRRankRowsMovesClaudeTelemetryThrottlesToBottom(t *testing.T) {
 
 	rankUsageRows(rows)
 	got := []string{rows[0].email, rows[1].email}
-	want := []string{"healthy@example.com", "throttled@example.com"}
+	want := []string{"throttled@example.com", "healthy@example.com"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("ranked rows = %#v, want %#v", got, want)
 	}
 }
 
-func TestSRRankRowsPutsClaudeTelemetryThrottlesAfterCookedRows(t *testing.T) {
+func TestSRRankRowsKeepsUsableAccountAheadOfCookedDespiteTelemetryCooldown(t *testing.T) {
 	rows := []srUsageRow{
 		{
 			email: "cooked@example.com", provider: accounts.ProviderClaude,
@@ -4033,10 +4074,10 @@ func TestSRRankRowsPutsClaudeTelemetryThrottlesAfterCookedRows(t *testing.T) {
 	}
 
 	rankUsageRows(rows)
-	if got := []string{rows[0].email, rows[1].email}; !slices.Equal(got, []string{"cooked@example.com", "throttled@example.com"}) {
-		t.Fatalf("ranked rows = %#v, want cooked then telemetry-throttled", got)
+	if got := []string{rows[0].email, rows[1].email}; !slices.Equal(got, []string{"throttled@example.com", "cooked@example.com"}) {
+		t.Fatalf("ranked rows = %#v, want usable account before cooked", got)
 	}
-	if got := usageGridState(rows[0]); got != "cooked" {
+	if got := usageGridState(rows[1]); got != "cooked" {
 		t.Fatalf("cooked Claude state = %q, want cooked", got)
 	}
 }
@@ -5412,10 +5453,63 @@ func TestCompactPickReasonUsesCachedWindowsWhenUsageRefreshFails(t *testing.T) {
 func TestCompactPickReasonKeepsUnavailableWithoutCachedWindows(t *testing.T) {
 	row := srUsageRow{
 		provider: accounts.ProviderClaude, authMode: accounts.AuthModeOAuth,
-		err: errors.New("usage fetch failed: 429 Too Many Requests"),
+		usageThrottled: true,
+		usageObservation: &accounts.ObservationMeta{
+			State: accounts.ObservationCooldown,
+		},
 	}
-	if got := compactPickReason(row); got != "usage throttled" {
-		t.Fatalf("missing quota Use = %q, want usage throttled", got)
+	if got := compactPickReason(row); got != "Claude profile" {
+		t.Fatalf("reporting failure changed account Use = %q", got)
+	}
+	if got := usageGridObservationCell(row).Text; got != "usage data cooldown" {
+		t.Fatalf("missing reporting failure = %q", got)
+	}
+}
+
+func TestColdSnapshotDoesNotRecommendUnknownOAuthAccount(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	store := accounts.DefaultCodexStore()
+	if err := store.SaveStored(accounts.StoredCodexAccount{Email: "unknown@example.test", Auth: testCodexAuth("unknown@example.test", "unmeasured")}); err != nil {
+		t.Fatal(err)
+	}
+	runner := srRunner{store: store, client: &http.Client{Transport: srRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		t.Errorf("passive snapshot issued %s", req.URL)
+		return nil, errors.New("passive snapshot must not collect")
+	})}}
+	rows, err := runner.fetchUsageRowsSnapshot(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("rows=%+v", rows)
+	}
+	if rows[0].gtoRecommended || recommendedForNewSession(rows[0]) {
+		t.Fatalf("unknown quota was recommended: %+v", rows[0])
+	}
+	if got := compactPickReason(rows[0]); got != "usage pending" {
+		t.Fatalf("unknown quota was presented as a measurement: %q", got)
+	}
+	var out bytes.Buffer
+	runner.out = &out
+	runner.errOut = &out
+	if err := runner.pick(t.Context(), srSwitchOptions{}); err == nil || !strings.Contains(err.Error(), "usage measurements are pending") {
+		t.Fatalf("cold pick error=%v, want pending measurements", err)
+	}
+	if _, active, err := accounts.ReadActiveCodexAuth(); err != nil || active {
+		t.Fatalf("cold pick selected an unmeasured account: active=%t err=%v", active, err)
+	}
+}
+
+func TestRecommendationKeepsAuthoritativeClaudeAllowance(t *testing.T) {
+	row := srUsageRow{
+		email: "inference-only", provider: accounts.ProviderClaude, authMode: accounts.AuthModeOAuth,
+		authChecked: true, authValid: true,
+		usageObservation: &accounts.ObservationMeta{State: accounts.ObservationFresh, Source: "messages_headers", ObservedAt: time.Now()},
+		windows:          []accounts.UsageWindow{{Name: "oauth-apps-weekly", Feature: agentclaude.FableFeature, UsedPercent: 5}},
+	}
+	row.score = scoreFromWindows(row.email, row.windows)
+	if usageMeasurementPending(row) || usageGridState(row) == "unchecked" || compactPickReason(row) == "usage pending" {
+		t.Fatalf("authoritative Claude allowance was treated as pending: %+v", row)
 	}
 }
 
@@ -5681,7 +5775,7 @@ func TestLocalQwenStatusExplainsExpiredConsoleLoginOnce(t *testing.T) {
 		body := `{"code":"BailianGateway.Login.NotLogined","message":"login expired"}`
 		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
 	})}
-	rows, err := (srRunner{store: store, client: client}).fetchUsageRows(t.Context())
+	rows, err := (srRunner{store: store, client: client}).fetchUsageRowsRefresh(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}

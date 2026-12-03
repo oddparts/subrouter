@@ -16,7 +16,8 @@ import (
 
 // srStatusOptions carries the flags `sr status` accepts.
 type srStatusOptions struct {
-	json bool
+	json    bool
+	refresh bool
 }
 
 // Account states in `sr status --json`. Each is derived from the State and
@@ -53,20 +54,26 @@ type srStatusProviderJSON struct {
 }
 
 type srStatusAccountJSON struct {
-	Backend        string                    `json:"backend,omitempty"`
-	EndsAt         time.Time                 `json:"ends_at,omitzero"`
-	RenewsAt       time.Time                 `json:"renews_at,omitzero"`
-	ID             string                    `json:"id"`
-	Label          string                    `json:"label"`
-	Provider       string                    `json:"provider"`
-	Plan           *string                   `json:"plan"`
-	State          string                    `json:"state"`
-	Windows        []srStatusQuotaWindowJSON `json:"windows"`
-	Credits        *accounts.CreditsInfo     `json:"credits,omitempty"`
-	SessionLeftPct *float64                  `json:"session_left_pct"`
-	SessionResetAt *string                   `json:"session_reset_at"`
-	WeeklyLeftPct  *float64                  `json:"weekly_left_pct"`
-	WeeklyResetAt  *string                   `json:"weekly_reset_at"`
+	ActionCode       string                     `json:"action_code,omitempty"`
+	ActionMessage    string                     `json:"action_message,omitempty"`
+	UsageObservation *accounts.ObservationMeta  `json:"usage_observation,omitempty"`
+	ResetObservation *accounts.ObservationMeta  `json:"limit_reset_observation,omitempty"`
+	ServingHolds     []accounts.ServingHold     `json:"serving_holds,omitempty"`
+	LimitResets      *accounts.LimitResetStatus `json:"limit_resets,omitempty"`
+	Backend          string                     `json:"backend,omitempty"`
+	EndsAt           time.Time                  `json:"ends_at,omitzero"`
+	RenewsAt         time.Time                  `json:"renews_at,omitzero"`
+	ID               string                     `json:"id"`
+	Label            string                     `json:"label"`
+	Provider         string                     `json:"provider"`
+	Plan             *string                    `json:"plan"`
+	State            string                     `json:"state"`
+	Windows          []srStatusQuotaWindowJSON  `json:"windows"`
+	Credits          *accounts.CreditsInfo      `json:"credits,omitempty"`
+	SessionLeftPct   *float64                   `json:"session_left_pct"`
+	SessionResetAt   *string                    `json:"session_reset_at"`
+	WeeklyLeftPct    *float64                   `json:"weekly_left_pct"`
+	WeeklyResetAt    *string                    `json:"weekly_reset_at"`
 	// ExtraUsageUSD is the Claude extra-usage money still available: the
 	// prepaid credit balance when known, else the monthly limit minus spend.
 	ExtraUsageUSD *float64 `json:"extra_usage_usd"`
@@ -102,28 +109,33 @@ type srStatusSummaryJSON struct {
 }
 
 func (r srRunner) parseStatusArgs(args []string) (srStatusOptions, error) {
-	usage := r.programOrSubrouter() + " status [--json]"
+	usage := r.programOrSubrouter() + " status [--json] [--refresh]"
 	flags := flag.NewFlagSet(r.programOrSubrouter()+" status", flag.ContinueOnError)
 	flags.SetOutput(r.errOut)
 	jsonOutput := flags.Bool("json", false, "print machine-readable JSON")
+	refresh := flags.Bool("refresh", false, "request one collection when the provider budget permits")
 	if err := flags.Parse(args); err != nil {
 		return srStatusOptions{}, err
 	}
 	if flags.NArg() != 0 {
 		return srStatusOptions{}, errors.New("usage: " + usage)
 	}
-	return srStatusOptions{json: *jsonOutput}, nil
+	return srStatusOptions{json: *jsonOutput, refresh: *refresh}, nil
 }
 
 // srStatusAccountState maps a row to one JSON state. The text table can show
 // several markers at once ("active, cooked"); the most limiting one wins, so
 // disabled > error > cooked > temp > active > rec > protected > ready.
 func srStatusAccountState(row srUsageRow) string {
-	if row.ended {
+	attention, _ := usageAccountAttention(row)
+	if attention == "subscription_expired" {
 		return srStatusStateExpired
 	}
 	if row.disabled {
 		return srStatusStateDisabled
+	}
+	if attention == "credential_revoked" || attention == "organization_oauth_disabled" {
+		return srStatusStateError
 	}
 	markers := map[string]bool{}
 	for _, part := range strings.Split(usageGridState(row), ",") {
@@ -136,6 +148,12 @@ func srStatusAccountState(row srUsageRow) string {
 		return srStatusStateError
 	case markers["cooked"] || markers["exhausted"]:
 		return srStatusStateCooked
+	case markers["unchecked"]:
+		return "unknown"
+	case markers["paused"]:
+		return "paused"
+	case markers["hold"]:
+		return "model_hold"
 	case markers["temp"]:
 		return srStatusStateTemp
 	case markers["active"]:
@@ -165,7 +183,7 @@ func srStatusProviderHealthFailed(row srUsageRow) bool {
 
 func srStatusUsableState(state string) bool {
 	switch state {
-	case srStatusStateDisabled, srStatusStateExpired, srStatusStateCooked, srStatusStateTemp, srStatusStateError:
+	case srStatusStateDisabled, srStatusStateExpired, srStatusStateCooked, srStatusStateTemp, srStatusStateError, "paused", "model_hold", "unknown":
 		return false
 	default:
 		return true
@@ -281,7 +299,10 @@ func srStatusAccountFromRow(row srUsageRow, now time.Time) srStatusAccountJSON {
 			Limit:         window.Limit,
 		})
 	}
+	actionCode, actionMessage := usageAccountAttention(row)
 	return srStatusAccountJSON{
+		ActionCode:     actionCode,
+		ActionMessage:  actionMessage,
 		EndsAt:         row.endsAt,
 		RenewsAt:       row.renewsAt,
 		Windows:        windows,
@@ -299,6 +320,10 @@ func srStatusAccountFromRow(row srUsageRow, now time.Time) srStatusAccountJSON {
 		ExtraUsageUSD:  srStatusExtraUsageUSD(row),
 
 		CostTier:              costTier,
+		UsageObservation:      row.usageObservation,
+		ResetObservation:      row.resetObservation,
+		ServingHolds:          row.servingHolds,
+		LimitResets:           row.limitResets,
 		CreditsExhaustedUntil: creditsExhaustedUntil,
 	}
 }
@@ -351,7 +376,7 @@ func (r srRunner) serverStatusJSONFor(ctx context.Context, server srServerConfig
 		return fmt.Errorf("server %s does not serve /_subrouter/usage-status, so %s status --json has no data; upgrade the server", server.Name, r.programOrSubrouter())
 	}
 	rows := usageRowsFromServerUsageStatuses(usage)
-	fresh := enrichClaudeRowsWithWebBalancesFresh(ctx, rows)
+	fresh := enrichClaudeRowsWithWebBalancesForStatus(ctx, rows)
 	if err := writeSRStatusJSON(r.out, rows, server.Name, time.Now()); err != nil {
 		return err
 	}
@@ -373,24 +398,18 @@ func (r srRunner) cloudStatusJSON(ctx context.Context) error {
 	if !config.HostedTenantReady() {
 		return fmt.Errorf("%s status --json needs usage data, which this credential storage does not provide; use %s status", r.programOrSubrouter(), r.programOrSubrouter())
 	}
-	statuses, err := client.UsageStatuses(ctx)
+	fetch := client.UsageStatuses
+	if srObservationRefresh(ctx) {
+		fetch = client.RefreshUsageStatuses
+	}
+	statuses, err := fetch(ctx)
 	if err != nil {
 		return err
 	}
 	return writeSRStatusJSON(r.out, usageRowsFromHostedStatuses(statuses), "", time.Now())
 }
 
-// localStatusJSON is the --json form of the local-store status. Anything
-// the auto-import prints goes to stderr so stdout stays one JSON document.
 func (r srRunner) localStatusJSON(ctx context.Context) error {
-	quiet := r
-	quiet.out = r.errOut
-	if quiet.out == nil {
-		quiet.out = io.Discard
-	}
-	if err := quiet.autoImportIfEmpty(ctx); err != nil {
-		return err
-	}
 	rows, err := r.fetchUsageRows(ctx)
 	if err != nil {
 		return err

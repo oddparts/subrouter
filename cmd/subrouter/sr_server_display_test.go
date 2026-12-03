@@ -1,6 +1,7 @@
 package main
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -21,8 +22,8 @@ func TestServerUsageRowsClassify429AsThrottleAndKeepResetWindows(t *testing.T) {
 	if len(rows) != 1 || !rows[0].usageThrottled {
 		t.Fatalf("rows = %+v, want one throttled row", rows)
 	}
-	if got := usageGridState(rows[0]); got != "error" {
-		t.Fatalf("state = %q, want error", got)
+	if got := usageGridState(rows[0]); got == "error" || strings.Contains(got, "throttled") {
+		t.Fatalf("state = %q, must not describe telemetry as serving error", got)
 	}
 	if got := compactPickReason(rows[0]); got == "usage unavailable" || got == "usage throttled" {
 		t.Fatalf("cached reset information was discarded: %q", got)
@@ -44,14 +45,14 @@ func TestServerUsageRowsTreatHeaderlessThrottleAsUsableWithoutQuotaEvidence(t *t
 	if len(rows) != 1 {
 		t.Fatalf("rows = %d, want one", len(rows))
 	}
-	if got := usageGridState(rows[0]); got != "throttled" {
-		t.Fatalf("state = %q, want throttled", got)
+	if got := usageGridState(rows[0]); strings.Contains(got, "throttled") {
+		t.Fatalf("state = %q, must not describe account as throttled", got)
 	}
 	if !usableForNewSession(rows[0].score) {
 		t.Fatalf("headerless telemetry throttle should remain score-eligible: %+v", rows[0])
 	}
-	if got := compactPickReason(rows[0]); got != "usage throttled" {
-		t.Fatalf("Use = %q, want usage throttled", got)
+	if got := compactPickReason(rows[0]); got == "usage throttled" {
+		t.Fatalf("Use = %q, must retain routing information", got)
 	}
 }
 
@@ -66,8 +67,8 @@ func TestCompactPickReasonDoesNotCallModelScopedThrottleFableOut(t *testing.T) {
 		}},
 		score: selectacct.Score{AccountID: "claude@example.com", Headroom: 1, ShortHeadroom: 1},
 	}
-	if got := compactPickReason(row); got != "usage throttled" {
-		t.Fatalf("model-scoped throttle Use = %q, want usage throttled", got)
+	if got := compactPickReason(row); got == "usage throttled" {
+		t.Fatalf("model-scoped throttle Use = %q, must retain routing information", got)
 	}
 }
 

@@ -131,6 +131,11 @@ func (r *AccountRef) restoreUsageStatusSnapshot() {
 		// A restart restores observations, not a false claim of live freshness.
 		// Keep the provider observation time so reset windows remain visible.
 		status.UsageFresh = false
+		for _, observation := range []*accounts.ObservationMeta{status.UsageObservation, status.ResetObservation} {
+			if observation != nil && observation.State == accounts.ObservationFresh {
+				observation.State = accounts.ObservationStale
+			}
+		}
 		status.Error = ""
 		// Older durable snapshots did not persist UsageFetchedAt. Their rows
 		// still contain the provider windows, so use the snapshot write time as

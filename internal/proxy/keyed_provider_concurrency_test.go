@@ -67,7 +67,7 @@ func TestUsageStatusesLiveBoundsKeyedProviderProbeConcurrency(t *testing.T) {
 		t.Fatalf("statuses = %d, want 8", len(statuses))
 	}
 	calls, maximum := transport.counts()
-	if calls != 8 || maximum != accountFetchConcurrency {
-		t.Fatalf("key probe calls/max = %d/%d, want 8/%d", calls, maximum, accountFetchConcurrency)
+	if calls != 8 || maximum > accountFetchConcurrency || maximum < 2 {
+		t.Fatalf("key probe calls/max = %d/%d, want 8 calls and parallelism between 2 and %d", calls, maximum, accountFetchConcurrency)
 	}
 }

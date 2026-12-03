@@ -97,8 +97,14 @@ func cacheTestAccountRef(t *testing.T, transport http.RoundTripper) *AccountRef 
 		claudeStore: agentclaude.Store{Dir: claudeDir},
 		client:      &http.Client{Transport: transport},
 	}
-	// Successful probes persist health asynchronously. Join that write before
-	// TempDir removes its parent so cleanup cannot race a newly created file.
+	joinTestAccountRefHealthWrites(t, ref)
+	return ref
+}
+
+// Register after the ref's TempDir so its asynchronous persistence completes
+// before testing removes the directory. Catalog workers must be joined first.
+func joinTestAccountRefHealthWrites(t *testing.T, ref *AccountRef) {
+	t.Helper()
 	t.Cleanup(func() {
 		health := ref.claudeHealthTracker.Load()
 		if health == nil {
@@ -121,7 +127,6 @@ func cacheTestAccountRef(t *testing.T, transport http.RoundTripper) *AccountRef 
 			}
 		}
 	})
-	return ref
 }
 
 func TestUsageStatusesCachesWithinTTL(t *testing.T) {
@@ -207,6 +212,8 @@ func TestUsageStatusRefreshChecksProviderAfterCachedThrottle(t *testing.T) {
 		claudeFullUsageResponse(55),
 	}}
 	ref := cacheTestAccountRef(t, transport)
+	clock := time.Now()
+	ref.collectionNow = func() time.Time { return clock }
 	handler := Server{AccountRef: ref}.Handler()
 	read := func(path string) AccountUsageStatus {
 		t.Helper()
@@ -224,7 +231,7 @@ func TestUsageStatusRefreshChecksProviderAfterCachedThrottle(t *testing.T) {
 		}
 		return statuses[0]
 	}
-	first := read("/_subrouter/usage-status")
+	first := read("/_subrouter/usage-status?refresh=1")
 	if !first.UsageThrottled || transport.calls != 1 {
 		t.Fatalf("initial throttle: status=%+v calls=%d", first, transport.calls)
 	}
@@ -238,6 +245,7 @@ func TestUsageStatusRefreshChecksProviderAfterCachedThrottle(t *testing.T) {
 		ref.usageWindowsFailures[key] = failure
 	}
 	ref.usageWindowsMu.Unlock()
+	clock = clock.Add(31 * time.Minute)
 	second = read("/_subrouter/usage-status?refresh=1")
 	if second.UsageThrottled || len(second.Windows) == 0 || transport.calls != 2 {
 		t.Fatalf("refresh after cooldown did not recover usage: status=%+v calls=%d", second, transport.calls)
@@ -247,6 +255,11 @@ func TestUsageStatusRefreshChecksProviderAfterCachedThrottle(t *testing.T) {
 			t.Fatalf("refresh returned old utilization: %+v", second.Windows)
 		}
 	}
+	deferred := read("/_subrouter/usage-status?refresh=1")
+	if transport.calls != 2 || len(deferred.Windows) == 0 {
+		t.Fatalf("explicit refresh bypassed successful cadence: calls=%d row=%+v", transport.calls, deferred)
+	}
+	clock = clock.Add(11 * time.Minute)
 	third := read("/_subrouter/usage-status?refresh=1")
 	if third.UsageThrottled || transport.calls != 3 {
 		t.Fatalf("second explicit refresh did not check provider after successful observation: status=%+v calls=%d", third, transport.calls)
@@ -337,7 +350,7 @@ func TestUsageStatusThrottleSurvivesOAuthRefreshAndClearsOnReLogin(t *testing.T)
 		return statuses[0]
 	}
 
-	first := read("/_subrouter/usage-status")
+	first := read("/_subrouter/usage-status?refresh=1")
 	if !first.UsageThrottled || transport.calls != 1 {
 		t.Fatalf("initial throttle: status=%+v calls=%d", first, transport.calls)
 	}
@@ -368,7 +381,7 @@ func TestUsageThrottleStateIsSharedAcrossWorkerRestart(t *testing.T) {
 	first := cacheTestAccountRef(t, firstTransport)
 	firstHandler := Server{AccountRef: first}.Handler()
 	firstResponse := httptest.NewRecorder()
-	firstHandler.ServeHTTP(firstResponse, httptest.NewRequest(http.MethodGet, "/_subrouter/usage-status", nil))
+	firstHandler.ServeHTTP(firstResponse, httptest.NewRequest(http.MethodGet, "/_subrouter/usage-status?refresh=1", nil))
 	if firstResponse.Code != http.StatusOK || firstTransport.calls != 1 {
 		t.Fatalf("first worker did not record throttle: code=%d calls=%d", firstResponse.Code, firstTransport.calls)
 	}

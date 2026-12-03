@@ -783,7 +783,11 @@ func (r srRunner) cloudStatus(ctx context.Context) error {
 		return err
 	}
 	if config.HostedTenantReady() {
-		statuses, err := client.UsageStatuses(ctx)
+		fetch := client.UsageStatuses
+		if srObservationRefresh(ctx) {
+			fetch = client.RefreshUsageStatuses
+		}
+		statuses, err := fetch(ctx)
 		if err != nil {
 			return err
 		}
@@ -850,6 +854,9 @@ func usageRowsFromHostedStatuses(statuses []broker.UsageStatus) []srUsageRow {
 			Credits:            status.Credits,
 			ComplimentaryReset: status.ComplimentaryReset,
 			LimitResets:        status.LimitResets,
+			UsageObservation:   status.UsageObservation,
+			ResetObservation:   status.ResetObservation,
+			ServingHolds:       append([]accounts.ServingHold(nil), status.ServingHolds...),
 			ExtraUsage:         status.ExtraUsage,
 			UsageFetchedAt:     status.UsageFetchedAt,
 		})

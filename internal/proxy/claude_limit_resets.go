@@ -11,6 +11,8 @@ type claudeLimitResetEntry struct {
 	status         *accounts.LimitResetStatus
 	at             time.Time
 	requestStarted time.Time
+	observedAt     time.Time
+	lastGood       *accounts.LimitResetStatus
 }
 
 func (r *AccountRef) rememberClaudeLimitResets(account accounts.Account, status *accounts.LimitResetStatus) {
@@ -37,7 +39,12 @@ func (r *AccountRef) rememberClaudeLimitResetsAfter(account accounts.Account, st
 	if !started.After(orderAt) {
 		return
 	}
-	r.claudeLimitResets[key] = claudeLimitResetEntry{status: status, at: time.Now(), requestStarted: started}
+	entry := claudeLimitResetEntry{status: status, at: r.collectionClock(), requestStarted: started, observedAt: previous.observedAt, lastGood: previous.lastGood}
+	if status != nil && status.Known {
+		entry.observedAt = entry.at
+		entry.lastGood = status
+	}
+	r.claudeLimitResets[key] = entry
 }
 
 func (r *AccountRef) claudeLimitResetStatus(account accounts.Account) *accounts.LimitResetStatus {
@@ -45,14 +52,27 @@ func (r *AccountRef) claudeLimitResetStatus(account accounts.Account) *accounts.
 	defer r.usageWindowsMu.Unlock()
 	key := claudeSupplementalCacheKey(account)
 	entry, ok := r.claudeLimitResets[key]
-	if !ok || time.Since(entry.at) >= usageWindowsTTL {
+	if !ok || r.collectionClock().Sub(entry.at) >= claudeUsageCollectionInterval {
 		if _, denied := r.claudeUsageScopeDenied[key]; denied {
 			return &accounts.LimitResetStatus{Status: "scope_required"}
 		}
 		if failure, throttled := r.usageWindowsFailures[usageWindowsFailureKey(account.ID+"\x00"+string(account.Provider))]; throttled && time.Now().Before(failure.retryAt) {
 			return &accounts.LimitResetStatus{Status: "throttled"}
 		}
+		if entry.lastGood != nil {
+			copy := *entry.lastGood
+			copy.Status = "stale"
+			return &copy
+		}
 		return &accounts.LimitResetStatus{Status: "unavailable"}
+	}
+	if entry.status != nil && entry.status.Known {
+		return entry.status
+	}
+	if entry.lastGood != nil {
+		copy := *entry.lastGood
+		copy.Status = "stale"
+		return &copy
 	}
 	return entry.status
 }
@@ -79,9 +99,12 @@ func (r *AccountRef) claudeLimitResetsNeedRefreshLocked(account accounts.Account
 	if failure, throttled := r.usageWindowsFailures[usageWindowsFailureKey(account.ID+"\x00"+string(account.Provider))]; throttled && time.Now().Before(failure.retryAt) {
 		return false
 	}
+	if observation := r.usageObservations[account.ID+"\x00"+string(account.Provider)]; r.collectionClock().Before(observation.NextAttemptAt) {
+		return false
+	}
 	entry, seen := r.claudeLimitResets[key]
 	_, scopeChecked := r.claudeUsageScopeChecked[key]
-	return (scopeChecked || seen) && (!seen || time.Since(entry.at) >= usageWindowsTTL)
+	return (scopeChecked || seen) && (!seen || r.collectionClock().Sub(entry.at) >= claudeUsageCollectionInterval)
 }
 
 func (r *AccountRef) claudeStatusResetsNeedRefresh(ctx context.Context, rows []AccountUsageStatus) bool {

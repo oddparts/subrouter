@@ -189,6 +189,9 @@ type UsageStatus struct {
 	Credits            *accounts.CreditsInfo            `json:"credits,omitempty"`
 	ComplimentaryReset *accounts.ComplimentaryResetInfo `json:"complimentary_reset,omitempty"`
 	LimitResets        *accounts.LimitResetStatus       `json:"limit_resets,omitempty"`
+	UsageObservation   *accounts.ObservationMeta        `json:"usage_observation,omitempty"`
+	ResetObservation   *accounts.ObservationMeta        `json:"limit_reset_observation,omitempty"`
+	ServingHolds       []accounts.ServingHold           `json:"serving_holds,omitempty"`
 	ExtraUsage         *accounts.ExtraUsageInfo         `json:"extra_usage,omitempty"`
 	UsageFetchedAt     time.Time                        `json:"usage_fetched_at,omitzero"`
 }
@@ -303,6 +306,14 @@ func (c *Client) ListAccounts(ctx context.Context) ([]SharedAccount, error) {
 }
 
 func (c *Client) UsageStatuses(ctx context.Context) ([]UsageStatus, error) {
+	return c.usageStatusesQuery(ctx, "snapshot=1")
+}
+
+func (c *Client) RefreshUsageStatuses(ctx context.Context) ([]UsageStatus, error) {
+	return c.usageStatusesQuery(ctx, "refresh=1")
+}
+
+func (c *Client) usageStatusesQuery(ctx context.Context, query string) ([]UsageStatus, error) {
 	if !c.Config.HostedTenantReady() {
 		return nil, errors.New("hosted usage status requires a hosted tenant")
 	}
@@ -310,7 +321,7 @@ func (c *Client) UsageStatuses(ctx context.Context) ([]UsageStatus, error) {
 	if err := c.doHostedJSON(
 		ctx,
 		http.MethodGet,
-		"/_subrouter/usage-status?refresh=1",
+		"/_subrouter/usage-status?"+query,
 		nil,
 		&statuses,
 	); err != nil {

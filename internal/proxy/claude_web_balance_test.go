@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -106,10 +107,12 @@ func TestClaudeWebBalanceMergesIntoUsageStatus(t *testing.T) {
 	}
 
 	codexDir := t.TempDir()
+	providerCalls := 0
 	ref := &AccountRef{
-		store:       accounts.CodexStore{Dir: codexDir},
+		store:       accounts.CodexStore{Dir: filepath.Join(codexDir, "accounts")},
 		claudeStore: claudeStore,
 		client: &http.Client{Transport: proxyRoundTripFunc(func(*http.Request) (*http.Response, error) {
+			providerCalls++
 			return &http.Response{
 				StatusCode: http.StatusOK,
 				Header:     make(http.Header),
@@ -127,12 +130,22 @@ func TestClaudeWebBalanceMergesIntoUsageStatus(t *testing.T) {
 		t.Fatalf("push status = %d body = %s", pushResp.Code, pushResp.Body.String())
 	}
 
+	joinTestAccountRefHealthWrites(t, ref)
+	collected := ref.UsageStatusesFresh(context.Background())
+	if len(collected) != 1 || len(collected[0].Windows) == 0 || providerCalls == 0 {
+		t.Fatalf("explicit collection did not seed quota: calls=%d statuses=%+v", providerCalls, collected)
+	}
+	callsAfterCollection := providerCalls
+
 	req := httptest.NewRequest(http.MethodGet, "/_subrouter/usage-status", nil)
 	req.Header.Set("Authorization", "Bearer admin")
 	resp := httptest.NewRecorder()
 	handler.ServeHTTP(resp, req)
 	if resp.Code != http.StatusOK {
 		t.Fatalf("usage-status = %d body = %s", resp.Code, resp.Body.String())
+	}
+	if providerCalls != callsAfterCollection {
+		t.Fatalf("passive usage status queried provider: calls=%d, want %d", providerCalls, callsAfterCollection)
 	}
 	var statuses []AccountUsageStatus
 	if err := json.Unmarshal(resp.Body.Bytes(), &statuses); err != nil {

@@ -512,7 +512,7 @@ func (f resetFetchFailures) err() error {
 // wait a credit skips. An unknown wait counts as 0: it sorts last and --min-wait
 // drops it, matching the server. Returns "" when nothing is eligible.
 func (r srRunner) pickSmartResetCandidateRemote(ctx context.Context, server srServerConfig, minWait int64) (string, error) {
-	statuses, _, err := r.fetchServerUsageStatuses(ctx, server)
+	statuses, _, err := r.fetchServerUsageStatuses(withSRObservationRefresh(ctx, true), server)
 	if err != nil {
 		return "", err
 	}

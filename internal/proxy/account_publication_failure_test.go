@@ -579,7 +579,7 @@ func TestAccountMutationReleasesTransactionBeforeUsageCacheInvalidation(t *testi
 		t.Fatal("mutation did not acquire the account transaction lock")
 	}
 	usageDone := make(chan []AccountUsageStatus, 1)
-	go func() { usageDone <- ref.UsageStatuses(t.Context()) }()
+	go func() { usageDone <- ref.UsageStatusesFresh(t.Context()) }()
 	select {
 	case <-source.entered:
 	case <-time.After(2 * time.Second):
@@ -596,7 +596,7 @@ func TestAccountMutationReleasesTransactionBeforeUsageCacheInvalidation(t *testi
 	}
 	select {
 	case statuses := <-usageDone:
-		if len(statuses) != 1 || !statuses[0].AuthValid {
+		if len(statuses) != 1 || statuses[0].Error != "" || statuses[0].ProviderHealth != "stored" || statuses[0].AuthChecked {
 			t.Fatalf("usage statuses = %+v", statuses)
 		}
 	case <-time.After(2 * time.Second):

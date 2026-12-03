@@ -11,6 +11,7 @@ import (
 
 	"oddparts.dev/subrouter/internal/accounts"
 	agentclaude "oddparts.dev/subrouter/internal/agents/claude"
+	"oddparts.dev/subrouter/selectacct"
 )
 
 func TestClaudeAdmissionModelRecoveryUsesMatchingObservedWindows(t *testing.T) {
@@ -79,8 +80,12 @@ func TestClaudeAdmissionModelRecoveryDoesNotCacheSyntheticPrimaryEvidence(t *tes
 				ref.usageWindowsMu.Lock()
 				primary := ref.usageWindows[account.ID+"\x00claude"].windows
 				ref.usageWindowsMu.Unlock()
-				if !usageWindowNamed(primary, name) {
-					t.Fatal("routing placeholder disappeared from primary usage")
+				score := scoreFromUsageWindows(accounts.ProviderClaude, account.ID, primary)
+				if _, supported := score.ModelScores[selectacct.ModelKey(feature)]; !supported {
+					t.Fatal("neutral scheduler placeholder disappeared")
+				}
+				if kind == "unknown utilization" && usageWindowNamed(primary, name) {
+					t.Fatal("routing placeholder became authoritative quota evidence")
 				}
 			})
 		}

@@ -40,6 +40,9 @@ func srStatusFixtureServer(t *testing.T, fixturePaths ...string) *httptest.Serve
 			http.NotFound(w, req)
 			return
 		}
+		if req.URL.Query().Get("snapshot") != "1" || req.URL.Query().Has("refresh") {
+			t.Errorf("passive status query=%q", req.URL.RawQuery)
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write(fixture)
 	}))
@@ -126,7 +129,7 @@ func assertSRStatusQuotaTable(t *testing.T) {
 	for _, want := range []string{
 		"primary.subscription.account@example.test", "primary.codex.account@example.test",
 		"active, cooked", "revoked", "100%/4h4m", "0%/5d13h",
-		"$187.20/$200 exp 10-24", "revoked 10-09 01:00Z",
+		"budget ~$187.20/$200 10-24", "revoked 10-09 01:00Z",
 	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("missing %q:\n%s", want, got)

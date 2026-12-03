@@ -3734,6 +3734,8 @@ func writeTenantClaudeAPIKeyAccount(t *testing.T, registry *tenant.Registry, ten
 // the pool may read the grants, and only an account-managing key may record
 // a grant or end a hold.
 func TestTenantClaudeKeyCreditEndpoint(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("SUBROUTER_STATE_DIR", t.TempDir())
 	registry, handler, _ := newMultiTenantFixture(t)
 	const tenantID = "credit-test"
 	const useKey = "srt_33333333333333333333333333333333"
@@ -3751,17 +3753,34 @@ func TestTenantClaudeKeyCreditEndpoint(t *testing.T) {
 		handler.ServeHTTP(resp, httptest.NewRequest(method, "/t/"+key+"/_subrouter/claude-key-credit", strings.NewReader(body)))
 		return resp
 	}
+	creditPath := filepath.Join(registry.Dir(tenantID), "codex", "accounts", "claude-cost-state.json")
 	for _, key := range []string{useKey, manageKey} {
 		resp := do(http.MethodGet, key, "")
-		if resp.Code != http.StatusOK || !strings.Contains(resp.Body.String(), "claude:tenant-console") {
-			t.Fatalf("GET key-credit = %d %s, want the tenant's key listed", resp.Code, resp.Body.String())
+		var credits map[string]json.RawMessage
+		if resp.Code != http.StatusOK || json.Unmarshal(resp.Body.Bytes(), &credits) != nil || len(credits) != 0 {
+			t.Fatalf("GET invented unconfigured credit: %d %s", resp.Code, resp.Body.String())
 		}
 	}
-	set := `{"account_id":"claude:tenant-console","amount_usd":200}`
+	if _, err := os.Stat(creditPath); !os.IsNotExist(err) {
+		t.Fatalf("GET created credit state: %v", err)
+	}
+
+	set := fmt.Sprintf(`{"account_id":"claude:tenant-console","amount_usd":73,"expires_at":%q}`, time.Now().Add(30*24*time.Hour).UTC().Format(time.RFC3339))
 	if resp := do(http.MethodPost, useKey, set); resp.Code != http.StatusForbidden {
 		t.Fatalf("use key POST key-credit = %d, want 403", resp.Code)
 	}
 	if resp := do(http.MethodPost, manageKey, set); resp.Code != http.StatusOK {
 		t.Fatalf("manage key POST key-credit = %d %s, want 200", resp.Code, resp.Body.String())
+	}
+	for _, key := range []string{useKey, manageKey} {
+		resp := do(http.MethodGet, key, "")
+		var credits map[string]ClaudeCreditStatus
+		if resp.Code != http.StatusOK || json.Unmarshal(resp.Body.Bytes(), &credits) != nil || len(credits) != 1 {
+			t.Fatalf("GET configured tenant credit = %d %s", resp.Code, resp.Body.String())
+		}
+		credit, exists := credits["claude:tenant-console"]
+		if !exists || credit.GrantUSD != 73 || credit.RemainingUSD != 73 || credit.BudgetSource != "configured_budget" || credit.Defaulted {
+			t.Fatal("configured tenant grant was replaced by an inferred budget")
+		}
 	}
 }

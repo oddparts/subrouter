@@ -269,7 +269,7 @@ func printGTOCandidates(out io.Writer, candidates []gtoResetCandidate, total int
 // the team server. It always prints the value verdict first, then either the
 // dry-run candidate list or the redeem results.
 func (r srRunner) resetRemoteGTO(ctx context.Context, server srServerConfig, n int, dryRun bool) error {
-	statuses, ok, err := r.fetchServerUsageStatuses(ctx, server)
+	statuses, ok, err := r.fetchServerUsageStatuses(withSRObservationRefresh(ctx, true), server)
 	if err != nil {
 		return err
 	}

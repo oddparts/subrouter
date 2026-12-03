@@ -193,15 +193,23 @@ func (r srRunner) server(ctx context.Context, args []string) error {
 	case "restart":
 		return runServerLifecycle("restart", r.out)
 	case "status":
-		// No name means "this machine": report the local daemon and whichever
-		// server codex would actually be pointed at.
-		if len(args) == 1 {
+		refresh := false
+		var names []string
+		for _, arg := range args[1:] {
+			if arg == "--refresh" {
+				refresh = true
+			} else {
+				names = append(names, arg)
+			}
+		}
+		ctx = withSRObservationRefresh(ctx, refresh)
+		if len(names) == 0 {
 			return runServerHealth(ctx, r.out)
 		}
-		if len(args) != 2 {
-			return fmt.Errorf("usage: %s status [name]", command)
+		if len(names) != 1 {
+			return fmt.Errorf("usage: %s status [name] [--refresh]", command)
 		}
-		return r.serverStatus(ctx, store, args[1])
+		return r.serverStatus(ctx, store, names[0])
 	case "install":
 		return fmt.Errorf("deploy the server as a container with Ansible, then register its URL with %s add", command)
 	case "login", "add-account", "add-auth":
@@ -1151,7 +1159,7 @@ func (r srRunner) serverStatusFor(ctx context.Context, server srServerConfig) er
 	}
 	if available {
 		rows := usageRowsFromServerUsageStatuses(usage)
-		fresh := enrichClaudeRowsWithWebBalancesFresh(ctx, rows)
+		fresh := enrichClaudeRowsWithWebBalancesForStatus(ctx, rows)
 		fmt.Fprintln(r.out, r.serverHeading(server))
 		displayUsageRowsPerGroup(r.out, rows)
 		printAccountCountSummary(r.out, rows)
@@ -1680,6 +1688,9 @@ type remoteServerUsageStatus struct {
 	Credits            *accounts.CreditsInfo            `json:"credits,omitempty"`
 	ComplimentaryReset *accounts.ComplimentaryResetInfo `json:"complimentary_reset,omitempty"`
 	LimitResets        *accounts.LimitResetStatus       `json:"limit_resets,omitempty"`
+	UsageObservation   *accounts.ObservationMeta        `json:"usage_observation,omitempty"`
+	ResetObservation   *accounts.ObservationMeta        `json:"limit_reset_observation,omitempty"`
+	ServingHolds       []accounts.ServingHold           `json:"serving_holds,omitempty"`
 	ExtraUsage         *accounts.ExtraUsageInfo         `json:"extra_usage,omitempty"`
 	UsageFetchedAt     time.Time                        `json:"usage_fetched_at,omitzero"`
 	// Claude cost tier (see proxy.ClaudeCostOrder); absent on older servers.
@@ -1795,7 +1806,10 @@ func (r srRunner) fetchServerAccountStatuses(ctx context.Context, server srServe
 }
 
 func (r srRunner) fetchServerUsageStatuses(ctx context.Context, server srServerConfig) ([]remoteServerUsageStatus, bool, error) {
-	return r.fetchServerUsageStatusesQuery(ctx, server, "refresh=1")
+	if srObservationRefresh(ctx) {
+		return r.fetchServerUsageStatusesQuery(ctx, server, "refresh=1")
+	}
+	return r.fetchServerUsageSnapshot(ctx, server)
 }
 
 // fetchServerUsageSnapshot reads the controller's last usage sweep. The
@@ -1905,6 +1919,9 @@ func usageRowsFromServerUsageStatuses(statuses []remoteServerUsageStatus) []srUs
 			credits:               status.Credits,
 			complimentaryReset:    status.ComplimentaryReset,
 			limitResets:           status.LimitResets,
+			usageObservation:      status.UsageObservation,
+			resetObservation:      status.ResetObservation,
+			servingHolds:          append([]accounts.ServingHold(nil), status.ServingHolds...),
 			extraUsage:            status.ExtraUsage,
 			costTier:              status.CostTier,
 			costTierRank:          status.CostTierRank,

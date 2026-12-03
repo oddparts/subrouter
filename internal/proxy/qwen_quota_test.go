@@ -18,6 +18,8 @@ import (
 )
 
 func TestQwenQuotaProtectedEnrollmentPublishesWeeklyUsage(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("SUBROUTER_STATE_DIR", t.TempDir())
 	store := qwensubscription.Store{Dir: t.TempDir()}
 	acct, err := store.SaveManagedCredential("work", qwensubscription.CredentialInfo{AccessToken: "inference-access", RefreshToken: "inference-refresh", Subject: "owner", Email: "owner@example.test", MemberType: "plus", ExpiresAt: time.Now().Add(time.Hour)})
 	if err != nil {
@@ -25,7 +27,9 @@ func TestQwenQuotaProtectedEnrollmentPublishesWeeklyUsage(t *testing.T) {
 	}
 	var expired atomic.Bool
 	var refreshes atomic.Int32
+	var requests atomic.Int32
 	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		requests.Add(1)
 		var body string
 		headers := make(http.Header)
 		switch r.URL.String() {
@@ -72,6 +76,8 @@ func TestQwenQuotaProtectedEnrollmentPublishesWeeklyUsage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	clock := time.Now()
+	ref.collectionNow = func() time.Time { return clock }
 	server := Server{AccountRef: ref, AdminToken: "admin", AccountImportToken: "import", SchedulerRef: selectacct.NewSchedulerRef(selectacct.NewScheduler(nil))}
 	handler := server.Handler()
 	request := func(payload string) *httptest.ResponseRecorder {
@@ -109,7 +115,21 @@ func TestQwenQuotaProtectedEnrollmentPublishesWeeklyUsage(t *testing.T) {
 	// Expired optional telemetry reports login-needed without disabling the
 	// OAuth inference account. Do not reinterpret this as an auth failure.
 	expired.Store(true)
+	before := requests.Load()
 	statuses = ref.UsageStatusesFresh(t.Context())
+	if requests.Load() != before {
+		t.Fatal("forced status bypassed collection cadence")
+	}
+	if len(statuses) != 1 || !statuses[0].AuthValid || !statuses[0].QuotaUsageKnown {
+		t.Fatal("unobserved upstream revocation changed cached facts")
+	}
+	// The fixture revokes the remote session, not the locally saved token.
+	// Discover that rejection at the next allowed collection, never by polling.
+	clock = clock.Add(time.Hour)
+	statuses = ref.UsageStatusesFresh(t.Context())
+	if requests.Load() == before {
+		t.Fatal("next allowed collection did not verify the remote session")
+	}
 	if len(statuses) != 1 || !statuses[0].AuthValid || statuses[0].Error != "" || statuses[0].QuotaStatus != "login needed" {
 		t.Fatalf("quota expiry damaged account health: %+v", statuses)
 	}

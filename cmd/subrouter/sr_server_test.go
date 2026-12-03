@@ -385,8 +385,8 @@ func TestSRServerStatusSendsAdminToken(t *testing.T) {
 			http.Error(w, "unexpected path", http.StatusNotFound)
 			return
 		}
-		if req.URL.Query().Get("refresh") != "1" {
-			t.Errorf("usage status query = %q, want refresh=1", req.URL.RawQuery)
+		if req.URL.Query().Get("snapshot") != "1" || req.URL.Query().Has("refresh") {
+			t.Errorf("usage status query = %q, want snapshot=1 without refresh", req.URL.RawQuery)
 		}
 		_ = json.NewEncoder(w).Encode([]remoteServerUsageStatus{{
 			ID: "acct@example.com", Provider: accounts.ProviderCodex, AuthMode: accounts.AuthModeOAuth,
@@ -423,10 +423,10 @@ func TestSRServerStatusSendsAdminToken(t *testing.T) {
 	}
 }
 
-func TestRemoteSingleAccountStatusChecksLiveUsage(t *testing.T) {
+func TestRemoteSingleAccountStatusReadsSavedUsage(t *testing.T) {
 	serverHTTP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		if req.URL.Path != "/_subrouter/usage-status" || req.URL.Query().Get("refresh") != "1" {
-			t.Errorf("single-account status requested %s?%s instead of live quota", req.URL.Path, req.URL.RawQuery)
+		if req.URL.Path != "/_subrouter/usage-status" || req.URL.Query().Get("snapshot") != "1" || req.URL.Query().Has("refresh") {
+			t.Errorf("single-account status requested %s?%s instead of saved quota", req.URL.Path, req.URL.RawQuery)
 		}
 		_ = json.NewEncoder(w).Encode([]remoteServerUsageStatus{{
 			ID: "acct@example.com", Email: "acct@example.com",
@@ -443,7 +443,7 @@ func TestRemoteSingleAccountStatusChecksLiveUsage(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !strings.Contains(out.String(), "acct@example.com") || !strings.Contains(out.String(), "80%") {
-		t.Fatalf("single-account status failed to show live quota: %s", out.String())
+		t.Fatalf("single-account status failed to show saved quota: %s", out.String())
 	}
 }
 

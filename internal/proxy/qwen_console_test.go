@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -167,6 +168,8 @@ func TestQwenConsoleCredentialSyncRejectsTerminalControlInLabel(t *testing.T) {
 }
 
 func TestQwenUsageStatusPreservesQuotaWhenPlanLookupFails(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("SUBROUTER_STATE_DIR", t.TempDir())
 	store := accounts.CodexStore{Dir: filepath.Join(t.TempDir(), "codex", "accounts")}
 	stored := accounts.StoredCodexAccount{
 		Email:    "qwen-token:work",
@@ -185,8 +188,10 @@ func TestQwenUsageStatusPreservesQuotaWhenPlanLookupFails(t *testing.T) {
 	}
 	reset := time.Now().Add(time.Hour).UnixMilli()
 	includeWindow := true
+	var usageCalls atomic.Int32
 	client := &http.Client{Transport: qwenConsoleRoundTripFunc(func(req *http.Request) (*http.Response, error) {
 		if strings.Contains(req.URL.Query().Get("api"), "/usage") {
+			usageCalls.Add(1)
 			body := `{"data":{"data":{"per1WeekResetTime":` + fmt.Sprint(reset) + `}}}`
 			if includeWindow {
 				body = `{"data":{"data":{"per1WeekPercentage":0.25,"per1WeekResetTime":` + fmt.Sprint(reset) + `}}}`
@@ -196,6 +201,8 @@ func TestQwenUsageStatusPreservesQuotaWhenPlanLookupFails(t *testing.T) {
 		return &http.Response{StatusCode: http.StatusBadGateway, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("unavailable"))}, nil
 	})}
 	ref := NewAccountRef(store, []accounts.Account{account}, client)
+	clock := time.Now()
+	ref.collectionNow = func() time.Time { return clock }
 	if err := agentqwen.SaveConsoleCredentialIn(ref.qwenRoot(), stored.Email, agentqwen.ConsoleCredential{
 		AccessToken: "console-secret",
 		Account:     "saved-account@example.test",
@@ -215,8 +222,24 @@ func TestQwenUsageStatusPreservesQuotaWhenPlanLookupFails(t *testing.T) {
 		t.Fatalf("Qwen status = %+v; all statuses = %+v", status, statuses)
 	}
 	includeWindow = false
+	before := usageCalls.Load()
+	ref.InvalidateUsageStatusCache()
+	cached := ref.UsageStatuses(t.Context())
+	if usageCalls.Load() != before {
+		t.Fatal("status invalidation bypassed shared collection cadence")
+	}
+	if len(cached) != 1 || !cached[0].QuotaUsageKnown || len(cached[0].Windows) != 1 {
+		t.Fatal("deferred collection lost last-known quota")
+	}
+	// An actual successful empty usage reply is authoritative only once a new
+	// collection is admitted. Plan failure must not invent zero utilization.
+	clock = clock.Add(time.Hour)
 	ref.InvalidateUsageStatusCache()
 	statuses = ref.UsageStatuses(t.Context())
+	if usageCalls.Load() != before+1 {
+		t.Fatal("fake-clock advance did not collect the new usage response")
+	}
+	status = nil
 	for i := range statuses {
 		if statuses[i].ID == stored.Email {
 			status = &statuses[i]

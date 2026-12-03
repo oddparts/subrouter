@@ -180,7 +180,7 @@ func TestUsageStatusProbesKeyThroughConfiguredUpstream(t *testing.T) {
 	ref := NewAccountRef(store, []accounts.Account{account}, nil)
 	ref.claudeStore = agentclaude.Store{Dir: t.TempDir()}
 	handler := Server{AccountRef: ref, AdminToken: "admin", QwenTokenUpstream: upstreamURL}.Handler()
-	req := httptest.NewRequest(http.MethodGet, "/_subrouter/usage-status", nil)
+	req := httptest.NewRequest(http.MethodGet, "/_subrouter/usage-status?refresh=1", nil)
 	req.Header.Set("Authorization", "Bearer admin")
 	resp := httptest.NewRecorder()
 	handler.ServeHTTP(resp, req)

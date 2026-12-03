@@ -874,6 +874,32 @@ func (a *admissionControl) observe(key admissionKey, status int, header http.Hea
 // throttles must not appear as exhausted in status or score snapshots.
 // pausedUntil is when an account's admission pause ends, or zero when it is
 // not paused.
+// servingHoldsForAccount projects only currently enforced holds. Optional
+// quota observations cannot clear these deadlines or invent a serving pause.
+func (a *admissionControl) servingHoldsForAccount(provider accounts.Provider, accountID string, now time.Time) []accounts.ServingHold {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var holds []accounts.ServingHold
+	for key, bucket := range a.buckets {
+		if key.provider != provider || key.account != accountID || !bucket.pausedTil.After(now) {
+			continue
+		}
+		scope := "model"
+		if bucket.accountQuotaUntil.After(now) {
+			scope = "account"
+		}
+		reason := "request_cooldown"
+		if provider == accounts.ProviderClaude && (bucket.accountQuotaUntil.After(now) || bucket.modelQuotaUntil.After(now)) {
+			reason = "quota"
+		}
+		if bucket.throttleUntil.After(now) || bucket.recoverSlowly {
+			reason = "request_rate_limit"
+		}
+		holds = append(holds, accounts.ServingHold{Reason: reason, Scope: scope, Model: key.model, Until: bucket.pausedTil, Source: "admission"})
+	}
+	return holds
+}
+
 func (a *admissionControl) pausedUntil(key admissionKey, now time.Time) time.Time {
 	if a == nil || key.account == "" {
 		return time.Time{}

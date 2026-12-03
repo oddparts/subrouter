@@ -2,7 +2,6 @@ package proxy
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -170,7 +169,6 @@ func (s Server) claudeAPIKeyCandidateAvailable(scheduler selectacct.Scheduler, c
 // credential.
 func (s Server) withClaudeCostTiers(statuses []AccountUsageStatus) []AccountUsageStatus {
 	out := append([]AccountUsageStatus(nil), statuses...)
-	s.ensureClaudeCreditKeys(s.accountListContext(context.Background()))
 	scheduler := s.scheduler()
 	now := time.Now()
 	var views map[string]claudeCreditView
@@ -219,6 +217,8 @@ func (s Server) withClaudeCostTiers(statuses []AccountUsageStatus) []AccountUsag
 
 // ClaudeCreditStatus is one API key's credit state in usage-status.
 type ClaudeCreditStatus struct {
+	BudgetSource string    `json:"budget_source,omitempty"`
+	SpentSource  string    `json:"spent_source,omitempty"`
 	GrantUSD     float64   `json:"grant_usd"`
 	SpentUSD     float64   `json:"spent_usd"`
 	RemainingUSD float64   `json:"remaining_usd"`
@@ -233,6 +233,7 @@ type ClaudeCreditStatus struct {
 func claudeCreditStatusFromView(view claudeCreditView) *ClaudeCreditStatus {
 	round := func(v float64) float64 { return float64(int64(v*100+0.5)) / 100 }
 	return &ClaudeCreditStatus{
+		BudgetSource: "configured_budget", SpentSource: "gateway_estimate",
 		GrantUSD:     round(view.AmountUSD),
 		SpentUSD:     round(view.SpentUSD),
 		RemainingUSD: round(view.RemainingUSD),
@@ -400,7 +401,6 @@ func (s Server) handleClaudeKeyCredit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	all := s.accountListContext(r.Context())
-	s.ensureClaudeCreditKeys(all)
 	switch r.Method {
 	case http.MethodGet:
 		out := map[string]*ClaudeCreditStatus{}

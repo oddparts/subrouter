@@ -137,6 +137,7 @@ func (r *AccountRef) observeClaudeQuotaHeaders(routed accounts.Account, header h
 				}
 			}
 			entry.at = entryAt
+			entry.observation = accounts.ObservationMeta{State: accounts.ObservationFresh, Source: "messages_headers", ObservedAt: entryAt, AttemptedAt: requestStarted}
 			entry.orderAt = requestStarted
 			entry.credentialKey = usageWindowsCredentialKey(current)
 			r.usageWindows[cacheKey] = entry

@@ -1,0 +1,169 @@
+package proxy
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"oddparts.dev/subrouter/internal/accounts"
+)
+
+func TestUsageCollectionDecisionHonorsAttemptFloor(t *testing.T) {
+	now := time.Now()
+	record := usageCollectionRecord{Meta: accounts.ObservationMeta{ObservedAt: now.Add(-time.Hour), NextAttemptAt: now.Add(time.Minute)}}
+	if decideUsageCollection(now, record) {
+		t.Fatal("stale value bypassed attempt floor")
+	}
+	if !decideUsageCollection(now.Add(time.Minute), record) {
+		t.Fatal("permitted collection remained blocked")
+	}
+}
+
+func TestUsageCollectionBudgetIsSharedAcrossWorkersAndRestart(t *testing.T) {
+	now := time.Now()
+	clock := now
+	account := accounts.Account{ID: "fixture", Provider: accounts.ProviderClaude, AuthMode: accounts.AuthModeOAuth, Token: "first"}
+	store := accounts.CodexStore{Dir: filepath.Join(t.TempDir(), "accounts")}
+	first := NewAccountRef(store, []accounts.Account{account}, nil)
+	first.collectionNow = func() time.Time { return clock }
+	claim, err := first.claimUsageCollection(account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := NewAccountRef(store, []accounts.Account{account}, nil)
+	second.collectionNow = first.collectionNow
+	if _, err := second.claimUsageCollection(account); err == nil {
+		t.Fatal("overlapping worker ignored first attempt")
+	}
+	clock = now.Add(11 * time.Minute)
+	claim, err = second.claimUsageCollection(account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta := second.completeUsageCollection(claim, account, []accounts.UsageWindow{{Name: "7d", UsedPercent: 24}}, errors.New("provider unavailable"))
+	if !meta.NextAttemptAt.After(clock) {
+		t.Fatal("failure has no negative cache")
+	}
+	third := NewAccountRef(store, []accounts.Account{account}, nil)
+	third.collectionNow = first.collectionNow
+	rotated := account
+	rotated.Token = "ordinary-rotation"
+	if _, err := third.claimUsageCollection(rotated); err == nil {
+		t.Fatal("rotation or restart bypassed shared attempt floor")
+	}
+}
+
+func TestUsageCollectionClaimConcurrentReaders(t *testing.T) {
+	account := accounts.Account{ID: "fixture", Provider: accounts.ProviderClaude}
+	store := accounts.CodexStore{Dir: filepath.Join(t.TempDir(), "accounts")}
+	var winners atomic.Int32
+	var group sync.WaitGroup
+	start := make(chan struct{})
+	for range 16 {
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			<-start
+			ref := NewAccountRef(store, nil, nil)
+			if _, err := ref.claimUsageCollection(account); err == nil {
+				winners.Add(1)
+			}
+		}()
+	}
+	close(start)
+	group.Wait()
+	if winners.Load() != 1 {
+		t.Fatalf("claims=%d, want1", winners.Load())
+	}
+}
+
+func TestUsageCollectionClaimAcrossProcesses(t *testing.T) {
+	if dir := os.Getenv("SUBROUTER_TEST_USAGE_CLAIM_DIR"); dir != "" {
+		ref := NewAccountRef(accounts.CodexStore{Dir: filepath.Join(dir, "accounts")}, nil, nil)
+		_, err := ref.claimUsageCollection(accounts.Account{ID: "fixture", Provider: accounts.ProviderClaude})
+		if err != nil {
+			os.Exit(3)
+		}
+		os.Exit(0)
+	}
+	dir := t.TempDir()
+	var winners int
+	for range 2 {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestUsageCollectionClaimAcrossProcesses$")
+		cmd.Env = append(os.Environ(), "SUBROUTER_TEST_USAGE_CLAIM_DIR="+dir)
+		err := cmd.Run()
+		if err == nil {
+			winners++
+		} else {
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) || exit.ExitCode() != 3 {
+				t.Fatal(err)
+			}
+		}
+	}
+	if winners != 1 {
+		t.Fatalf("process claims=%d", winners)
+	}
+}
+
+func TestUsageCollectionScopeIsTenantLocal(t *testing.T) {
+	account := accounts.Account{ID: "same-label", Provider: accounts.ProviderClaude}
+	for _, tenant := range []string{"a", "b"} {
+		ref := NewAccountRef(accounts.CodexStore{Dir: filepath.Join(t.TempDir(), tenant, "accounts")}, nil, nil)
+		if _, err := ref.claimUsageCollection(account); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestUsageCollectionRenameKeepsStableClaudeProfileDeadline(t *testing.T) {
+	store := accounts.CodexStore{Dir: filepath.Join(t.TempDir(), "accounts")}
+	account := accounts.Account{ID: "before@example.test", Provider: accounts.ProviderClaude, AuthMode: accounts.AuthModeOAuth, Token: "fixture", Source: filepath.Join(store.StoreDir(), "claude", "stable-profile")}
+	ref := NewAccountRef(store, []accounts.Account{account}, nil)
+	if _, err := ref.claimUsageCollection(account); err != nil {
+		t.Fatal(err)
+	}
+	renamed := account
+	renamed.ID = "after@example.test"
+	if _, err := ref.claimUsageCollection(renamed); err == nil {
+		t.Fatal("registry rename reset the same credential directory's collection budget")
+	}
+}
+
+func TestUsageCollectionNeverWritesWithoutStateOwner(t *testing.T) {
+	if _, err := (&AccountRef{}).claimUsageCollection(accounts.Account{ID: "fixture", Provider: accounts.ProviderClaude}); err == nil {
+		t.Fatal("missing owner permitted optional provider collection")
+	}
+}
+
+func TestUsageCollectionRecordPreservesProviderDeadline(t *testing.T) {
+	now := time.Now()
+	record := usageCollectionRecord{Meta: accounts.ObservationMeta{State: accounts.ObservationCooldown, AttemptedAt: now, NextAttemptAt: now.Add(time.Hour), RetrySource: "provider_header"}}
+	body, err := json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var restored usageCollectionRecord
+	if err := json.Unmarshal(body, &restored); err != nil {
+		t.Fatal(err)
+	}
+	if decideUsageCollection(now.Add(30*time.Minute), restored) {
+		t.Fatal("restart shortened provider deadline")
+	}
+}
+
+func TestRetiredCollectionNeverContactsProvider(t *testing.T) {
+	ref := NewAccountRef(accounts.CodexStore{Dir: filepath.Join(t.TempDir(), "accounts")}, nil, nil)
+	ref.optionalCollectionAllowed = func() bool { return false }
+	_, _, _, err := ref.fetchClaudeUsageWithBudget(context.Background(), nil, accounts.Account{ID: "fixture", Provider: accounts.ProviderClaude, AuthMode: accounts.AuthModeOAuth})
+	if err == nil {
+		t.Fatal("retired collector permitted I/O")
+	}
+}

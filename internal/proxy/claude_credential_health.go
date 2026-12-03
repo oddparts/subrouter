@@ -518,6 +518,24 @@ func (s Server) noteClaudeProxySuccess(account accounts.Account) {
 // records credential death or liveness. Inference-only tokens blocked by
 // Fable's credit gate use an ordinary model to discover account-wide quota.
 func (r *AccountRef) claudeFableProbe(ctx context.Context, client *http.Client, account accounts.Account) ([]accounts.UsageWindow, error) {
+	if owned, _ := ctx.Value(usageCollectionOwnedKey{}).(bool); owned {
+		return r.claudeFableProbeLive(ctx, client, account)
+	}
+	release, slotErr := r.acquireUsageCollectionSlot(ctx, account.Provider)
+	if slotErr != nil {
+		return nil, slotErr
+	}
+	defer release()
+	claim, err := r.claimUsageCollection(account, "messages_probe")
+	if err != nil {
+		return nil, err
+	}
+	windows, fetchErr := r.claudeFableProbeLive(ctx, client, account)
+	r.completeUsageCollection(claim, account, windows, fetchErr)
+	return windows, fetchErr
+}
+
+func (r *AccountRef) claudeFableProbeLive(ctx context.Context, client *http.Client, account accounts.Account) ([]accounts.UsageWindow, error) {
 	result, err := agentclaude.FableProbe(ctx, client, account.Token)
 	if err != nil {
 		return nil, err
@@ -580,11 +598,7 @@ func (r *AccountRef) noteClaudeProbeResult(account accounts.Account, result agen
 // (exhausted until a known reset) so its credential death is noticed
 // without traffic. Its answer is liveness evidence only, never a score.
 func (r *AccountRef) probeClaudeLiveness(ctx context.Context, client *http.Client, account accounts.Account) {
-	result, err := agentclaude.FableProbe(ctx, client, account.Token)
-	if err != nil {
-		return
-	}
-	r.noteClaudeProbeResult(account, result)
+	_, _ = r.claudeFableProbe(ctx, client, account)
 }
 
 // decodedUpstreamBody undoes the response Content-Encoding of an error body

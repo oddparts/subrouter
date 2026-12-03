@@ -4297,9 +4297,11 @@ func keychainHash(instancePath string) string {
 // intentionally limited to telemetry; ordinary model-request routing is
 // managed separately.
 type UsageThrottleError struct {
-	Status  string
-	RetryAt time.Time
-	Windows []accounts.UsageWindow
+	Status      string
+	RetryAt     time.Time
+	Windows     []accounts.UsageWindow
+	RetrySource string
+	Failure     *accounts.ObservationFailure
 }
 
 func (e *UsageThrottleError) Error() string { return "usage fetch failed: " + e.Status }
@@ -4362,10 +4364,38 @@ func FetchUsage(ctx context.Context, client *http.Client, accessToken string) (*
 	defer res.Body.Close()
 	if res.StatusCode == http.StatusTooManyRequests {
 		now := time.Now()
+		body, _ := io.ReadAll(io.LimitReader(res.Body, 8<<10))
+		envelope := ParseErrorEnvelope(body)
+		var detail struct {
+			Error struct {
+				Code    string `json:"code"`
+				Details struct {
+					Code string `json:"error_code"`
+				} `json:"details"`
+			} `json:"error"`
+		}
+		_ = json.Unmarshal(body, &detail)
+		code := detail.Error.Code
+		if code == "" {
+			code = detail.Error.Details.Code
+		}
+		requestID := envelope.RequestID
+		if requestID == "" {
+			requestID = BoundedToken(res.Header.Get("request-id"))
+		}
+		retrySource := "local_backoff"
+		rawRetry := strings.TrimSpace(res.Header.Get("Retry-After"))
+		if seconds, err := strconv.ParseInt(rawRetry, 10, 64); err == nil && seconds > 0 {
+			retrySource = "provider_header"
+		} else if at, err := http.ParseTime(rawRetry); err == nil && at.After(now) {
+			retrySource = "provider_header"
+		}
 		return nil, &UsageThrottleError{
-			Status:  res.Status,
-			RetryAt: usageThrottleRetryAt(res.Header.Get("Retry-After"), now),
-			Windows: usageWindowsFromFableHeaders(res.Header, now),
+			Status:      res.Status,
+			RetryAt:     usageThrottleRetryAt(res.Header.Get("Retry-After"), now),
+			Windows:     usageWindowsFromFableHeaders(res.Header, now),
+			RetrySource: retrySource,
+			Failure:     &accounts.ObservationFailure{HTTPStatus: 429, Kind: "rate_limit", Code: BoundedToken(code), RequestID: requestID},
 		}
 	}
 	if res.StatusCode == http.StatusForbidden {

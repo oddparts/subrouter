@@ -104,7 +104,7 @@ func waitStarted(t *testing.T, g *gatedUsageTransport) {
 // sweep overlapping) must share a single upstream fetch.
 func TestFetchUsageWindowsCachedCoalescesConcurrentFetches(t *testing.T) {
 	transport := newGatedUsageTransport()
-	ref := &AccountRef{}
+	ref := usageCollectionTestRef(t)
 	client := &http.Client{Transport: transport}
 	account := accounts.Account{ID: "a@example.com", Provider: accounts.ProviderClaude, AuthMode: accounts.AuthModeOAuth, Token: "tok"}
 	const callers = 6
@@ -138,7 +138,7 @@ func TestFetchUsageWindowsCachedCoalescesConcurrentFetches(t *testing.T) {
 // shared fetch other callers depend on.
 func TestFetchUsageWindowsCachedWaiterCancellationKeepsSharedFetch(t *testing.T) {
 	transport := newGatedUsageTransport()
-	ref := &AccountRef{}
+	ref := usageCollectionTestRef(t)
 	client := &http.Client{Transport: transport}
 	account := accounts.Account{ID: "a@example.com", Provider: accounts.ProviderClaude, AuthMode: accounts.AuthModeOAuth, Token: "tok"}
 

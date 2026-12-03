@@ -50,7 +50,12 @@ func TestSRStatusAccountStateMapping(t *testing.T) {
 		{"temp", func() srUsageRow { return srStatusCodexRow(100, 20) }, srStatusStateTemp},
 		{"cooked", func() srUsageRow { return srStatusCodexRow(0, 100) }, srStatusStateCooked},
 		{"active cooked", func() srUsageRow { r := srStatusCodexRow(0, 100); r.active = true; return r }, srStatusStateCooked},
-		{"throttled", func() srUsageRow { r := healthy; r.usageThrottled = true; return r }, srStatusStateThrottled},
+		{"reporting cooldown", func() srUsageRow {
+			r := healthy
+			r.usageThrottled = true
+			r.usageObservation = &accounts.ObservationMeta{State: accounts.ObservationCooldown}
+			return r
+		}, srStatusStateReady},
 		{"error", func() srUsageRow { r := healthy; r.err = errors.New("refresh failed"); return r }, srStatusStateError},
 		{"cooked error", func() srUsageRow { r := srStatusCodexRow(0, 100); r.err = errors.New("x"); return r }, srStatusStateError},
 		{"keyed bad key", func() srUsageRow {
@@ -61,13 +66,16 @@ func TestSRStatusAccountStateMapping(t *testing.T) {
 		}, srStatusStateCooked},
 		{"keyed unchecked", func() srUsageRow {
 			return srUsageRow{email: "openrouter:k", provider: accounts.ProviderOpenRouter, authMode: accounts.AuthModeAPIKey}
-		}, srStatusStateReady},
+		}, "unknown"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			row := tt.row()
 			if got := srStatusAccountState(row); got != tt.want {
 				t.Fatalf("state = %q, want %q (text State=%q Use=%q)", got, tt.want, usageGridState(row), compactPickReason(row))
+			}
+			if tt.name == "reporting cooldown" && usageGridObservationCell(row).Text != "usage data cooldown" {
+				t.Fatalf("reporting failure was not shown independently: %+v", usageGridObservationCell(row))
 			}
 		})
 	}
@@ -204,7 +212,7 @@ func TestSRStatusJSONSchemaAgainstFixture(t *testing.T) {
 		"claude-a6": {state: "temp", session: 0, weekly: 34, hasSessionPct: true, hasWeeklyPct: true, hasSessionTime: true},
 		"claude-a7": {state: "cooked", session: 100, weekly: 0, hasSessionPct: true, hasWeeklyPct: true, hasSessionTime: true, extraUSD: 37.5, hasExtra: true},
 		"claude-a8": {state: "error"},
-		"kimi:main": {state: "ready", plan: "API key"},
+		"kimi:main": {state: "unknown", plan: "API key"},
 	}
 	seen := 0
 	for providerName, provider := range status.Providers {
@@ -261,7 +269,7 @@ func TestSRStatusJSONSchemaAgainstFixture(t *testing.T) {
 	summaries := map[string]srStatusSummaryJSON{
 		"codex":  {Usable: 2, Total: 3, WeeklyLeftSumPct: 83},
 		"claude": {Usable: 2, Total: 5, WeeklyLeftSumPct: 103},
-		"kimi":   {Usable: 1, Total: 1, WeeklyLeftSumPct: 0},
+		"kimi":   {Usable: 0, Total: 1, WeeklyLeftSumPct: 0},
 	}
 	for name, wantSummary := range summaries {
 		if got := status.Providers[name].Summary; got != wantSummary {

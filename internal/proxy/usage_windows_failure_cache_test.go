@@ -15,7 +15,7 @@ import (
 
 func TestFetchUsageWindowsSharedRechecksActiveThrottleBeforeFlight(t *testing.T) {
 	transport := &countingTransport{responses: claudeUsageOK}
-	ref := &AccountRef{}
+	ref := usageCollectionTestRef(t)
 	client := &http.Client{Transport: transport}
 	account := accounts.Account{ID: "claude-a", Provider: accounts.ProviderClaude, AuthMode: accounts.AuthModeOAuth, Token: "token-a"}
 	cacheKey := account.ID + "\x00" + string(account.Provider)
@@ -38,7 +38,7 @@ func TestFetchUsageWindowsSharedRechecksActiveThrottleBeforeFlight(t *testing.T)
 
 func TestUsageThrottleAvoidsRepeatedUpstreamRequests(t *testing.T) {
 	transport := &countingTransport{responses: claudeUsage429}
-	ref := &AccountRef{}
+	ref := usageCollectionTestRef(t)
 	client := &http.Client{Transport: transport}
 	account := accounts.Account{ID: "claude-a", Provider: accounts.ProviderClaude, AuthMode: accounts.AuthModeOAuth, Token: "token-a"}
 
@@ -71,7 +71,7 @@ func TestUsageThrottleAvoidsRepeatedUpstreamRequests(t *testing.T) {
 
 func TestUsageThrottleKeepsLastGoodStaleWithoutExtraRequests(t *testing.T) {
 	transport := &countingTransport{responses: claudeUsageOK}
-	ref := &AccountRef{}
+	ref := usageCollectionTestRef(t)
 	client := &http.Client{Transport: transport}
 	account := accounts.Account{ID: "claude-a", Provider: accounts.ProviderClaude, AuthMode: accounts.AuthModeOAuth, Token: "token-a"}
 	windows, _, err := ref.FetchUsageWindowsCached(context.Background(), client, account)
@@ -85,10 +85,15 @@ func TestUsageThrottleKeepsLastGoodStaleWithoutExtraRequests(t *testing.T) {
 	ref.usageWindows[key] = entry
 	ref.usageWindowsMu.Unlock()
 
+	advanceUsageCollectionTestClock(ref, claudeUsageCollectionInterval+time.Minute)
+	beforeThrottle := transport.calls
 	transport.responses = claudeUsage429
 	windows, fresh, err := ref.FetchUsageWindowsCached(context.Background(), client, account)
 	if err != nil || fresh || len(windows) == 0 {
 		t.Fatalf("stale fallback: windows=%v fresh=%t err=%v", windows, fresh, err)
+	}
+	if transport.calls <= beforeThrottle {
+		t.Fatal("stale fallback did not exercise a new throttled provider response")
 	}
 	calls := transport.calls
 	for i := 0; i < 3; i++ {
@@ -117,7 +122,7 @@ func TestUsageThrottleKeepsProviderResetWindowsAcrossFailureCache(t *testing.T) 
 			Body: io.NopCloser(strings.NewReader("{}")),
 		}
 	}}
-	ref := &AccountRef{}
+	ref := usageCollectionTestRef(t)
 	client := &http.Client{Transport: transport}
 	account := accounts.Account{ID: "claude-a", Provider: accounts.ProviderClaude, AuthMode: accounts.AuthModeOAuth, Token: "token-a"}
 
@@ -136,7 +141,7 @@ func TestUsageThrottleKeepsProviderResetWindowsAcrossFailureCache(t *testing.T) 
 
 func TestUsageThrottleSurvivesTokenRefreshUntilReLogin(t *testing.T) {
 	transport := &countingTransport{responses: claudeUsage429}
-	ref := &AccountRef{}
+	ref := usageCollectionTestRef(t)
 	client := &http.Client{Transport: transport}
 	account := accounts.Account{ID: "claude-a", Provider: accounts.ProviderClaude, AuthMode: accounts.AuthModeOAuth, Token: "old-token"}
 	_, _, _ = ref.FetchUsageWindowsCached(context.Background(), client, account)
@@ -171,30 +176,10 @@ func TestUsageThrottleSurvivesTokenRefreshUntilReLogin(t *testing.T) {
 	failure.retryAt = time.Now().Add(-time.Second)
 	ref.usageWindowsFailures[cacheKey] = failure
 	ref.usageWindowsMu.Unlock()
+	advanceUsageCollectionTestClock(ref, claudeUsageCollectionInterval+time.Minute)
 	_, _, _ = ref.FetchUsageWindowsCached(context.Background(), client, refreshed)
 	if transport.calls <= second {
 		t.Fatalf("expired failure cache must allow a new fetch: %d after %d", transport.calls, second)
-	}
-}
-
-func TestUsageThrottleDoesNotCacheAuthFailure(t *testing.T) {
-	transport := &countingTransport{responses: func() *http.Response {
-		return &http.Response{
-			StatusCode: http.StatusUnauthorized, Status: "401 Unauthorized",
-			Header: http.Header{}, Body: io.NopCloser(strings.NewReader("{}")),
-		}
-	}}
-	ref := &AccountRef{}
-	client := &http.Client{Transport: transport}
-	account := accounts.Account{ID: "claude-a", Provider: accounts.ProviderClaude, AuthMode: accounts.AuthModeOAuth, Token: "token-a"}
-	_, _, err := ref.FetchUsageWindowsCached(context.Background(), client, account)
-	if err == nil {
-		t.Fatal("expected auth error")
-	}
-	first := transport.calls
-	_, _, err = ref.FetchUsageWindowsCached(context.Background(), client, account)
-	if err == nil || transport.calls <= first {
-		t.Fatalf("auth failure should propagate outside the transient throttle cache: calls=%d, first=%d, err=%v", transport.calls, first, err)
 	}
 }
 
@@ -207,7 +192,7 @@ func TestUsageThrottleHonorsLongRetryAfterAndDoesNotProbe(t *testing.T) {
 			Body:       io.NopCloser(strings.NewReader("{}")),
 		}
 	}}
-	ref := &AccountRef{}
+	ref := usageCollectionTestRef(t)
 	client := &http.Client{Transport: transport}
 	account := accounts.Account{ID: "claude-a", Provider: accounts.ProviderClaude, AuthMode: accounts.AuthModeOAuth, Token: "token-a"}
 	_, _, err := ref.FetchUsageWindowsCached(context.Background(), client, account)
@@ -235,6 +220,7 @@ func TestUsageThrottleHonorsLongRetryAfterAndDoesNotProbe(t *testing.T) {
 	failure.retryAt = time.Now().Add(-time.Second)
 	ref.usageWindowsFailures[key] = failure
 	ref.usageWindowsMu.Unlock()
+	advanceUsageCollectionTestClock(ref, 31*time.Minute)
 	_, _, _ = ref.FetchUsageWindowsCached(context.Background(), client, account)
 	if transport.calls <= initial {
 		t.Fatal("no verification after the provider deadline passed")

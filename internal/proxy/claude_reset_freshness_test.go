@@ -42,7 +42,7 @@ func oldClaudeResetStatus() *accounts.LimitResetStatus {
 func seedClaudeResetFreshness(ref *AccountRef, account accounts.Account) {
 	now := time.Now()
 	ref.usageWindows = map[string]usageWindowsEntry{account.ID + "\x00claude": {at: now, orderAt: now, credentialKey: usageWindowsCredentialKey(account), supplementalFresh: true, windows: healthyClaudeUpgradeWindows()}}
-	ref.claudeLimitResets = map[string]claudeLimitResetEntry{claudeSupplementalCacheKey(account): {at: now.Add(-3 * time.Minute), status: oldClaudeResetStatus()}}
+	ref.claudeLimitResets = map[string]claudeLimitResetEntry{claudeSupplementalCacheKey(account): {at: now.Add(-11 * time.Minute), status: oldClaudeResetStatus()}}
 }
 
 func assertFreshClaudeReset(t *testing.T, status *accounts.LimitResetStatus) {

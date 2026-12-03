@@ -44,7 +44,7 @@ func TestClaudeLimitResetScopeIsUnknownRatherThanNoGrants(t *testing.T) {
 		t.Fatalf("cell=%q", got)
 	}
 	row.limitResets = &accounts.LimitResetStatus{Status: "throttled"}
-	if got := usageGridClaudeLimitResetCell(row).Text; got != "throttled" {
+	if got := usageGridClaudeLimitResetCell(row).Text; got != "reset data cooldown" {
 		t.Fatalf("throttle cell=%q", got)
 	}
 	row.limitResets = &accounts.LimitResetStatus{Status: "unavailable"}

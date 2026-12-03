@@ -76,7 +76,7 @@ func TestClaudeSetupTokenFableCreditsBootstrap(t *testing.T) {
 	transport := &claudeBootstrapTransport{usageStatus: http.StatusForbidden, fableStatus: http.StatusTooManyRequests,
 		fableBody:     `{"type":"error","error":{"type":"rate_limit_error","details":{"error_code":"credits_required","disabled_reason":"org_level_disabled"}}}`,
 		primaryStatus: http.StatusOK, primaryUsed: "0.1"}
-	ref := &AccountRef{}
+	ref := claudeCollectionTestRef(t)
 	windows, fresh, err := ref.FetchUsageWindowsCached(context.Background(), &http.Client{Transport: transport}, probeAccount())
 	if err != nil || !fresh || !fableProbeHasPrimaryWindows(windows) {
 		t.Fatalf("new inference-only account cannot enter routing: windows=%+v fresh=%v err=%v", windows, fresh, err)
@@ -131,7 +131,7 @@ func TestClaudeFableCreditsBootstrapPreservesRejections(t *testing.T) {
 				fableBody:     `{"type":"error","error":{"type":"rate_limit_error","details":{"error_code":"credits_required"}}}`,
 				primaryStatus: http.StatusOK, primaryUsed: "0.1"}
 			tc.change(transport)
-			windows, _, err := (&AccountRef{}).FetchUsageWindowsCached(context.Background(), &http.Client{Transport: transport}, probeAccount())
+			windows, _, err := claudeCollectionTestRef(t).FetchUsageWindowsCached(context.Background(), &http.Client{Transport: transport}, probeAccount())
 			if (err != nil) != tc.wantError {
 				t.Fatalf("windows=%+v err=%v wantError=%v", windows, err, tc.wantError)
 			}

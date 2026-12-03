@@ -51,11 +51,13 @@ func (r *AccountRef) invalidateReplacedAccountUsage(previous, current []accounts
 		// clear the shared Retry-After hold. Supplementary quota remains
 		// credential-scoped, so newer grants' evidence stays intact.
 		delete(r.usageWindowsFailures, usageWindowsFailureKey(key))
+		delete(r.usageObservations, key)
 		delete(r.claudeSupplemental, claudeSupplementalCacheKey(account))
 	}
 	r.usageWindowsMu.Unlock()
 	for _, account := range replaced {
 		r.clearUsageThrottleState(account.ID + "\x00" + string(account.Provider))
+		r.clearUsageCollectionState(account)
 	}
 
 	// A failed status refresh must not resurrect the previous login's

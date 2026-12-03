@@ -42,5 +42,28 @@ func (r *AccountRef) migrateUsageCredentialState(previous, current accounts.Acco
 		entry.credentialKey = newCredentialKey
 		r.usageWindows[cacheKey] = entry
 	}
+	if entry, ok := r.claudeLimitResets[claudeSupplementalCacheKey(previous)]; ok {
+		r.claudeLimitResets[claudeSupplementalCacheKey(current)] = entry
+	}
+	if _, ok := r.claudeUsageScopeChecked[claudeSupplementalCacheKey(previous)]; ok {
+		if r.claudeUsageScopeChecked == nil {
+			r.claudeUsageScopeChecked = map[string]struct{}{}
+		}
+		r.claudeUsageScopeChecked[claudeSupplementalCacheKey(current)] = struct{}{}
+	}
+	if _, ok := r.claudeUsageScopeDenied[claudeSupplementalCacheKey(previous)]; ok {
+		if r.claudeUsageScopeDenied == nil {
+			r.claudeUsageScopeDenied = map[string]struct{}{}
+		}
+		r.claudeUsageScopeDenied[claudeSupplementalCacheKey(current)] = struct{}{}
+	}
 	r.usageWindowsMu.Unlock()
+	for _, resource := range []string{"usage", "messages_probe"} {
+		_ = withUsageCollectionRecord(usageCollectionPath(r.store, current, resource), func(record *usageCollectionRecord) error {
+			if record.CredentialKey == oldCredentialKey {
+				record.CredentialKey = newCredentialKey
+			}
+			return nil
+		})
+	}
 }

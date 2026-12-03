@@ -6,13 +6,27 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"oddparts.dev/subrouter/internal/accounts"
 	"oddparts.dev/subrouter/selectacct"
 )
+
+// Real collection requires an owned durable scope even when HTTP is stubbed.
+func usageCollectionTestRef(t *testing.T) *AccountRef {
+	t.Helper()
+	ref := &AccountRef{store: accounts.CodexStore{Dir: filepath.Join(t.TempDir(), "accounts")}}
+	return ref
+}
+
+func advanceUsageCollectionTestClock(ref *AccountRef, advance time.Duration) {
+	now := ref.collectionClock().Add(advance)
+	ref.collectionNow = func() time.Time { return now }
+}
 
 type countingTransport struct {
 	calls     int
@@ -62,7 +76,7 @@ func claudeUsage429() *http.Response {
 
 func TestFetchUsageWindowsCachedServesFromCacheWithinTTL(t *testing.T) {
 	transport := &countingTransport{responses: claudeUsageOK}
-	ref := &AccountRef{}
+	ref := usageCollectionTestRef(t)
 	client := &http.Client{Transport: transport}
 	account := accounts.Account{ID: "a@example.com", Provider: accounts.ProviderClaude, AuthMode: accounts.AuthModeOAuth, Token: "tok"}
 	for i := 0; i < 3; i++ {
@@ -81,7 +95,7 @@ func TestFetchUsageWindowsCachedServesFromCacheWithinTTL(t *testing.T) {
 
 func TestFetchUsageWindowsCachedFallsBackToLastGoodOn429(t *testing.T) {
 	transport := &countingTransport{responses: claudeUsageOK}
-	ref := &AccountRef{}
+	ref := usageCollectionTestRef(t)
 	client := &http.Client{Transport: transport}
 	account := accounts.Account{ID: "a@example.com", Provider: accounts.ProviderClaude, AuthMode: accounts.AuthModeOAuth, Token: "tok"}
 	if _, _, err := ref.FetchUsageWindowsCached(context.Background(), client, account); err != nil {
@@ -94,6 +108,8 @@ func TestFetchUsageWindowsCachedFallsBackToLastGoodOn429(t *testing.T) {
 	entry.at = entry.at.Add(-usageWindowsTTL - 1)
 	ref.usageWindows[key] = entry
 	ref.usageWindowsMu.Unlock()
+	advanceUsageCollectionTestClock(ref, claudeUsageCollectionInterval+time.Minute)
+	beforeThrottle := transport.calls
 	transport.responses = claudeUsage429
 	windows, fresh, err := ref.FetchUsageWindowsCached(context.Background(), client, account)
 	if err != nil {
@@ -101,6 +117,9 @@ func TestFetchUsageWindowsCachedFallsBackToLastGoodOn429(t *testing.T) {
 	}
 	if len(windows) == 0 {
 		t.Fatal("last-good windows missing")
+	}
+	if transport.calls <= beforeThrottle {
+		t.Fatal("stale fallback did not exercise a new throttled provider response")
 	}
 	if fresh {
 		t.Fatal("stale last-good fallback must report fresh=false so scoring does not trust it")
@@ -111,7 +130,7 @@ func TestFetchUsageWindowsCachedPropagatesAuthErrors(t *testing.T) {
 	transport := &countingTransport{responses: func() *http.Response {
 		return &http.Response{StatusCode: http.StatusUnauthorized, Status: "401 Unauthorized", Body: io.NopCloser(strings.NewReader("{}")), Header: http.Header{}}
 	}}
-	ref := &AccountRef{}
+	ref := usageCollectionTestRef(t)
 	client := &http.Client{Transport: transport}
 	account := accounts.Account{ID: "a@example.com", Provider: accounts.ProviderClaude, AuthMode: accounts.AuthModeOAuth, Token: "tok"}
 	if _, _, err := ref.FetchUsageWindowsCached(context.Background(), client, account); err == nil {
@@ -125,7 +144,7 @@ func TestInvalidateUsageWindowsCacheDoesNotJoinOldFlight(t *testing.T) {
 		releaseFirst:  make(chan struct{}),
 		secondStarted: make(chan struct{}),
 	}
-	ref := &AccountRef{}
+	ref := usageCollectionTestRef(t)
 	client := &http.Client{Transport: transport}
 	account := accounts.Account{ID: "codex@example.com", Provider: accounts.ProviderCodex, AuthMode: accounts.AuthModeOAuth, Token: "tok"}
 	type result struct {

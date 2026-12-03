@@ -525,12 +525,17 @@ type AccountRef struct {
 	usageStatusSweep *usageStatusSweep
 	usageStatusEpoch uint64
 
-	usageWindowsMu       sync.Mutex
-	usageWindows         map[string]usageWindowsEntry
-	usageWindowsFlights  map[string]*usageWindowsFlight
-	usageWindowsLatest   map[string]string
-	usageWindowsFailures map[string]usageWindowsFailure
-	claudeSupplemental   map[string]claudeSupplementalUsage
+	usageWindowsMu            sync.Mutex
+	usageWindows              map[string]usageWindowsEntry
+	usageWindowsFlights       map[string]*usageWindowsFlight
+	usageWindowsLatest        map[string]string
+	usageWindowsFailures      map[string]usageWindowsFailure
+	observationConsumer       func() func([]AccountUsageStatus)
+	optionalCollectionAllowed func() bool
+	collectionNow             func() time.Time
+	usageCollectionSlots      map[accounts.Provider]chan struct{}
+	usageObservations         map[string]accounts.ObservationMeta
+	claudeSupplemental        map[string]claudeSupplementalUsage
 	// claudeQuotaProbeAt rate-limits forced Messages header probes used to
 	// reverify a weekly-cooked account while its usage endpoint is throttled.
 	// Guarded by usageWindowsMu and scoped to the credential identity.
@@ -754,6 +759,7 @@ type usageWindowsEntry struct {
 	// Account IDs survive re-login, so ID-only quota data cannot cross a
 	// credential rotation.
 	credentialKey string
+	observation   accounts.ObservationMeta
 }
 
 // A temporary upstream usage throttle has a short-lived, account-scoped
@@ -772,6 +778,7 @@ type usageWindowsFailure struct {
 	// cache window so repeated status reads remain display-only.
 	windows   []accounts.UsageWindow
 	fetchedAt time.Time
+	meta      accounts.ObservationMeta
 }
 
 // Used only if a provider reports 429 without a typed retry deadline.
@@ -997,7 +1004,7 @@ func (r *AccountRef) FetchUsageWindowsCachedWithObservation(ctx context.Context,
 	entryMatchesCredential := ok && (entry.credentialKey == "" || entry.credentialKey == credentialKey)
 	failure, throttled := r.usageWindowsFailures[failureKey]
 	r.usageWindowsMu.Unlock()
-	if entryMatchesCredential && now.Sub(entry.at) < usageWindowsTTL && !r.claudeLimitResetsNeedRefresh(ctx, account) {
+	if !usageCollectionRefresh(ctx) && entryMatchesCredential && now.Sub(entry.at) < usageWindowsTTL && !r.claudeLimitResetsNeedRefresh(ctx, account) {
 		windows, supplementalFresh, fetchedAt := r.cachedUsageWindowsResult(entry, account, now)
 		return windows, supplementalFresh, fetchedAt, false, nil
 	}
@@ -1043,6 +1050,8 @@ func (r *AccountRef) cachedUsageWindowsResult(entry usageWindowsEntry, account a
 // concurrent reader of the same account credential.
 type usageWindowsFlight struct {
 	startedAt         time.Time
+	observation       accounts.ObservationMeta
+	deferred          bool
 	done              chan struct{}
 	epoch             uint64
 	windows           []accounts.UsageWindow
@@ -1101,7 +1110,7 @@ func (r *AccountRef) fetchUsageWindowsShared(ctx context.Context, client *http.C
 		// The previous flight may have filled the cache after the caller
 		// checked it but before it acquired the flight lock.
 		now := time.Now()
-		if entry, ok := r.usageWindows[cacheKey]; ok &&
+		if entry, ok := r.usageWindows[cacheKey]; ok && !usageCollectionRefresh(ctx) &&
 			(entry.credentialKey == "" || entry.credentialKey == credentialKey) &&
 			now.Sub(entry.at) < usageWindowsTTL &&
 			!r.claudeLimitResetsNeedRefreshLocked(account) {
@@ -1136,15 +1145,18 @@ func (r *AccountRef) fetchUsageWindowsShared(ctx context.Context, client *http.C
 					}
 				}
 				latest := r.usageWindowsLatest[cacheKey] == flightKey
-				if flight.err == nil {
-					flight.fetchedAt = time.Now().UTC()
+				if flight.err == nil && !flight.deferred {
+					flight.fetchedAt = flight.observation.ObservedAt
+					if flight.fetchedAt.IsZero() {
+						flight.fetchedAt = time.Now().UTC()
+					}
 					if flight.epoch == r.usageWindowsEpoch && latest {
 						if r.usageWindows == nil {
 							r.usageWindows = map[string]usageWindowsEntry{}
 						}
 						r.usageWindows[cacheKey] = usageWindowsEntry{
 							windows: append([]accounts.UsageWindow(nil), flight.windows...), at: flight.fetchedAt, orderAt: flight.startedAt,
-							supplementalFresh: flight.supplementalFresh, credentialKey: credentialKey,
+							supplementalFresh: flight.supplementalFresh, credentialKey: credentialKey, observation: flight.observation,
 						}
 						delete(r.usageWindowsFailures, failureKey)
 						clearPersistedFailure = true
@@ -1159,7 +1171,7 @@ func (r *AccountRef) fetchUsageWindowsShared(ctx context.Context, client *http.C
 					}
 					failure := usageWindowsFailure{
 						err: flight.err, at: now, retryAt: usageWindowsThrottleUntil(flight.err, now),
-						credentialKey: credentialKey,
+						credentialKey: credentialKey, meta: flight.observation,
 					}
 					if errors.As(flight.err, &throttle) && len(throttle.Windows) > 0 {
 						failure.windows = append([]accounts.UsageWindow(nil), throttle.Windows...)
@@ -1179,12 +1191,25 @@ func (r *AccountRef) fetchUsageWindowsShared(ctx context.Context, client *http.C
 				}
 				close(flight.done)
 			}()
-			flight.windows, flight.supplementalFresh, flight.err = r.fetchAccountUsageWindowsLiveWithFreshness(fetchCtx, client, account)
+			if account.Provider == accounts.ProviderClaude && account.AuthMode == accounts.AuthModeOAuth {
+				flight.windows, flight.supplementalFresh, flight.observation, flight.err = r.fetchClaudeUsageWithBudget(fetchCtx, client, account)
+				var deferred *usageCollectionDeferred
+				if errors.As(flight.err, &deferred) {
+					flight.deferred = true
+					flight.err = nil
+					flight.fetchedAt = flight.observation.ObservedAt
+				}
+			} else {
+				flight.windows, flight.supplementalFresh, flight.err = r.fetchAccountUsageWindowsLiveWithFreshness(fetchCtx, client, account)
+			}
 		}()
 	}
 	r.usageWindowsMu.Unlock()
 	select {
 	case <-flight.done:
+		if flight.deferred {
+			return append([]accounts.UsageWindow(nil), flight.windows...), false, flight.fetchedAt, nil
+		}
 		if flight.err != nil {
 			var throttle *agentclaude.UsageThrottleError
 			if errors.As(flight.err, &throttle) && len(throttle.Windows) > 0 {
@@ -1314,6 +1339,9 @@ type AccountUsageStatus struct {
 	Credits            *accounts.CreditsInfo            `json:"credits,omitempty"`
 	ComplimentaryReset *accounts.ComplimentaryResetInfo `json:"complimentary_reset,omitempty"`
 	LimitResets        *accounts.LimitResetStatus       `json:"limit_resets,omitempty"`
+	UsageObservation   *accounts.ObservationMeta        `json:"usage_observation,omitempty"`
+	ResetObservation   *accounts.ObservationMeta        `json:"limit_reset_observation,omitempty"`
+	ServingHolds       []accounts.ServingHold           `json:"serving_holds,omitempty"`
 	ExtraUsage         *accounts.ExtraUsageInfo         `json:"extra_usage,omitempty"`
 	// WeeklyCooked is this server's own verdict, from the same rule the
 	// reset endpoint uses, so clients never have to re-derive it from Windows.
@@ -1440,13 +1468,18 @@ func OpenAccountRefWithSources(ctx context.Context, store accounts.CodexStore, c
 		return nil, err
 	}
 	configuredSources := append([]OAuthAccountSource(nil), sources...)
+	credentialStoreDir := store.StoreDir()
 	refreshTransaction := func(ctx context.Context, refresh func() error) error {
 		return withAccountDiskTransaction(ctx, store, refresh)
 	}
 	for i, source := range configuredSources {
 		switch store := source.(type) {
 		case qwensubscription.Store:
-			store.RefreshTransaction = refreshTransaction
+			// Publish before redeeming a single-use grant so pending rotations
+			// invalidate other workers' snapshots too.
+			store.RefreshTransaction = func(ctx context.Context, refresh func() error) error {
+				return PublishAccountDiskMutation(ctx, credentialStoreDir, func() (bool, error) { return true, refresh() })
+			}
 			configuredSources[i] = store
 		case *agentantigravity.Store:
 			if store != nil {
@@ -1710,6 +1743,17 @@ func (r *AccountRef) Statuses(ctx context.Context, forceRefresh bool) []AccountS
 	if r == nil {
 		return nil
 	}
+	if !forceRefresh {
+		rows, ok := r.UsageStatusSnapshot()
+		if !ok {
+			rows = r.pendingUsageStatuses()
+		}
+		out := make([]AccountStatus, len(rows))
+		for i := range rows {
+			out[i] = rows[i].AccountStatus
+		}
+		return out
+	}
 	storedAccounts, err := r.store.ListStored()
 	if err != nil {
 		return []AccountStatus{{
@@ -1721,11 +1765,7 @@ func (r *AccountRef) Statuses(ctx context.Context, forceRefresh bool) []AccountS
 	}
 	claudeProfiles := r.claudeStore.ListProfiles()
 	out := make([]AccountStatus, len(storedAccounts)+len(claudeProfiles))
-	// Each account's check reads its credential under its own lock and only
-	// hits the network when the token needs a refresh, so the checks are
-	// independent. Run them concurrently like the usage sweep does; one at a
-	// time, the per-account disk and lock work alone added up to over a
-	// second on a large pool.
+	// Each credential refresh holds its own store lock.
 	sem := make(chan struct{}, accountFetchConcurrencyFor(len(out)))
 	var wg sync.WaitGroup
 	check := func(i int, fn func() AccountStatus) {
@@ -1738,16 +1778,16 @@ func (r *AccountRef) Statuses(ctx context.Context, forceRefresh bool) []AccountS
 		}()
 	}
 	for i, stored := range storedAccounts {
-		check(i, func() AccountStatus { return r.storedAccountStatus(ctx, stored, forceRefresh) })
+		check(i, func() AccountStatus { return r.storedAccountStatus(ctx, stored) })
 	}
 	for i, profile := range claudeProfiles {
-		check(len(storedAccounts)+i, func() AccountStatus { return r.claudeProfileStatus(ctx, profile, forceRefresh) })
+		check(len(storedAccounts)+i, func() AccountStatus { return r.claudeProfileStatus(ctx, profile) })
 	}
 	wg.Wait()
 	return out
 }
 
-func (r *AccountRef) storedAccountStatus(ctx context.Context, stored accounts.StoredCodexAccount, forceRefresh bool) AccountStatus {
+func (r *AccountRef) storedAccountStatus(ctx context.Context, stored accounts.StoredCodexAccount) AccountStatus {
 	status := AccountStatus{
 		ID:       stored.Email,
 		Provider: stored.ProviderOrDefault(),
@@ -1761,14 +1801,7 @@ func (r *AccountRef) storedAccountStatus(ctx context.Context, stored accounts.St
 	}
 	status.AuthMode = accounts.AuthModeOAuth
 	status.AuthChecked = true
-	var refreshed accounts.StoredCodexAccount
-	var didRefresh bool
-	var refreshErr error
-	if forceRefresh {
-		refreshed, didRefresh, refreshErr = r.store.RefreshStored(accounts.WithCodexRefreshReason(ctx, "account-status.force"), r.client, stored)
-	} else {
-		refreshed, didRefresh, refreshErr = r.store.RefreshStoredIfExpired(accounts.WithCodexRefreshReason(ctx, "account-status.if-expired"), r.client, stored)
-	}
+	refreshed, didRefresh, refreshErr := r.store.RefreshStored(accounts.WithCodexRefreshReason(ctx, "account-status.force"), r.client, stored)
 	if refreshErr != nil {
 		status.Error = refreshErr.Error()
 		return status
@@ -1781,7 +1814,7 @@ func (r *AccountRef) storedAccountStatus(ctx context.Context, stored accounts.St
 	return status
 }
 
-func (r *AccountRef) claudeProfileStatus(ctx context.Context, profile agentclaude.Profile, forceRefresh bool) AccountStatus {
+func (r *AccountRef) claudeProfileStatus(ctx context.Context, profile agentclaude.Profile) AccountStatus {
 	status := AccountStatus{
 		ID:          profile.Name,
 		Provider:    accounts.ProviderClaude,
@@ -1790,14 +1823,7 @@ func (r *AccountRef) claudeProfileStatus(ctx context.Context, profile agentclaud
 		Source:      r.claudeStore.ClaudeConfigDir(profile.Name),
 		AuthChecked: true,
 	}
-	var account accounts.Account
-	var didRefresh bool
-	var err error
-	if forceRefresh {
-		account, didRefresh, err = r.claudeStore.ForceRefreshCredential(ctx, r.client, profile)
-	} else {
-		account, didRefresh, err = r.claudeStore.RefreshCredentialIfExpired(ctx, r.client, profile)
-	}
+	account, didRefresh, err := r.claudeStore.ForceRefreshCredential(ctx, r.client, profile)
 	if err != nil {
 		status.Error = err.Error()
 		return status
@@ -1836,7 +1862,7 @@ func (r *AccountRef) UsageStatuses(ctx context.Context) []AccountUsageStatus {
 	}
 	sweep := r.usageStatusSweep
 	if sweep == nil {
-		sweep = &usageStatusSweep{done: make(chan struct{}), epoch: r.usageStatusEpoch}
+		sweep = &usageStatusSweep{done: make(chan struct{}), epoch: r.usageStatusEpoch, apply: r.newObservationConsumer()}
 		r.usageStatusSweep = sweep
 		sweepCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), usageStatusSweepTimeout)
 		go func() {
@@ -1863,28 +1889,10 @@ func (r *AccountRef) UsageStatusesFresh(ctx context.Context) []AccountUsageStatu
 	r.usageStatusMu.Lock()
 	sweep := r.usageStatusSweep
 	if sweep == nil {
-		r.usageStatusAt = time.Time{}
-		r.usageStatusCache = nil
 		r.usageStatusEpoch++
-		// The status lock is held while clearing the per-account observation so
-		// the sweep cannot start between invalidation and the live request.
-		r.usageWindowsMu.Lock()
-		staleAt := time.Now().Add(-usageWindowsTTL - time.Second)
-		for key, entry := range r.usageWindows {
-			// Force the next read to contact the provider, but retain the last
-			// windows so a transient 429 can still render reset metadata.
-			entry.at = staleAt
-			r.usageWindows[key] = entry
-		}
-		r.usageWindowsLatest = nil
-		// Keep provider Retry-After failures across an explicit refresh. The
-		// refresh makes successful observations stale, but it must not turn a
-		// known cooldown into a new upstream request on every `sr status`.
-		r.usageWindowsEpoch++
-		r.usageWindowsMu.Unlock()
-		sweep = &usageStatusSweep{done: make(chan struct{}), epoch: r.usageStatusEpoch}
+		sweep = &usageStatusSweep{done: make(chan struct{}), epoch: r.usageStatusEpoch, apply: r.newObservationConsumer()}
 		r.usageStatusSweep = sweep
-		sweepCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), usageStatusSweepTimeout)
+		sweepCtx, cancel := context.WithTimeout(context.WithValue(context.WithoutCancel(ctx), usageCollectionRefreshKey{}, true), usageStatusSweepTimeout)
 		go func() {
 			defer cancel()
 			r.runUsageStatusSweep(sweepCtx, sweep)
@@ -1991,6 +1999,7 @@ func (r *AccountRef) RefreshUsageStatusSnapshotFromWindows(scores ...selectacct.
 			// Reset grants have their own observation clock. A quota-only
 			// reply cannot keep an older grant response marked live.
 			row.LimitResets = r.claudeLimitResetStatus(account)
+			row.ResetObservation = r.resetObservation(account)
 			rows[idx] = row
 		}
 		if !row.UsageFetchedAt.IsZero() && !entry.at.After(row.UsageFetchedAt) {
@@ -2039,6 +2048,7 @@ func (r *AccountRef) RefreshUsageStatusSnapshotFromWindows(scores ...selectacct.
 
 // usageStatusSweep is one live status sweep shared by concurrent callers.
 type usageStatusSweep struct {
+	apply  func([]AccountUsageStatus)
 	done   chan struct{}
 	epoch  uint64
 	result []AccountUsageStatus
@@ -2064,7 +2074,7 @@ func (r *AccountRef) runUsageStatusSweep(ctx context.Context, sweep *usageStatus
 			sweep.result = nil
 		}
 	}()
-	out := r.usageStatusesLive(ctx)
+	out := r.withObservationClocks(r.usageStatusesLive(ctx))
 	r.usageStatusMu.Lock()
 	sweep.result = r.mergeUsageStatusesLocked(out, sweep.epoch)
 	persist := sweep.epoch == r.usageStatusEpoch && len(sweep.result) > 0
@@ -2072,6 +2082,9 @@ func (r *AccountRef) runUsageStatusSweep(ctx context.Context, sweep *usageStatus
 	r.usageStatusMu.Unlock()
 	if persist {
 		r.persistUsageStatusSnapshot(result)
+		if sweep.apply != nil {
+			sweep.apply(result)
+		}
 	}
 }
 
@@ -2145,8 +2158,10 @@ func (r *AccountRef) mergeUsageStatusesLocked(out []AccountUsageStatus, epoch ui
 		restored.Error = ""
 		restored.UsageFresh = false
 		restored.UsageThrottled = status.UsageThrottled
+		restored.UsageObservation = status.UsageObservation
 		if status.Provider == accounts.ProviderClaude {
 			restored.LimitResets = status.LimitResets
+			restored.ResetObservation = status.ResetObservation
 		}
 		if status.Provider == accounts.ProviderQwenOAuth && status.QuotaStatus != "" {
 			restored.QuotaStatus = status.QuotaStatus
@@ -2215,20 +2230,23 @@ func apiKeyPlanType(provider accounts.Provider) string {
 	return "api key"
 }
 
-func (r *AccountRef) keyedAPIUsageStatus(ctx context.Context, stored accounts.StoredCodexAccount, status AccountUsageStatus) AccountUsageStatus {
+func (r *AccountRef) keyedAPIUsageStatusLive(ctx context.Context, stored accounts.StoredCodexAccount, status AccountUsageStatus) AccountUsageStatus {
 	provider := accountProviderFor(stored.ProviderOrDefault())
 	account, ok := stored.Account(stored.SourcePath(r.store))
 	if !ok {
 		status.Error = "API-key account has no credential"
 		return status
 	}
-	probe := ProbeProviderKeyStatus(ctx, r.client, provider, r.apiKeyUpstream(provider), account.Token)
+	probe := ProviderKeyProbe{State: "not checked", Models: -1}
+	if unknown, _ := ctx.Value(unknownAPIKeyUpstreamsKey{}).(bool); !unknown {
+		probe = ProbeProviderKeyStatus(ctx, r.client, provider, r.apiKeyUpstream(provider), account.Token)
+	}
 	status.ProviderHealth = probe.State
 	if probe.Models >= 0 {
 		models := probe.Models
 		status.ProviderModels = &models
 	}
-	status.AuthChecked = probe.State != ""
+	status.AuthChecked = probe.State != "" && probe.State != "not checked"
 	status.AuthValid = probe.State == "auth ok"
 	status.QuotaStatus = probe.QuotaStatus
 	status.QuotaUsageKnown = probe.QuotaUsageKnown
@@ -2404,6 +2422,15 @@ func acquireOrderedFetchSlot(ctx context.Context, turn <-chan struct{}) bool {
 }
 
 func (r *AccountRef) usageStatusesLive(ctx context.Context) []AccountUsageStatus {
+	r.usageWindowsMu.Lock()
+	allowed := r.optionalCollectionAllowed
+	r.usageWindowsMu.Unlock()
+	if allowed != nil && !allowed() {
+		if rows, ok := r.UsageStatusSnapshot(); ok {
+			return rows
+		}
+		return r.pendingUsageStatuses()
+	}
 	storedAccounts, err := r.store.ListStored()
 	if err != nil {
 		return []AccountUsageStatus{{
@@ -2501,38 +2528,7 @@ func (r *AccountRef) usageStatusesLive(ctx context.Context) []AccountUsageStatus
 				out[i] = next
 				return
 			}
-			refreshCtx := accounts.WithCodexRefreshReason(sweepCtx, "usage-status.if-expired")
-			refreshed, didRefresh, refreshErr := r.store.RefreshStoredIfExpired(refreshCtx, r.client, stored)
-			r.noteCredResult(credential, refreshErr)
-			next := out[i]
-			next.Refreshed = didRefresh
-			if refreshErr != nil {
-				next.AuthValid = false
-				next.Error = refreshErr.Error()
-				out[i] = next
-				return
-			}
-			next.AuthValid = true
-			account, ok := refreshed.Account(refreshed.SourcePath(r.store))
-			if !ok {
-				next.Error = "account has no access token"
-				out[i] = next
-				return
-			}
-			r.replace(account)
-			details, err := accounts.FetchCodexUsageDetails(sweepCtx, r.client, account)
-			if err != nil {
-				next.Error = err.Error()
-				out[i] = next
-				return
-			}
-			next.PlanType = details.PlanType
-			next.Windows = details.Windows
-			next.Credits = details.Credits
-			next.ComplimentaryReset = details.ComplimentaryReset
-			next.UsageFresh = true
-			next.UsageFetchedAt = time.Now().UTC()
-			out[i] = next
+			out[i] = r.codexUsageStatus(sweepCtx, stored, out[i])
 		}()
 	}
 	activeClaude := r.claudeStore.ActiveProfile()
@@ -2585,7 +2581,7 @@ func (r *AccountRef) usageStatusesLive(ctx context.Context) []AccountUsageStatus
 				out[i] = next
 				return
 			}
-			account, details, didRefresh, err := r.claudeStore.RefreshCredentialDetailsIfExpired(sweepCtx, r.client, profile)
+			account, details, didRefresh, err := r.refreshClaudeCredentialDetails(sweepCtx, profile)
 			r.noteCredResult(credential, err)
 			next := out[i]
 			next.Refreshed = didRefresh
@@ -2637,6 +2633,7 @@ func (r *AccountRef) usageStatusesLive(ctx context.Context) []AccountUsageStatus
 				window.release()
 				sourceBatches[sourceIndex] = []AccountUsageStatus{{AccountStatus: AccountStatus{
 					ID:          string(source.Provider()),
+					Label:       "credential source",
 					Provider:    source.Provider(),
 					AuthMode:    accounts.AuthModeOAuth,
 					AuthChecked: true,
@@ -2656,13 +2653,14 @@ func (r *AccountRef) usageStatusesLive(ctx context.Context) []AccountUsageStatus
 			if listErr != nil {
 				batch[0] = AccountUsageStatus{AccountStatus: AccountStatus{
 					ID:          string(source.Provider()),
+					Label:       "credential source",
 					Provider:    source.Provider(),
 					AuthMode:    accounts.AuthModeOAuth,
 					AuthChecked: true,
 					Error:       listErr.Error(),
 				}}
 			}
-			usageSource, hasUsage := source.(OAuthUsageSource)
+			usageSource, _ := source.(OAuthUsageSource)
 			var accountWG sync.WaitGroup
 			for accountIndex, sourceAccount := range sourceAccounts {
 				accountIndex, sourceAccount := errorRows+accountIndex, sourceAccount
@@ -2688,55 +2686,8 @@ func (r *AccountRef) usageStatusesLive(ctx context.Context) []AccountUsageStatus
 						batch[accountIndex] = status
 						return
 					}
-					refreshed, refreshErr := source.RefreshAccount(sweepCtx, r.client, sourceAccount)
-					if refreshErr == nil && sourceAccount.Provider == accounts.ProviderQwenOAuth {
-						refreshed, refreshErr = r.publishQwenSubscriptionAccount(sweepCtx, refreshed)
-					}
-					if refreshErr != nil {
-						status.Error = refreshErr.Error()
-						batch[accountIndex] = status
-						return
-					}
-					status.AuthValid = true
-					if sourceAccount.Provider != accounts.ProviderQwenOAuth {
-						r.replace(refreshed)
-					}
-					if !hasUsage {
-						status.PlanType = "subscription"
-						batch[accountIndex] = status
-						return
-					}
-					var planType string
-					var windows []accounts.UsageWindow
-					var usageErr error
-					if identitySource, ok := usageSource.(OAuthIdentityUsageSource); ok {
-						var verifiedEmail string
-						verifiedEmail, planType, windows, usageErr = identitySource.FetchUsageIdentity(sweepCtx, r.client, refreshed)
-						if verifiedEmail != "" {
-							status.Email = verifiedEmail
-							status.AccountIdentity = verifiedEmail
-						}
-						if usageErr != nil {
-							// Identity-aware telemetry is an optional read-only probe.
-							// Credential refresh above remains the routing-health gate.
-							status.QuotaStatus = "unavailable"
-							if errors.Is(usageErr, qwensubscription.ErrQuotaLoginRequired) {
-								status.QuotaStatus = "login needed"
-							}
-						}
-					} else {
-						planType, windows, usageErr = usageSource.FetchUsage(sweepCtx, r.client, refreshed)
-					}
-					status.PlanType = planType
-					status.Windows = windows
-					status.QuotaUsageKnown = len(windows) > 0
-					status.UsageFresh = usageErr == nil
-					if status.UsageFresh {
-						status.UsageFetchedAt = time.Now().UTC()
-					}
-					if usageErr != nil && status.QuotaStatus == "" {
-						status.Error = usageErr.Error()
-					}
+
+					status = r.sourceUsageStatus(sweepCtx, r.client, source, usageSource, sourceAccount, status)
 					batch[accountIndex] = status
 				}()
 			}
@@ -2943,6 +2894,21 @@ func scoreFromUsageWindows(provider accounts.Provider, accountID string, windows
 	score := selectacct.ScoreFromLimitWindows(accountID, 0, limitWindows)
 	score.Provider = provider
 	if provider == accounts.ProviderClaude {
+		// Account-wide headroom gives unmeasured model families a routing
+		// default without creating quota evidence for admission.
+		if score.ModelScores == nil {
+			score.ModelScores = map[string]selectacct.Score{}
+		}
+		for _, feature := range []string{agentclaude.OpusFeature, agentclaude.SonnetFeature} {
+			key := selectacct.ModelKey(feature)
+			if _, measured := score.ModelScores[key]; !measured {
+				placeholder := score
+				placeholder.ModelScores = nil
+				score.ModelScores[key] = placeholder
+			}
+		}
+	}
+	if provider == accounts.ProviderClaude {
 		if extra := extraUsageFromWindows(windows); extra != nil {
 			applyExtra := func(target *selectacct.Score) {
 				target.ClaudeExtraUsageEnabled = extra.IsEnabled
@@ -2990,6 +2956,21 @@ func (r *AccountRef) replace(account accounts.Account) {
 
 func (s Server) Handler() http.Handler {
 	FreezeOpenAICompatibleProviders()
+	if s.AccountRef != nil {
+		s.AccountRef.usageWindowsMu.Lock()
+		s.AccountRef.observationConsumer = func() func([]AccountUsageStatus) {
+			var revision uint64
+			if s.SchedulerRef != nil {
+				revision = s.SchedulerRef.ScoreRevision()
+			}
+			return func(statuses []AccountUsageStatus) {
+				s.updateSchedulerFromUsageStatusesAtScoreRevision(context.Background(), statuses, revision)
+				s.reconcileClaudeAdmissionQuota()
+			}
+		}
+		s.AccountRef.optionalCollectionAllowed = func() bool { return s.Lifecycle == nil || !s.Lifecycle.Draining() }
+		s.AccountRef.usageWindowsMu.Unlock()
+	}
 	if s.AccountRef != nil {
 		s.AccountRef.configureAPIKeyUpstreams(s)
 	}
@@ -3650,8 +3631,9 @@ func (s Server) handleAccountStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	forceRefresh := r.Method == http.MethodPost
 	if s.AccountRef != nil {
+		s.accountListSnapshotContext(r.Context())
 		statuses := s.AccountRef.Statuses(r.Context(), forceRefresh)
-		if s.SchedulerRef != nil {
+		if forceRefresh && s.SchedulerRef != nil {
 			loaded, generation, credentialRevision := s.AccountRef.CredentialSnapshot()
 			s.SchedulerRef.SyncAccountCredentials(generation, credentialRevision, SchedulerAccounts(loaded))
 		}
@@ -3678,8 +3660,8 @@ func (s Server) handleUsageStatus(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	refresh := r.URL.Query().Get("refresh") == "1" && !parseBoolParam(r, "snapshot")
 	writeStatuses := func(statuses []AccountUsageStatus) {
-		s.reconcileClaudeAdmissionQuota()
 		candidates, _, err := s.accountPolicySnapshotContext(r.Context())
 		if err != nil {
 			http.Error(w, "load account policy", http.StatusInternalServerError)
@@ -3690,13 +3672,7 @@ func (s Server) handleUsageStatus(w http.ResponseWriter, r *http.Request) {
 			policies[accounts.PolicyKey{Provider: candidate.Account.Provider, AccountID: candidate.Account.ID}] = candidate.Policy
 		}
 		for i := range statuses {
-			if statuses[i].Provider == accounts.ProviderClaude && statuses[i].AuthMode == accounts.AuthModeOAuth && s.AccountRef != nil {
-				account := s.AccountRef.credentialSnapshot(accounts.ProviderClaude, statuses[i].ID)
-				if account.AuthMode == accounts.AuthModeOAuth {
-					s.AccountRef.claudeUsageScopeDeniedFor(r.Context(), account)
-					statuses[i].LimitResets = s.AccountRef.claudeLimitResetStatus(account)
-				}
-			}
+
 			if policy, found := policies[accounts.PolicyKey{Provider: statuses[i].Provider, AccountID: statuses[i].ID}]; found {
 				enabled := policy.Enabled
 				statuses[i].Enabled = &enabled
@@ -3712,37 +3688,17 @@ func (s Server) handleUsageStatus(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, statuses)
 	}
 	if s.AccountRef != nil {
-		snapshotOnly := parseBoolParam(r, "snapshot")
-		if snapshotOnly {
-			// A snapshot read stays upstream-free, but still notices an account
-			// generation published by another worker before serving cached rows.
-			s.accountListSnapshotContext(r.Context())
-		}
+		s.accountListSnapshotContext(r.Context())
 		var statuses []AccountUsageStatus
-		if snapshotOnly {
-			var cached bool
-			statuses, cached = s.AccountRef.UsageStatusSnapshot()
-			if !cached {
-				// Seed the controller once when no snapshot exists. Once seeded,
-				// status reads remain read-only and use the last-known state.
-				statuses = s.AccountRef.UsageStatuses(r.Context())
-			}
+		if refresh {
+			statuses = s.AccountRef.UsageStatusesFresh(r.Context())
 		} else {
-			scoreRevision := uint64(0)
-			if s.SchedulerRef != nil {
-				scoreRevision = s.SchedulerRef.ScoreRevision()
+			statuses, _ = s.AccountRef.UsageStatusSnapshot()
+			if statuses == nil {
+				statuses = s.AccountRef.pendingUsageStatuses()
 			}
-			if r.URL.Query().Get("refresh") == "1" {
-				statuses = s.AccountRef.UsageStatusesFresh(r.Context())
-			} else {
-				statuses = s.AccountRef.UsageStatuses(r.Context())
-			}
-			if s.SchedulerRef != nil {
-				loaded, generation, credentialRevision := s.AccountRef.CredentialSnapshot()
-				s.SchedulerRef.SyncAccountCredentials(generation, credentialRevision, SchedulerAccounts(loaded))
-			}
-			s.updateSchedulerFromUsageStatusesAtScoreRevision(r.Context(), statuses, scoreRevision)
 		}
+		statuses = s.withObservationMetadata(statuses)
 		writeStatuses(s.withCodexCapacityMarks(s.withClaudeCostTiers(s.AccountRef.withResetAdvice(withWeeklyCooked(s.withSessionActivity(s.withSessionCounts(s.withRequestTimeExhaustionWindows(s.withClaudeWebBalances(statuses)))))))))
 		return
 	}
@@ -3760,7 +3716,10 @@ func (s Server) handleUsageStatus(w http.ResponseWriter, r *http.Request) {
 			},
 		})
 	}
-	out = s.withKeyedProviderHealth(r.Context(), out)
+	if refresh {
+		out = s.withKeyedProviderHealth(r.Context(), out)
+	}
+	out = s.withObservationMetadata(out)
 	writeStatuses(s.withCodexCapacityMarks(s.withClaudeCostTiers(withWeeklyCooked(s.withSessionActivity(s.withSessionCounts(s.withRequestTimeExhaustionWindows(out)))))))
 }
 
@@ -4047,7 +4006,7 @@ func (s Server) withRequestTimeExhaustionWindows(statuses []AccountUsageStatus) 
 	out := append([]AccountUsageStatus(nil), statuses...)
 	for i := range out {
 		status := &out[i]
-		if status.AuthMode != accounts.AuthModeOAuth {
+		if status.AuthMode != accounts.AuthModeOAuth || status.Provider == accounts.ProviderKimi {
 			continue
 		}
 		until, ok := s.SchedulerRef.ExhaustedUntilFor(status.Provider, status.ID, "")
@@ -4076,6 +4035,7 @@ func (s Server) withRequestTimeExhaustionWindows(statuses []AccountUsageStatus) 
 		updated := false
 		for j := range status.Windows {
 			if status.Windows[j].Name == name {
+				status.Windows = append([]accounts.UsageWindow(nil), status.Windows...)
 				status.Windows[j] = exhausted
 				updated = true
 				break
@@ -6115,6 +6075,7 @@ func (s Server) proxyHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Token usage latency runs from here, when the request arrived.
 		requestStarted := time.Now()
+		r = withModelMetadataIntent(r)
 		if baseURLProbeRequest(r) {
 			if s.RequireSessionLease || !s.localProxyAuthorized(r) {
 				http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -6380,7 +6341,7 @@ func (s Server) proxyHandler() http.Handler {
 		// HTTP placements hand the pending debit to the existing routed-request
 		// boundary below. WebSocket connection/turn accounting has a separate
 		// lifetime and retains its current behavior.
-		if !websocket.IsWebSocketUpgrade(r) {
+		if !websocket.IsWebSocketUpgrade(r) && !modelMetadataIntent(r.Context()) {
 			selectionOptions.placementReservation = &placementReservation
 		}
 		var err error
@@ -9847,6 +9808,7 @@ type accountSelectionOptions struct {
 // sticky session, recording provisional moves until the response succeeds.
 func (s Server) accountForSessionProviderWithOptions(provider accounts.Provider, agentType, sessionID string, r *http.Request, options accountSelectionOptions) (accounts.Account, string, string, error) {
 	userEmail := session.ExtractUserEmail(r)
+	metadata := modelMetadataIntent(r.Context()) || modelMetadataRequest(r)
 	forcedAccountID := ""
 	if !options.ignoreForcedAccount {
 		var err error
@@ -9907,13 +9869,18 @@ func (s Server) accountForSessionProviderWithOptions(provider accounts.Provider,
 		enabledAccounts = s.withoutCodexSessionBans(agentType, sessionID, enabledAccounts)
 		enabledPolicies = policyCandidatesForAccounts(enabledPolicies, enabledAccounts)
 	}
-	if provider == accounts.ProviderCodex || provider == accounts.ProviderClaude || provider == accounts.ProviderKimi || provider == accounts.ProviderAntigravity {
+	if !metadata && (provider == accounts.ProviderCodex || provider == accounts.ProviderClaude || provider == accounts.ProviderKimi || provider == accounts.ProviderAntigravity) {
 		s.refreshUsageScoresForRequest(r.Context())
 	}
-	if provider == accounts.ProviderClaude {
+	if provider == accounts.ProviderClaude && !metadata {
 		s.ensureClaudeCreditKeys(enabledAccounts)
 	}
-	base := s.scheduler()
+	var base selectacct.Scheduler
+	if metadata {
+		base = s.modelMetadataScheduler(enabledAccounts)
+	} else {
+		base = s.scheduler()
+	}
 	poolModel := model
 	if provider == accounts.ProviderClaude {
 		poolModel = claudePoolModel(model)
@@ -9931,7 +9898,7 @@ func (s Server) accountForSessionProviderWithOptions(provider accounts.Provider,
 	// its whole cached prefix. The marks still rank any account picked for it.
 	stickyScheduler := scheduler
 	sizeKeptEstimate := int64(0)
-	if provider == accounts.ProviderCodex && s.SchedulerRef != nil && s.SchedulerRef.HasCapacityMarks() {
+	if !metadata && provider == accounts.ProviderCodex && s.SchedulerRef != nil && s.SchedulerRef.HasCapacityMarks() {
 		scheduler = s.withCapacityMarks(scheduler, provider, model, codexCapacitySelectionTier(r, s.MaxBodyBytes))
 		stickyScheduler = scheduler
 		if s.CodexOverloadFailover.enabled() {
@@ -10196,7 +10163,7 @@ func (s Server) accountForSessionProviderWithOptions(provider accounts.Provider,
 	if moveReason == accountMoveCapacity && previousAccountID != "" {
 		s.softMoveState.note(session.ScopedSessionKey(agentType, sessionID), time.Now())
 	}
-	if previousAccountID == "" {
+	if previousAccountID == "" && !metadata {
 		s.SchedulerRef.NotePlacement(schedulerAccountProvider(account.Provider), account.ID, placementPool(base, provider, poolModel))
 	}
 	return account, sessionID, assignment.UserEmail, nil
@@ -10630,6 +10597,9 @@ func (s Server) refreshUsageScoresIfStale(ctx context.Context) {
 // has never been scored — blocks, bounded by usageScoreRefreshTimeout, since
 // there is nothing to route on yet.
 func (s Server) refreshUsageScoresForRequest(ctx context.Context) {
+	if modelMetadataIntent(ctx) {
+		return
+	}
 	if s.CredentialBroker != nil || s.SchedulerRef == nil || !s.SchedulerRef.Stale(s.UsageScoreTTL) {
 		return
 	}
@@ -10900,8 +10870,7 @@ func (s Server) codexModelCatalogRoutingRequest(r *http.Request) (*http.Request,
 		for _, header := range []string{"X-Subrouter-Account-ID", "X-Subrouter-Account", "X-Subrouter-Model", "X-Model"} {
 			request.Header.Del(header)
 		}
-		// A preference, not a pin: an exhausted caller account or a failed
-		// refresh falls back to the pool instead of failing the catalog.
+		// Prefer the caller's catalog and fall back if its credential fails.
 		request.Header.Set("X-Subrouter-Preferred-Account-ID", account.ID)
 		return request, account.ID
 	}
@@ -11255,9 +11224,9 @@ func (s Server) retryAccount(ctx context.Context, provider accounts.Provider, ag
 		}
 		untried = append(untried, account)
 	}
-	// Stale quota scores are retryable for Codex, but explicit account
-	// exclusions are authoritative and must never be bypassed by that policy.
-	if (provider == accounts.ProviderCodex || provider == accounts.ProviderQwen) && s.SchedulerRef != nil {
+	// Inference retries honor explicit account holds. Metadata reads use
+	// credential-health exclusions independently of inference quota below.
+	if !modelMetadataIntent(ctx) && (provider == accounts.ProviderCodex || provider == accounts.ProviderQwen) && s.SchedulerRef != nil {
 		eligible := untried[:0]
 		for _, account := range untried {
 			_, allowed := s.SchedulerRef.RunIfAccountNotExplicitlyBlocked(
@@ -11275,7 +11244,12 @@ func (s Server) retryAccount(ctx context.Context, provider accounts.Provider, ag
 	if provider == accounts.ProviderCodex || provider == accounts.ProviderClaude {
 		s.refreshUsageScoresForRequest(ctx)
 	}
-	scheduler := s.scheduler()
+	var scheduler selectacct.Scheduler
+	if modelMetadataIntent(ctx) {
+		scheduler = s.modelMetadataScheduler(candidates)
+	} else {
+		scheduler = s.scheduler()
+	}
 	if s.Sessions != nil {
 		scheduler = scheduler.WithSessionCounts(SchedulerActiveSessionCounts(s.Sessions, candidates...))
 	}

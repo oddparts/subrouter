@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -85,6 +86,24 @@ func (c *supplementalProbeCounter) RoundTrip(req *http.Request) (*http.Response,
 	}
 }
 
+// Own collection claims and health persistence exactly as a stored account does.
+func claudeCollectionTestRef(t *testing.T) *AccountRef {
+	t.Helper()
+	now := time.Now()
+	ref := &AccountRef{
+		store:         accounts.CodexStore{Dir: filepath.Join(t.TempDir(), "accounts")},
+		collectionNow: func() time.Time { return now },
+	}
+	joinTestAccountRefHealthWrites(t, ref)
+	return ref
+}
+
+// Collection cadence and display-cache freshness are separate clocks.
+func advanceClaudeCollectionForTest(ref *AccountRef) {
+	now := ref.collectionClock().Add(claudeUsageCollectionInterval + time.Minute)
+	ref.collectionNow = func() time.Time { return now }
+}
+
 func expirePrimaryClaudeUsageForTest(t *testing.T, ref *AccountRef, account accounts.Account) {
 	t.Helper()
 	key := account.ID + "\x00" + string(account.Provider)
@@ -113,7 +132,7 @@ func fableUsageWindow(windows []accounts.UsageWindow) (accounts.UsageWindow, boo
 
 func TestClaudeSupplementalProbeReusedAcrossPrimaryUsageRefreshes(t *testing.T) {
 	transport := &supplementalProbeCounter{includeSupplemental: true, primaryUsed: 30}
-	ref := &AccountRef{}
+	ref := claudeCollectionTestRef(t)
 	client := &http.Client{Transport: transport}
 	account := probeAccount()
 
@@ -130,6 +149,7 @@ func TestClaudeSupplementalProbeReusedAcrossPrimaryUsageRefreshes(t *testing.T) 
 
 	// The primary usage cache expires normally, but only the primary
 	// endpoint needs a new request: supplementary evidence is still valid.
+	advanceClaudeCollectionForTest(ref)
 	expirePrimaryClaudeUsageForTest(t, ref, account)
 	transport.primaryUsed = 65
 	windows, fresh, err = ref.FetchUsageWindowsCached(context.Background(), client, account)
@@ -155,7 +175,7 @@ func TestClaudeSupplementalProbeReusedAcrossPrimaryUsageRefreshes(t *testing.T) 
 
 func TestClaudeUsageThrottleDoesNotLaunchSupplementalProbe(t *testing.T) {
 	transport := &supplementalProbeCounter{usageThrottle: true}
-	ref := &AccountRef{}
+	ref := claudeCollectionTestRef(t)
 	client := &http.Client{Transport: transport}
 	account := probeAccount()
 
@@ -170,12 +190,13 @@ func TestClaudeUsageThrottleDoesNotLaunchSupplementalProbe(t *testing.T) {
 
 func TestClaudeEmptySupplementalProbeIsNotRepeated(t *testing.T) {
 	transport := &supplementalProbeCounter{primaryUsed: 30}
-	ref := &AccountRef{}
+	ref := claudeCollectionTestRef(t)
 	client := &http.Client{Transport: transport}
 	account := probeAccount()
 	if _, _, err := ref.FetchUsageWindowsCached(context.Background(), client, account); err != nil {
 		t.Fatal(err)
 	}
+	advanceClaudeCollectionForTest(ref)
 	expirePrimaryClaudeUsageForTest(t, ref, account)
 	if _, _, err := ref.FetchUsageWindowsCached(context.Background(), client, account); err != nil {
 		t.Fatal(err)
@@ -187,7 +208,7 @@ func TestClaudeEmptySupplementalProbeIsNotRepeated(t *testing.T) {
 
 func TestClaudeSupplementalReprobesForNewTokenAndAfterReset(t *testing.T) {
 	transport := &supplementalProbeCounter{includeSupplemental: true, primaryUsed: 10}
-	ref := &AccountRef{}
+	ref := claudeCollectionTestRef(t)
 	client := &http.Client{Transport: transport}
 	account := probeAccount()
 	if _, _, err := ref.FetchUsageWindowsCached(context.Background(), client, account); err != nil {
@@ -195,6 +216,13 @@ func TestClaudeSupplementalReprobesForNewTokenAndAfterReset(t *testing.T) {
 	}
 	expirePrimaryClaudeUsageForTest(t, ref, account)
 	account.Token = "repaired-token"
+	if _, fresh, err := ref.FetchUsageWindowsCached(context.Background(), client, account); err != nil || fresh {
+		t.Fatalf("rotated token before collection deadline: fresh=%v err=%v", fresh, err)
+	}
+	if transport.usageCalls != 1 || transport.probeCalls != 1 {
+		t.Fatalf("token rotation bypassed collection deadline: usage=%d probe=%d", transport.usageCalls, transport.probeCalls)
+	}
+	advanceClaudeCollectionForTest(ref)
 	if _, _, err := ref.FetchUsageWindowsCached(context.Background(), client, account); err != nil {
 		t.Fatal(err)
 	}
@@ -214,6 +242,7 @@ func TestClaudeSupplementalReprobesForNewTokenAndAfterReset(t *testing.T) {
 	entry.windows[0].ResetAt = time.Now().Add(-time.Second)
 	ref.claudeSupplemental[cacheKey] = entry
 	ref.usageWindowsMu.Unlock()
+	advanceClaudeCollectionForTest(ref)
 	expirePrimaryClaudeUsageForTest(t, ref, account)
 	if _, _, err := ref.FetchUsageWindowsCached(context.Background(), client, account); err != nil {
 		t.Fatal(err)
@@ -225,8 +254,15 @@ func TestClaudeSupplementalReprobesForNewTokenAndAfterReset(t *testing.T) {
 	if _, _, err := ref.FetchUsageWindowsCached(context.Background(), client, account); err != nil {
 		t.Fatal(err)
 	}
+	if transport.probeCalls != 3 {
+		t.Fatalf("cache invalidation bypassed collection deadline: probes=%d", transport.probeCalls)
+	}
+	advanceClaudeCollectionForTest(ref)
+	if _, _, err := ref.FetchUsageWindowsCached(context.Background(), client, account); err != nil {
+		t.Fatal(err)
+	}
 	if transport.probeCalls != 4 {
-		t.Fatalf("explicit cache invalidation ignored: probes=%d", transport.probeCalls)
+		t.Fatalf("invalidated supplementary evidence was reused after deadline: probes=%d", transport.probeCalls)
 	}
 }
 
@@ -258,7 +294,7 @@ func TestClaudeExhaustedSupplementalWithoutResetMustReprobe(t *testing.T) {
 
 func TestClaudePrimaryModelWindowSupersedesOlderProbe(t *testing.T) {
 	transport := &supplementalProbeCounter{includeSupplemental: true, primaryUsed: 30}
-	ref := &AccountRef{}
+	ref := claudeCollectionTestRef(t)
 	client := &http.Client{Transport: transport}
 	account := probeAccount()
 	if _, _, err := ref.FetchUsageWindowsCached(context.Background(), client, account); err != nil {
@@ -268,6 +304,7 @@ func TestClaudePrimaryModelWindowSupersedesOlderProbe(t *testing.T) {
 		t.Fatalf("expected initial supplementary probe; calls=%d", transport.probeCalls)
 	}
 	// The ordinary usage endpoint starts reporting a newer Fable utilization.
+	advanceClaudeCollectionForTest(ref)
 	expirePrimaryClaudeUsageForTest(t, ref, account)
 	transport.primaryIncludesFable = true
 	transport.primaryFableUsed = 85
@@ -281,6 +318,7 @@ func TestClaudePrimaryModelWindowSupersedesOlderProbe(t *testing.T) {
 	}
 	// The next ordinary response omits the optional model window. It should
 	// reuse the latest 85%, not resurrect the older probe's 30%.
+	advanceClaudeCollectionForTest(ref)
 	expirePrimaryClaudeUsageForTest(t, ref, account)
 	transport.primaryIncludesFable = false
 	windows, _, err = ref.FetchUsageWindowsCached(context.Background(), client, account)
@@ -311,7 +349,7 @@ func TestClaudeSupplementalCacheExcludesGlobalAndExtraWindows(t *testing.T) {
 
 func TestClaudeExhaustedSupplementalSkipsProbesUntilKnownReset(t *testing.T) {
 	transport := &supplementalProbeCounter{includeSupplemental: true, primaryUsed: 30}
-	ref := &AccountRef{}
+	ref := claudeCollectionTestRef(t)
 	client := &http.Client{Transport: transport}
 	account := probeAccount()
 	if _, _, err := ref.FetchUsageWindowsCached(context.Background(), client, account); err != nil {
@@ -337,6 +375,7 @@ func TestClaudeExhaustedSupplementalSkipsProbesUntilKnownReset(t *testing.T) {
 	// None should issue another synthetic Messages request while the model
 	// window is exhausted and its authoritative reset is in the future.
 	for i := 0; i < 4; i++ {
+		advanceClaudeCollectionForTest(ref)
 		expirePrimaryClaudeUsageForTest(t, ref, account)
 		windows, _, err := ref.FetchUsageWindowsCached(context.Background(), client, account)
 		if err != nil {
@@ -357,6 +396,7 @@ func TestClaudeExhaustedSupplementalSkipsProbesUntilKnownReset(t *testing.T) {
 	cached.windows[0].ResetAt = time.Now().Add(-time.Second)
 	ref.claudeSupplemental[key] = cached
 	ref.usageWindowsMu.Unlock()
+	advanceClaudeCollectionForTest(ref)
 	expirePrimaryClaudeUsageForTest(t, ref, account)
 	if _, _, err := ref.FetchUsageWindowsCached(context.Background(), client, account); err != nil {
 		t.Fatal(err)
@@ -386,7 +426,7 @@ func TestClaudeHealthySupplementalStillExpiresAfterTTL(t *testing.T) {
 
 func TestClaudeSupplementalOlderThanPrimaryCadenceIsStale(t *testing.T) {
 	transport := &supplementalProbeCounter{includeSupplemental: true, primaryUsed: 30}
-	ref := &AccountRef{}
+	ref := claudeCollectionTestRef(t)
 	client := &http.Client{Transport: transport}
 	account := probeAccount()
 	if _, _, err := ref.FetchUsageWindowsCached(context.Background(), client, account); err != nil {
@@ -405,6 +445,7 @@ func TestClaudeSupplementalOlderThanPrimaryCadenceIsStale(t *testing.T) {
 	// The primary endpoint is refreshed, but the reusable model bucket is older
 	// than the normal primary cadence. Keep its values for display while
 	// withholding a fresh scheduler score until a new model probe observes it.
+	advanceClaudeCollectionForTest(ref)
 	expirePrimaryClaudeUsageForTest(t, ref, account)
 	_, fresh, err := ref.FetchUsageWindowsCached(context.Background(), client, account)
 	if err != nil {
@@ -413,8 +454,8 @@ func TestClaudeSupplementalOlderThanPrimaryCadenceIsStale(t *testing.T) {
 	if fresh {
 		t.Fatal("stale supplemental model evidence was reported as a fresh usage score")
 	}
-	if transport.probeCalls != 1 {
-		t.Fatalf("stale supplemental evidence triggered an immediate probe: %d", transport.probeCalls)
+	if transport.usageCalls != 2 || transport.probeCalls != 1 {
+		t.Fatalf("stale supplemental evidence changed collection: usage=%d probe=%d; want 2+1", transport.usageCalls, transport.probeCalls)
 	}
 }
 
@@ -425,7 +466,7 @@ func TestClaudeSupplementalOlderThanPrimaryCadenceIsStale(t *testing.T) {
 // usage source.
 func TestClaudeScopeDeniedUsageEndpointIsNotPolledAgain(t *testing.T) {
 	transport := &supplementalProbeCounter{usageScopeDenied: true, probePrimary: true, includeSupplemental: true}
-	ref := &AccountRef{}
+	ref := claudeCollectionTestRef(t)
 	client := &http.Client{Transport: transport}
 	account := probeAccount()
 
@@ -446,6 +487,7 @@ func TestClaudeScopeDeniedUsageEndpointIsNotPolledAgain(t *testing.T) {
 		if transport.usageCalls != 1 || transport.probeCalls != fetch {
 			t.Fatalf("fetch %d usage=%d probe=%d; want usage=1 probe=%d", fetch, transport.usageCalls, transport.probeCalls, fetch)
 		}
+		advanceClaudeCollectionForTest(ref)
 		expirePrimaryClaudeUsageForTest(t, ref, account)
 	}
 
@@ -464,7 +506,7 @@ func TestClaudeScopeDeniedUsageEndpointIsNotPolledAgain(t *testing.T) {
 // probe must run instead of waiting it out.
 func TestClaudeScopeDenialClearsUsageEndpointThrottle(t *testing.T) {
 	transport := &supplementalProbeCounter{usageThrottle: true, probePrimary: true}
-	ref := &AccountRef{}
+	ref := claudeCollectionTestRef(t)
 	client := &http.Client{Transport: transport}
 	account := probeAccount()
 
@@ -522,7 +564,8 @@ func TestClaudeSetupTokenNeverReachesUsageEndpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	transport := &supplementalProbeCounter{usageScopeDenied: true, probePrimary: true}
-	ref := &AccountRef{claudeStore: store}
+	ref := claudeCollectionTestRef(t)
+	ref.claudeStore = store
 	client := &http.Client{Transport: transport}
 	account := accounts.Account{
 		ID: name, Provider: accounts.ProviderClaude, AuthMode: accounts.AuthModeOAuth,
@@ -544,13 +587,14 @@ func TestClaudeSetupTokenNeverReachesUsageEndpoint(t *testing.T) {
 // discard its last known usage.
 func TestClaudeScopeDeniedEmptyProbeKeepsLastKnownUsage(t *testing.T) {
 	transport := &supplementalProbeCounter{usageScopeDenied: true, probePrimary: true}
-	ref := &AccountRef{}
+	ref := claudeCollectionTestRef(t)
 	client := &http.Client{Transport: transport}
 	account := probeAccount()
 
 	if _, _, err := ref.FetchUsageWindowsCached(context.Background(), client, account); err != nil {
 		t.Fatal(err)
 	}
+	advanceClaudeCollectionForTest(ref)
 	expirePrimaryClaudeUsageForTest(t, ref, account)
 	transport.probeEmpty = true
 
@@ -563,17 +607,21 @@ func TestClaudeScopeDeniedEmptyProbeKeepsLastKnownUsage(t *testing.T) {
 	}
 
 	// With nothing cached, the error must still not look like bad auth or a throttle.
-	_, _, err = (&AccountRef{}).FetchUsageWindowsCached(context.Background(), &http.Client{Transport: &supplementalProbeCounter{usageScopeDenied: true, probeEmpty: true}}, account)
+	emptyTransport := &supplementalProbeCounter{usageScopeDenied: true, probeEmpty: true}
+	unknown, unknownFresh, err := claudeCollectionTestRef(t).FetchUsageWindowsCached(context.Background(), &http.Client{Transport: emptyTransport}, account)
 	if err == nil {
-		t.Fatal("expected an error with no usage source at all")
+		t.Fatalf("expected an error with no usage source at all: windows=%+v fresh=%v usage=%d probe=%d", unknown, unknownFresh, emptyTransport.usageCalls, emptyTransport.probeCalls)
 	}
 	if authLikeUsageError(err.Error()) || usageWindowsIsThrottle(err) {
 		t.Fatalf("error %q reads as an auth failure or a throttle", err)
 	}
+	if len(unknown) != 0 || unknownFresh || emptyTransport.usageCalls != 1 || emptyTransport.probeCalls != 1 {
+		t.Fatalf("unknown quota fabricated evidence: windows=%+v fresh=%v usage=%d probe=%d", unknown, unknownFresh, emptyTransport.usageCalls, emptyTransport.probeCalls)
+	}
 }
 func TestClaudeProbePrimaryHeadersDoNotOverrideUsageEndpoint(t *testing.T) {
 	transport := &supplementalProbeCounter{includeSupplemental: true, probeRejectsPrimary: true, primaryUsed: 0}
-	ref := &AccountRef{}
+	ref := claudeCollectionTestRef(t)
 	client := &http.Client{Transport: transport}
 
 	windows, _, err := ref.FetchUsageWindowsCached(context.Background(), client, probeAccount())

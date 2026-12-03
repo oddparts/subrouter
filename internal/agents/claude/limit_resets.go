@@ -27,6 +27,9 @@ func LimitResetsFromUsage(usage *UsageResponse) *accounts.LimitResetStatus {
 		return unknown
 	}
 	out := &accounts.LimitResetStatus{Known: true, Status: "live", Eligible: raw.Eligible, Reason: raw.Reason, AtLimit: raw.AtLimit, WeeklyResetsAt: raw.WeeklyResetsAt, CooldownUntil: raw.CooldownUntil}
+	if !*raw.Eligible && (raw.Reason == "surface" || raw.Reason == "cli_version") {
+		return &accounts.LimitResetStatus{Status: "unsupported", Reason: raw.Reason}
+	}
 	for _, body := range raw.Grants {
 		var grant struct {
 			ID              string   `json:"id"`

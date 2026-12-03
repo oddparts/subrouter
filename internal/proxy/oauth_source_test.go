@@ -418,7 +418,7 @@ func TestUsageStatusesIncludesAuthOnlyOAuthSource(t *testing.T) {
 		t.Fatalf("got %d statuses, want one Grok auth-only status: %+v", len(statuses), statuses)
 	}
 	got := statuses[0]
-	if got.Provider != accounts.ProviderGrok || got.AuthMode != accounts.AuthModeOAuth || !got.AuthChecked || !got.AuthValid {
+	if got.Provider != accounts.ProviderGrok || got.AuthMode != accounts.AuthModeOAuth || got.AuthChecked || got.AuthValid || got.ProviderHealth != "stored" {
 		t.Fatalf("Grok auth status = %+v", got)
 	}
 	if got.PlanType != "subscription" || len(got.Windows) != 0 || got.UsageFresh {

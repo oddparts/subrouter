@@ -69,7 +69,7 @@ func TestStandaloneQwenStatusRecoverySerializesCredentialMutations(t *testing.T)
 				}
 				return response(200, `{"sub":"member","email":"member@example.test","member_type":"pro"}`)
 			})}
-			rows, err := (srRunner{store: codexStore, client: client}).fetchUsageRows(t.Context())
+			rows, err := (srRunner{store: codexStore, client: client}).fetchUsageRowsRefresh(t.Context())
 			if err != nil || rotations.Load() != 1 {
 				t.Fatalf("status recovery failed: rotations=%d err=%v", rotations.Load(), err)
 			}
@@ -116,7 +116,7 @@ func TestStandaloneQwenStatusPublishesOnlyRecoveryIncludingPendingGrant(t *testi
 				return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
 			})}
 			codexStore := accounts.CodexStore{Dir: filepath.Join(root, "accounts")}
-			if _, err := (srRunner{store: codexStore, client: client}).fetchUsageRows(t.Context()); err != nil {
+			if _, err := (srRunner{store: codexStore, client: client}).fetchUsageRowsRefresh(t.Context()); err != nil {
 				t.Fatal(err)
 			}
 			_, publishedErr := os.Stat(filepath.Join(codexStore.StoreDir(), ".account-generation"))

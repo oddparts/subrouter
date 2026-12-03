@@ -71,10 +71,21 @@ func classifyProviderFailure(provider accounts.Provider, mode accounts.AuthMode,
 		return observed(recoveryCredit, recoveryCredentialScope, recoveryAlternate, "http_402")
 	}
 	if provider.Family() == accounts.ProviderQwen {
-		sample := &http.Response{StatusCode: status, Header: header, Body: io.NopCloser(bytes.NewReader(body))}
-		quota, _ := responseQwenQuotaFailure(sample, provider)
-		if quota {
+		var envelope qwenErrorEnvelope
+		if responseStatusCanExhaust(status) && json.Unmarshal(qwenErrorJSON(body), &envelope) == nil && envelope.quotaFailureFor(provider) {
+			if qwenPlanProvider(provider) && envelope.modelFreeTierSpent() {
+				return observed(recoveryModel, recoveryModelScope, recoveryAlternate, "free_tier_spent")
+			}
 			return observed(recoveryQuota, recoveryAccountScope, recoveryAlternate, "provider_quota_error")
+		}
+		if status == http.StatusTooManyRequests {
+			if provider == accounts.ProviderQwenOAuth {
+				return observed(recoveryQuota, recoveryAccountScope, recoveryAlternate, "subscription_http_429")
+			}
+			return observed(recoveryThrottle, recoveryRequestScope, recoveryAlternate, "request_rate_limit")
+		}
+		if qwenPlanProvider(provider) && responseStatusCanExhaust(status) {
+			return observed(recoveryRequest, recoveryRequestScope, recoveryPass, "request_rejection")
 		}
 	}
 	if status >= 400 && status < 500 && (usageLimitCode(code) || code == "quota_exceeded" || code == "usage_not_included" || usageLimitMap(event)) || status >= 200 && status < 300 && (stringField(event, "type") == "error" || stringField(event, "type") == "response.failed") && (usageLimitCode(code) || code == "quota_exceeded" || code == "usage_not_included" || usageLimitMap(event)) {

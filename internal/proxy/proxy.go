@@ -11973,6 +11973,9 @@ func (t usageLimitRetryTransport) responseUsageLimited(response *http.Response) 
 		if qwenPlanProvider(t.provider) {
 			return response.StatusCode == http.StatusTooManyRequests, false, false, nil
 		}
+		if response.StatusCode == http.StatusTooManyRequests {
+			return true, true, false, nil
+		}
 	case accounts.ProviderDeepSeek:
 		// DeepSeek documents 402 as exhausted balance and 429 as a transient
 		// request-rate limit. Both may use an alternate key for this replay, but

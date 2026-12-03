@@ -45,9 +45,9 @@ func TestRegisteredProviderRecoveryThroughHandler(t *testing.T) {
 		accounts.ProviderFireworks:             {family: "chat-credit", path: "/fireworks/chat/completions", upstreamPath: "/inference/v1/chat/completions", owner: accounts.ProviderFireworks, modes: api},
 		accounts.ProviderOpenCodeZen:           {family: "chat-credit", path: "/opencode-zen/chat/completions", upstreamPath: "/zen/v1/chat/completions", owner: accounts.ProviderOpenCodeZen, modes: api},
 		accounts.ProviderGrok:                  {family: "chat-credit", path: "/grok/chat/completions", upstreamPath: "/v1/chat/completions", owner: accounts.ProviderGrok, modes: both},
-		accounts.ProviderQwen:                  {family: "chat-quota", path: "/qwen/chat/completions", upstreamPath: "/v1/chat/completions", owner: accounts.ProviderQwen, modes: api},
-		accounts.ProviderQwenToken:             {family: "chat-quota", path: "/qwen-token/chat/completions", upstreamPath: "/compatible-mode/v1/chat/completions", owner: accounts.ProviderQwenToken, modes: api},
-		accounts.ProviderQwenAnthropic:         {family: "messages-quota-code", path: "/qwen-anthropic/v1/messages", upstreamPath: "/apps/anthropic/v1/messages", owner: accounts.ProviderQwenToken, modes: api, anthropicVersion: true},
+		accounts.ProviderQwen:                  {family: "chat-plan-quota", path: "/qwen/chat/completions", upstreamPath: "/v1/chat/completions", owner: accounts.ProviderQwen, modes: api},
+		accounts.ProviderQwenToken:             {family: "chat-plan-quota", path: "/qwen-token/chat/completions", upstreamPath: "/compatible-mode/v1/chat/completions", owner: accounts.ProviderQwenToken, modes: api},
+		accounts.ProviderQwenAnthropic:         {family: "messages-plan-quota", path: "/qwen-anthropic/v1/messages", upstreamPath: "/apps/anthropic/v1/messages", owner: accounts.ProviderQwenToken, modes: api, anthropicVersion: true},
 		accounts.Provider("contract-declared"): {family: "chat-credit", path: "/contract-declared/v1/chat/completions", upstreamPath: "/custom/v1/chat/completions", owner: accounts.Provider("contract-declared"), modes: api},
 	}
 	chatRequest := `{"model":"fixture-model","messages":[{"role":"user","content":"Reply OK."}]}`
@@ -58,8 +58,9 @@ func TestRegisteredProviderRecoveryThroughHandler(t *testing.T) {
 		"chat-credit":         {chatRequest, chatSuccess, 429, `{"error":{"type":"insufficient_quota","code":"credit_balance_exhausted"}}`},
 		"chat-payment":        {chatRequest, chatSuccess, 402, `{"error":{"message":"Insufficient balance."}}`},
 		"chat-quota":          {chatRequest, chatSuccess, 402, `{"error":{"code":"insufficient_quota"}}`},
+		"chat-plan-quota":     {chatRequest, chatSuccess, 429, `{"error":{"code":"Throttling.AllocationQuota","message":"month allocated quota exceeded"}}`},
 		"messages-quota":      {messagesRequest, messagesSuccess, 403, `{"error":{"message":"You've reached your monthly usage limit for this billing cycle."}}`},
-		"messages-quota-code": {messagesRequest, messagesSuccess, 402, `{"error":{"code":"insufficient_quota"}}`},
+		"messages-plan-quota": {messagesRequest, messagesSuccess, 429, `{"type":"error","error":{"type":"rate_limit_error","message":"month allocated quota exceeded"}}`},
 	}
 	upstreamFields := map[accounts.Provider]string{
 		accounts.ProviderQwenOAuth: "QwenOAuthUpstream", accounts.ProviderKimi: "KimiUpstream", accounts.ProviderZAI: "ZAIUpstream", accounts.ProviderOpenRouter: "OpenRouterUpstream", accounts.ProviderDeepSeek: "DeepSeekUpstream", accounts.ProviderTogether: "TogetherUpstream", accounts.ProviderFireworks: "FireworksUpstream", accounts.ProviderOpenCodeZen: "OpenCodeZenUpstream", accounts.ProviderGrok: "GrokUpstream", accounts.ProviderQwen: "QwenUpstream", accounts.ProviderQwenToken: "QwenTokenUpstream", accounts.ProviderQwenAnthropic: "QwenAnthropicUpstream",

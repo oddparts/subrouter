@@ -188,7 +188,13 @@ func (s Server) markAccountExhaustedFromResponseBodyForAccount(account accounts.
 		if until, ok := qwenQuotaExpiry(account.Provider, body, time.Now()); ok {
 			var qwenError qwenErrorEnvelope
 			if qwenPlanProvider(account.Provider) && json.Unmarshal(qwenErrorJSON(body), &qwenError) == nil && qwenError.modelFreeTierSpent() {
-				s.SchedulerRef.MarkModelIncompatibleUntil(schedulerAccountProvider(account.Provider), account.ID, poolKey, until)
+				provider := schedulerAccountProvider(account.Provider)
+				if s.AccountRef == nil {
+					s.SchedulerRef.MarkModelIncompatibleUntil(provider, account.ID, poolKey, until)
+				} else {
+					loaded, generation, revision := s.AccountRef.CredentialSnapshot()
+					s.SchedulerRef.MarkCredentialModelExhaustedForSnapshot(provider, account.ID, account.CredentialIdentity(), poolKey, until, generation, revision, SchedulerAccounts(loaded))
+				}
 				return
 			}
 			if account.Provider == accounts.ProviderQwenOAuth && s.AccountRef != nil {

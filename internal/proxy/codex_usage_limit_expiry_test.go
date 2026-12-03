@@ -1,8 +1,12 @@
 package proxy
 
 import (
+	"net/http"
 	"testing"
 	"time"
+
+	"oddparts.dev/subrouter/internal/accounts"
+	"oddparts.dev/subrouter/selectacct"
 )
 
 func TestCodexUsageLimitExpiryUsesProviderResetOrWorkspaceReason(t *testing.T) {
@@ -82,4 +86,42 @@ func formatInt(v int64) string {
 		digits = append([]byte{'-'}, digits...)
 	}
 	return string(digits)
+}
+
+func TestQwenFreeTierHoldFollowsExactCredentialAndModel(t *testing.T) {
+	account := accounts.Account{ID: "qwen-token:fixture", Provider: accounts.ProviderQwenToken, AuthMode: accounts.AuthModeAPIKey, Token: "fixture-original"}
+	const model = "qwen4-max"
+	const sibling = "qwen3.7-plus"
+	body := []byte(`{"error":{"code":"AllocationQuota.FreeTierOnly","message":"The free tier of the model has been exhausted."}}`)
+	ref := NewAccountRef(accounts.CodexStore{Dir: t.TempDir()}, []accounts.Account{account}, nil)
+	scheduler := selectacct.NewSchedulerRef(selectacct.NewScheduler(nil))
+	server := Server{AccountRef: ref, SchedulerRef: scheduler}
+	held := func(model string) bool {
+		_, blocked := scheduler.ExplicitBlockedUntilFor(account.Provider, account.ID, model, time.Now())
+		return blocked
+	}
+	recordRefusal := func(account accounts.Account) {
+		server.markAccountExhaustedFromResponseBodyForAccount(account, model, http.StatusForbidden, nil, body)
+	}
+
+	recordRefusal(account)
+	if !held(model) || held(sibling) || held("") {
+		t.Fatal("free-tier refusal must hold only the refused model")
+	}
+	replacement := account
+	replacement.Token = "fixture-replacement"
+	ref.replace(replacement)
+	loaded, generation, revision := ref.CredentialSnapshot()
+	scheduler.SyncAccountCredentials(generation, revision, SchedulerAccounts(loaded))
+	if held(model) {
+		t.Fatal("same-label replacement inherited the old key's model hold")
+	}
+	recordRefusal(account)
+	if held(model) {
+		t.Fatal("late response under the old key created a new model hold")
+	}
+	recordRefusal(replacement)
+	if !held(model) || held(sibling) || held("") {
+		t.Fatal("replacement's own refusal must hold only the refused model")
+	}
 }

@@ -70,7 +70,7 @@ func TestKeyedProviderQuotaExhaustionIsAccountWideWithRequestModel(t *testing.T)
 		base: roundTripFunc(func(request *http.Request) (*http.Response, error) {
 			return &http.Response{StatusCode: http.StatusTooManyRequests,
 				Header: http.Header{"Content-Type": []string{"application/json"}},
-				Body:   io.NopCloser(strings.NewReader(`{"error":{"message":"quota exhausted"}}`)), Request: request}, nil
+				Body:   io.NopCloser(strings.NewReader(`{"error":{"message":"month allocated quota exceeded"}}`)), Request: request}, nil
 		}),
 		server: server, provider: accounts.ProviderQwenToken, account: accountID,
 		poolModel: "qwen3.7-plus", maxAttempts: 1,
@@ -435,7 +435,7 @@ func TestAdditionalKeyedProvidersFailOverOn429AndCommitStickyAccount(t *testing.
 			if !ok || assignment.AccountID != secondaryID {
 				t.Fatalf("sticky assignment = %+v, want %s", assignment, secondaryID)
 			}
-			wantExhausted := provider != accounts.ProviderDeepSeek
+			wantExhausted := provider != accounts.ProviderDeepSeek && provider != accounts.ProviderQwen
 			if got := server.SchedulerRef.Get().Exhausted(provider, primaryID); got != wantExhausted {
 				t.Fatalf("primary exhausted = %v, want %v", got, wantExhausted)
 			}

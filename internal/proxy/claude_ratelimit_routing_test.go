@@ -3,6 +3,7 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -2153,6 +2154,14 @@ func TestClaudeUsageWindowsSynthesizeUnusedOpusSonnetPools(t *testing.T) {
 		FiveHour:          &agentclaude.RateLimit{Utilization: floatPtr(10), ResetsAt: time.Now().Add(time.Hour).Format(time.RFC3339)},
 		SevenDay:          &agentclaude.RateLimit{Utilization: floatPtr(20), ResetsAt: time.Now().Add(5 * 24 * time.Hour).Format(time.RFC3339)},
 		SevenDayOAuthApps: &agentclaude.RateLimit{Utilization: floatPtr(100), ResetsAt: time.Now().Add(5 * 24 * time.Hour).Format(time.RFC3339)},
+	}
+	// Explicit null is provider evidence; an absent bucket remains unknown.
+	body, err := json.Marshal(usage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(body, usage); err != nil {
+		t.Fatal(err)
 	}
 	windows := claudeUsageWindows(usage)
 	score := scoreFromUsageWindows(accounts.ProviderClaude, "fresh", windows)

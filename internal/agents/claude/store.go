@@ -253,6 +253,28 @@ type UsageResponse struct {
 	SevenDayOAuthApps *RateLimit      `json:"seven_day_oauth_apps"`
 	ExtraUsage        *ExtraUsage     `json:"extra_usage"`
 	Spend             *Spend          `json:"spend"`
+	// A missing bucket is unknown. An explicit null bucket means unused.
+	nullWindows map[string]bool
+}
+
+func (u *UsageResponse) UnmarshalJSON(body []byte) error {
+	type wire UsageResponse
+	var decoded wire
+	if err := json.Unmarshal(body, &decoded); err != nil {
+		return err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(body, &fields); err != nil {
+		return err
+	}
+	*u = UsageResponse(decoded)
+	u.nullWindows = make(map[string]bool)
+	for _, name := range []string{"five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet", "seven_day_oauth_apps"} {
+		if raw, present := fields[name]; present && bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+			u.nullWindows[name] = true
+		}
+	}
+	return nil
 }
 
 // ExtraUsageInfoFromUsage maps the OAuth usage response onto the shared

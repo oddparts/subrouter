@@ -2742,51 +2742,7 @@ func ensureUsageRowSwitchable(row srUsageRow) error {
 }
 
 func claudeUsageWindows(usage *agentclaude.UsageResponse) []accounts.UsageWindow {
-	if usage == nil {
-		return nil
-	}
-	var windows []accounts.UsageWindow
-	add := func(name string, windowSeconds int64, limit *agentclaude.RateLimit) {
-		if limit == nil || limit.Utilization == nil {
-			return
-		}
-		window := accounts.UsageWindow{Name: name, UsedPercent: *limit.Utilization, LimitWindowSeconds: windowSeconds}
-		switch name {
-		case agentclaude.FableWindowName:
-			window.Feature = agentclaude.FableFeature
-		case "opus-weekly":
-			window.Feature = agentclaude.OpusFeature
-		case "sonnet-weekly":
-			window.Feature = agentclaude.SonnetFeature
-		}
-		if reset, err := time.Parse(time.RFC3339, limit.ResetsAt); err == nil {
-			window.ResetAt = reset
-			seconds := int64(time.Until(reset).Seconds())
-			if seconds < 0 {
-				seconds = 0
-			}
-			window.ResetAfterSeconds = seconds
-		}
-		windows = append(windows, window)
-	}
-	const (
-		fiveHourSeconds = int64(5 * 60 * 60)
-		sevenDaySeconds = int64(7 * 24 * 60 * 60)
-	)
-	add("5h", fiveHourSeconds, usage.FiveHour)
-	add("7d", sevenDaySeconds, usage.SevenDay)
-	add(agentclaude.FableWindowName, sevenDaySeconds, usage.SevenDayOAuthApps)
-	add("opus-weekly", sevenDaySeconds, usage.SevenDayOpus)
-	add("sonnet-weekly", sevenDaySeconds, usage.SevenDaySonnet)
-	if usage.ExtraUsage != nil {
-		extra := agentclaude.ExtraUsageInfoFromUsage(usage)
-		used := 0.0
-		if extra.Utilization != nil {
-			used = *extra.Utilization
-		}
-		windows = append(windows, accounts.UsageWindow{Name: "extra", UsedPercent: used, ExtraUsage: extra})
-	}
-	return windows
+	return agentclaude.UsageWindows(usage, time.Now())
 }
 
 func fetchClaudeUsageWindows(ctx context.Context, client *http.Client, accessToken string) ([]accounts.UsageWindow, error) {

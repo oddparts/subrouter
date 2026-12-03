@@ -100,7 +100,7 @@ func TestConfiguredProviderFailsOverAndCommitsStickyAccount(t *testing.T) {
 		case "Bearer primary-key":
 			attempts = append(attempts, "primary")
 			w.WriteHeader(http.StatusTooManyRequests)
-			_, _ = io.WriteString(w, `{"error":{"message":"quota exceeded"}}`)
+			_, _ = io.WriteString(w, `{"error":{"code":"quota_exceeded","message":"quota exceeded"}}`)
 		case "Bearer secondary-key":
 			attempts = append(attempts, "secondary")
 			_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"ok"}}]}`)

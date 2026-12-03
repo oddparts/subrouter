@@ -175,7 +175,7 @@ func TestGrokFailoverRetargetsBetweenAPIAndSubscriptionUpstreams(t *testing.T) {
 			return
 		}
 		w.WriteHeader(http.StatusTooManyRequests)
-		_, _ = io.WriteString(w, `{"error":{"message":"quota exceeded"}}`)
+		_, _ = io.WriteString(w, `{"error":{"code":"quota_exceeded","message":"quota exceeded"}}`)
 	}))
 	defer apiUpstream.Close()
 
@@ -281,8 +281,8 @@ func TestGrokFailoverRetargetsFromSubscriptionToAPIUpstream(t *testing.T) {
 	if subscriptionCalls != 1 || apiCalls != 1 {
 		t.Fatalf("upstream calls subscription=%d api=%d, want one each", subscriptionCalls, apiCalls)
 	}
-	if !schedulerRef.Get().Exhausted(accounts.ProviderGrok, "grok:a-subscription") {
-		t.Fatal("rate-limited Grok subscription was not exhausted")
+	if schedulerRef.Get().Exhausted(accounts.ProviderGrok, "grok:a-subscription") {
+		t.Fatal("a Grok request throttle held the subscription out of routing")
 	}
 	assignment, ok := store.Get("grok", "grok-subscription-first")
 	if !ok || assignment.AccountID != "grok:z-api" {

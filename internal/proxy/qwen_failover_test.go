@@ -593,9 +593,7 @@ func TestHandlerFailsOverBetweenQwenTokenPlanAccounts(t *testing.T) {
 	}
 }
 
-// Model Studio answers a provider-wide serving overload with a 429 whose body
-// is SSE-framed. It says nothing about the key's quota, so the only Token Plan
-// account must keep serving instead of turning every later request into a 503.
+// A serving-overload 429 must leave the only Token Plan key able to route.
 func TestQwenTokenServiceOverloadDoesNotExhaustTheOnlyAccount(t *testing.T) {
 	overloaded := true
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -661,6 +659,8 @@ func TestQwenTokenThrottlesKeepTheKeyAndQuotaEvidenceHoldsItOut(t *testing.T) {
 		{"rate limit exceeded", `{"error":{"type":"rate_limit_exceeded"}}`, 429, false, false},
 		{"resource exhausted", `{"error":{"code":"Throttling.ResourceExhausted"}}`, 429, false, false},
 		{"framed rate quota", "event: error\nid: 1\ndata: {\"error\":{\"code\":\"Throttling.RateQuota\"}}\n\ndata: [DONE]\n", 429, false, false},
+		{"empty throttle", "", 429, false, false},
+		{"unknown Anthropic throttle", `{"type":"error","error":{"type":"unknown_error"}}`, 429, false, true},
 		{"per-minute insufficient quota", `{"error":{"code":"insufficient_quota","message":"You exceeded your current quota, please check your plan and billing details."}}`, 429, false, false},
 		{"monthly allocated quota", `{"error":{"code":"insufficient_quota","message":"Allocated quota exceeded for this month, please wait for the next cycle."}}`, 429, true, false},
 		{"commodity not purchased", `{"error":{"code":"CommodityNotPurchased"}}`, 400, true, false},
@@ -675,7 +675,7 @@ func TestQwenTokenThrottlesKeepTheKeyAndQuotaEvidenceHoldsItOut(t *testing.T) {
 		{"coding plan week", `{"error":{"code":"insufficient_quota","message":"week allocated quota exceeded"}}`, 429, true, false},
 		{"coding plan month", `{"error":{"message":"month allocated quota exceeded"}}`, 429, true, false},
 		{"free quota spent", `{"error":{"code":"Throttling.AllocationQuota","message":"Free allocated quota exceeded."}}`, 429, true, false},
-		{"free tier only", `{"error":{"code":"AllocationQuota.FreeTierOnly","message":"The free tier of the model has been exhausted. If you wish to continue access the model on a paid basis, please disable the \"use free tier only\" mode in the management console."}}`, 403, true, false},
+		{"free tier only", `{"error":{"code":"AllocationQuota.FreeTierOnly","message":"The free tier of the model has been exhausted."}}`, 403, false, false},
 		{"anthropic rate limit", `{"type":"error","error":{"type":"rate_limit_error","message":"Requests rate limit exceeded"}}`, 429, false, true},
 		{"anthropic overloaded", `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`, 429, false, true},
 		{"anthropic weekly quota", `{"type":"error","error":{"type":"rate_limit_error","message":"week allocated quota exceeded"}}`, 429, true, true},
@@ -710,12 +710,24 @@ func TestQwenTokenThrottlesKeepTheKeyAndQuotaEvidenceHoldsItOut(t *testing.T) {
 				req = httptest.NewRequest(http.MethodPost, "/qwen-anthropic/v1/messages", strings.NewReader(`{"model":"qwen4-max","messages":[]}`))
 			}
 			req.Header.Set("X-Subrouter-Session", "qwen-throttle")
-			server.Handler().ServeHTTP(httptest.NewRecorder(), req)
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			server.Handler().ServeHTTP(rec, req)
 			if got := schedulerRef.Get().Exhausted(accounts.ProviderQwenToken, "qwen-token:only"); got != tt.exhausted {
 				t.Fatalf("exhausted = %v, want %v", got, tt.exhausted)
 			}
-			if until, held := schedulerRef.BlockedUntilFor(accounts.ProviderQwenToken, "qwen-token:only", "", time.Now()); tt.exhausted && strings.Contains(tt.body, "allocated quota") && (!held || until.Before(time.Now().Add(20*time.Minute))) {
-				t.Fatalf("plan-window quota held until %v (%v), want past the default ten minutes", until, held)
+			_, modelHeld := schedulerRef.ModelIncompatibleUntilFor(accounts.ProviderQwenToken, "qwen-token:only", "qwen4-max")
+			if modelHeld != (tt.name == "free tier only") {
+				t.Fatalf("model hold = %v, response = %d %s", modelHeld, rec.Code, rec.Body.String())
+			}
+			if modelHeld {
+				req := httptest.NewRequest(http.MethodPost, "/qwen-token/v1/chat/completions", strings.NewReader(`{"model":"qwen3.7-plus","messages":[]}`))
+				req.Header.Set("Content-Type", "application/json")
+				rec := httptest.NewRecorder()
+				server.Handler().ServeHTTP(rec, req)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("sibling model status = %d, body = %s", rec.Code, rec.Body.String())
+				}
 			}
 		})
 	}
@@ -729,7 +741,7 @@ func TestQwenAnthropicFailoverSharesExhaustionWithTokenPlan(t *testing.T) {
 		case "Bearer token-primary":
 			attempts = append(attempts, "primary")
 			w.WriteHeader(http.StatusTooManyRequests)
-			_, _ = io.WriteString(w, `{"error":{"message":"quota exceeded"}}`)
+			_, _ = io.WriteString(w, `{"error":{"message":"month allocated quota exceeded"}}`)
 		case "Bearer token-secondary":
 			attempts = append(attempts, "secondary")
 			_, _ = io.WriteString(w, `{"id":"msg_ok","content":[]}`)

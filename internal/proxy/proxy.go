@@ -9459,12 +9459,16 @@ func (s Server) captureResponseBodyForRequest(response *http.Response, clientCtx
 			if inspectCredentialFailure && credentialUnauthorizedJSON(body) {
 				s.markAccountExhaustedCredentialForAccount(account)
 			}
-			if inspectUsageLimit && ((usageLimitJSON(body) && !modelStudioProvider(provider)) || (provider.Family() == accounts.ProviderQwen && qwenQuotaFailureJSON(provider, body))) {
+			if inspectUsageLimit && ((usageLimitJSON(body) && !qwenPlanProvider(provider)) || (provider.Family() == accounts.ProviderQwen && qwenQuotaFailureJSON(provider, body))) {
 				// Use the response's headers so a header-derived reset expiry set
 				// above is recomputed identically, not overwritten with the short
 				// default TTL. A Codex body that names its own reset or a
 				// workspace-level reason decides the hold-out instead.
-				s.markAccountExhaustedFromResponseBodyForAccount(account, poolModel, response.StatusCode, response.Header, body)
+				quotaPool := poolModel
+				if qwenPlanProvider(provider) {
+					quotaPool = compatibilityModel
+				}
+				s.markAccountExhaustedFromResponseBodyForAccount(account, quotaPool, response.StatusCode, response.Header, body)
 			}
 			if inspectModelCompatibility && codexChatGPTModelUnsupportedJSON(body) {
 				if err := s.rerouteModelIncompatibilityForReconnect(responseCtx, provider, agentType, sessionID, "", accountID, compatibilityModel); err != nil && s.Logger != nil {
@@ -11946,8 +11950,8 @@ func (t usageLimitRetryTransport) responseUsageLimited(response *http.Response) 
 		if quota, err := responseQwenQuotaFailure(response, t.provider); err != nil || quota {
 			return quota, quota, false, err
 		}
-		if throttled, err := responseQwenTransientThrottle(response); err != nil || throttled {
-			return throttled, false, false, err
+		if qwenPlanProvider(t.provider) {
+			return response.StatusCode == http.StatusTooManyRequests, false, false, nil
 		}
 	case accounts.ProviderDeepSeek:
 		// DeepSeek documents 402 as exhausted balance and 429 as a transient
@@ -12940,7 +12944,11 @@ func (t usageLimitRetryTransport) RoundTrip(req *http.Request) (*http.Response, 
 			// reported as a 400 rather than a 429.
 			usageLimited, exhausted = true, true
 		} else if !modelUnsupported {
-			usageLimited, exhausted, credentialFailure, inspectErr = t.responseUsageLimited(response)
+			classifier := t
+			if t.provider != accounts.ProviderQwenAnthropic && t.provider.Family() == accounts.ProviderQwen && accountProvider.Family() == accounts.ProviderQwen {
+				classifier.provider = accountProvider
+			}
+			usageLimited, exhausted, credentialFailure, inspectErr = classifier.responseUsageLimited(response)
 			if inspectErr != nil {
 				if t.logger != nil {
 					t.logger.Warn("usage-limit response inspection failed", "agent", t.agent, "session", t.session, "account", accountID, "method", t.method, "path", t.path, "upstream", t.upstream, "error", inspectErr)
@@ -13126,9 +13134,13 @@ func (t usageLimitRetryTransport) RoundTrip(req *http.Request) (*http.Response, 
 			// window recovers. Codex responses lack these headers; their body
 			// carries resets_in_seconds or a workspace-level reason instead, so
 			// re-read the inspected prefix for the hold-out.
+			quotaPool := exhaustionPool
+			if qwenPlanProvider(accountProvider) {
+				quotaPool = t.poolModel
+			}
 			t.server.markAccountExhaustedFromResponseBodyForAccount(accounts.Account{
 				ID: accountID, Provider: accountProvider, CredentialVersion: accountCredential,
-			}, exhaustionPool, response.StatusCode, response.Header, peekResponseBodyPrefix(response))
+			}, quotaPool, response.StatusCode, response.Header, peekResponseBodyPrefix(response))
 		}
 		if claudeTransient429 && claudeTransient429Rerouted {
 			// One alternate is enough for a request-scoped throttle. Returning

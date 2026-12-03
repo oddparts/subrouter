@@ -87,19 +87,8 @@ func (p qwenErrorEnvelope) quotaFailure() bool {
 	return false
 }
 
-// modelStudioProvider is a key on Alibaba Model Studio (Coding Plan or Token
-// Plan); qwen.ai subscriptions keep their own quota codes.
-func modelStudioProvider(provider accounts.Provider) bool {
-	return provider == accounts.ProviderQwen || provider == accounts.ProviderQwenToken || provider == accounts.ProviderQwenAnthropic
-}
-
-// Model Studio also says "allocated quota exceeded" for per-minute, rate and
-// concurrency throttles; only a 5-hour, weekly or monthly window, or the free
-// quota, is spent quota.
-var (
-	modelStudioAllocatedQuota = regexp.MustCompile(`(?i)allocated quota`)
-	modelStudioQuotaWindow    = regexp.MustCompile(`(?i)\b(hour|week|month|free)\b[^.]{0,20}allocated quota|allocated quota[^.]{0,40}\b(hour|week|month)`)
-)
+// Model Studio also uses "allocated quota exceeded" for short throttles.
+var modelStudioQuotaWindow = regexp.MustCompile(`(?i)\b(hour|week|month|free)\b[^.]{0,20}allocated quota|allocated quota[^.]{0,40}\b(hour|week|month)`)
 
 func (p qwenErrorEnvelope) codes() []string {
 	return []string{strings.ToLower(p.Error.Code), strings.ToLower(p.Error.Type), strings.ToLower(p.Code)}
@@ -107,9 +96,13 @@ func (p qwenErrorEnvelope) codes() []string {
 
 func (p qwenErrorEnvelope) message() string { return p.Error.Message + " " + p.Message }
 
+func (p qwenErrorEnvelope) modelFreeTierSpent() bool {
+	return slices.Contains(p.codes(), "allocationquota.freetieronly")
+}
+
 // quotaWindow is what a Model Studio error says is spent: "hour", "week", "month" or "free".
 func (p qwenErrorEnvelope) quotaWindow() string {
-	if slices.Contains(p.codes(), "allocationquota.freetieronly") {
+	if p.modelFreeTierSpent() {
 		return "free"
 	}
 	m := modelStudioQuotaWindow.FindStringSubmatch(p.message())
@@ -120,7 +113,7 @@ func (p qwenErrorEnvelope) quotaWindow() string {
 }
 
 func (p qwenErrorEnvelope) quotaFailureFor(provider accounts.Provider) bool {
-	if !modelStudioProvider(provider) {
+	if !qwenPlanProvider(provider) {
 		return p.quotaFailure()
 	}
 	if p.Error.Quota.ResetAt > 0 || p.quotaWindow() != "" {
@@ -135,25 +128,8 @@ func (p qwenErrorEnvelope) quotaFailureFor(provider accounts.Provider) bool {
 	return false
 }
 
-// Model Studio's rate, burst, concurrency and serving-overload limits recover
-// on retry, usually within a minute; they say nothing about the key's quota.
-// The Token Plan's Anthropic endpoint may use Anthropic's error types.
-func (p qwenErrorEnvelope) transientThrottle() bool {
-	for _, code := range p.codes() {
-		switch code {
-		case "throttling", "throttling.ratequota", "limitrequests", "limit_requests", "throttling.burstrate", "limit_burst_rate",
-			"throttling.concurrency", "rate_limit_exceeded", "throttling.resourceexhausted", "throttling.serviceoverloaded",
-			"throttling.allocationquota", "insufficient_quota", "rate_limit_error", "overloaded_error":
-			return true
-		}
-	}
-	return modelStudioAllocatedQuota.MatchString(p.message())
-}
-
-// modelStudioQuotaExpiry is when to look at a spent window again. The 5-hour
-// window may have started hours ago, so recheck it every 30 minutes; the week
-// resets Monday 00:00 UTC+8; the month's renewal day is not in the body, so
-// recheck daily. A spent free quota does not come back.
+// Hour and month errors omit the next reset. Weekly quota resets Monday
+// at midnight UTC+8, and spent free quota does not renew.
 func modelStudioQuotaExpiry(window string, now time.Time) (time.Time, bool) {
 	switch window {
 	case "hour":
@@ -192,22 +168,13 @@ func responseQwenQuotaFailure(response *http.Response, provider accounts.Provide
 	return payload.quotaFailureFor(provider), err
 }
 
-// A throttle 429 may try another key but must not hold this one out.
-func responseQwenTransientThrottle(response *http.Response) (bool, error) {
-	if response == nil || response.StatusCode != http.StatusTooManyRequests {
-		return false, nil
-	}
-	payload, err := qwenErrorFromResponse(response)
-	return payload.transientThrottle(), err
-}
-
 func qwenQuotaExpiry(provider accounts.Provider, body []byte, now time.Time) (time.Time, bool) {
 	var payload qwenErrorEnvelope
 	if json.Unmarshal(qwenErrorJSON(body), &payload) != nil || !payload.quotaFailureFor(provider) {
 		return time.Time{}, false
 	}
 	if payload.Error.Quota.ResetAt <= 0 {
-		if !modelStudioProvider(provider) {
+		if !qwenPlanProvider(provider) {
 			return time.Time{}, false
 		}
 		return modelStudioQuotaExpiry(payload.quotaWindow(), now)

@@ -156,6 +156,11 @@ func (s Server) markAccountExhaustedFromResponseBodyForAccount(account accounts.
 	}
 	if account.Provider.Family() == accounts.ProviderQwen {
 		if until, ok := qwenQuotaExpiry(account.Provider, body, time.Now()); ok {
+			var qwenError qwenErrorEnvelope
+			if qwenPlanProvider(account.Provider) && json.Unmarshal(qwenErrorJSON(body), &qwenError) == nil && qwenError.modelFreeTierSpent() {
+				s.SchedulerRef.MarkModelIncompatibleUntil(schedulerAccountProvider(account.Provider), account.ID, poolKey, until)
+				return
+			}
 			if account.Provider == accounts.ProviderQwenOAuth && s.AccountRef != nil {
 				// Quota belongs to the membership, not its rotating OAuth token.
 				// Validate and mark under the snapshot lock so a late response
@@ -177,6 +182,9 @@ func (s Server) markAccountExhaustedFromResponseBodyForAccount(account accounts.
 			}
 			s.markAccountExhaustedCredentialUntilForAccount(account, until)
 			return
+		}
+		if qwenPlanProvider(account.Provider) {
+			poolKey = ""
 		}
 	}
 	if account.Provider == accounts.ProviderCodex && status != 401 && status != 403 {

@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Exercise routing failure and process interruption using local HTTP servers."""
 import fcntl
+import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import json
 from pathlib import Path
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -39,10 +41,10 @@ class SwitchTests(unittest.TestCase):
         self.route.write_text(json.dumps(self.document))
         self.route.chmod(0o640)
 
-    def server(self, callback):
+    def server(self, callback, *, with_headers=False):
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
-                status, body = callback(self.path)
+                status, body = callback(self.path, self.headers) if with_headers else callback(self.path)
                 data = json.dumps(body).encode()
                 self.send_response(status)
                 self.send_header("Content-Length", str(len(data)))
@@ -186,6 +188,31 @@ class SwitchTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "previous backend restored"):
                 self.apply()
         self.assertEqual(self.active(), self.old)
+
+    def test_drain_status_uses_file_credential_and_waits_for_accepted_work(self):
+        credential = secrets.token_urlsafe(24)
+        token_file = self.route.with_name("admin-token")
+        token_file.write_text(credential + "\n")
+        token_file.chmod(0o600)
+        status = {"retired": False, "active_proxy_requests": 0}
+
+        def result(_path, headers):
+            if not hmac.compare_digest(headers.get("Authorization", ""), "Bearer " + credential):
+                return 401, {}
+            return 200, status
+
+        backend = self.server(result, with_headers=True)
+        command = [sys.executable, str(SOURCE), "drain-status", "--backend", backend,
+                   "--admin-token-file", str(token_file), "--timeout", "0.2"]
+        for observed, expected in [({"retired": False, "active_proxy_requests": 0}, 1),
+                                   ({"retired": True, "active_proxy_requests": 1}, 1),
+                                   ({"retired": True, "active_proxy_requests": 0}, 0),
+                                   ({"active_proxy_requests": 0}, 0)]:
+            status = observed
+            invocation = subprocess.run(command, check=False, capture_output=True, text=True, timeout=3)
+            if credential in invocation.stdout + invocation.stderr:
+                self.fail("drain probe exposed the credential")
+            self.assertEqual(invocation.returncode, expected, invocation.stderr)
 
 
 if __name__ == "__main__":

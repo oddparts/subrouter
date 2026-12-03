@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import sys
 import tempfile
 import time
 import urllib.error
@@ -49,11 +50,14 @@ def replace(path, document):
         Path(temporary).unlink(missing_ok=True)
 
 
-def get(url, path, timeout):
+def get(url, path, timeout, token=None):
     # A local backend probe must not be sent through an ambient HTTP proxy.
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    request = urllib.request.Request(url.rstrip("/") + path)
+    if token:
+        request.add_unredirected_header("Authorization", "Bearer " + token)
     try:
-        with opener.open(url.rstrip("/") + path, timeout=min(2, timeout)) as response:
+        with opener.open(request, timeout=min(2, timeout)) as response:
             return json.load(response)
     except urllib.error.HTTPError as error:
         error.close()
@@ -65,7 +69,7 @@ def identity(url, timeout):
     return health["build"]["commit"], health.get("generation_started_at")
 
 
-def wait(check, timeout):
+def wait(check, timeout, interval=0.1):
     deadline, last = time.monotonic() + timeout, "unexpected response"
     while time.monotonic() < deadline:
         try:
@@ -74,7 +78,7 @@ def wait(check, timeout):
                 return result
         except (OSError, ValueError, KeyError) as error:
             last = str(error)
-        time.sleep(min(0.1, max(0, deadline - time.monotonic())))
+        time.sleep(min(interval, max(0, deadline - time.monotonic())))
     raise RuntimeError(f"verification timed out: {last}")
 
 
@@ -138,6 +142,32 @@ def switch(route, gateway, candidate, previous, expected, timeout=15):
                 "changed": changed}
 
 
+def drain_status_main(argv):
+    parser = argparse.ArgumentParser(description="Wait for a retired Subrouter worker to finish accepted requests.")
+    parser.add_argument("--backend", required=True, help="retired loopback backend URL")
+    parser.add_argument("--admin-token-file", required=True, type=Path)
+    parser.add_argument("--timeout", type=float, default=60)
+    args = parser.parse_args(argv)
+    if args.timeout <= 0:
+        parser.error("timeout must be positive")
+    try:
+        backend = backend_url(args.backend)
+        token = args.admin_token_file.read_text().strip()
+        if not token:
+            raise ValueError("empty token file")
+
+        def drained(remaining):
+            status = get(backend, "/_subrouter/drain-status", remaining, token)
+            if not isinstance(status, dict):
+                return False
+            active = status.get("active_proxy_requests")
+            return type(active) is int and active == 0 and status.get("retired", True) is True
+
+        wait(drained, args.timeout, interval=2)
+    except (OSError, RuntimeError, ValueError):
+        parser.exit(1, "retired worker drain could not be confirmed\n")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--route", required=True, help="existing JSON-formatted Traefik service file")
@@ -157,4 +187,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:2] == ["drain-status"]:
+        drain_status_main(sys.argv[2:])
+    else:
+        main()

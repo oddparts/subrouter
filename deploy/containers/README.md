@@ -57,8 +57,9 @@ The sequence is:
    This stops optional polling and closes idle Responses sockets with code
    1012. Accepted HTTP requests and Responses turns can finish.
 4. Stop and disable the previous unit through systemd after
-   `/_subrouter/drain-status` reports zero active proxy requests. A later
-   run can repeat retirement if the previous unit is still draining.
+   `switch-traefik.py drain-status --backend <previous-url> --admin-token-file <path>`
+   confirms zero active proxy requests. A later run can repeat retirement
+   if the previous unit is still draining.
 
 Keep the routers and middleware in the existing managed configuration. Give
 the release step a separate JSON-formatted `.yml` file containing the

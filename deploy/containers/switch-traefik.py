@@ -52,12 +52,17 @@ def replace(path, document):
 def get(url, path, timeout):
     # A local backend probe must not be sent through an ambient HTTP proxy.
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open(url.rstrip("/") + path, timeout=min(2, timeout)) as response:
-        return json.load(response)
+    try:
+        with opener.open(url.rstrip("/") + path, timeout=min(2, timeout)) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as error:
+        error.close()
+        raise
 
 
-def revision(url, timeout):
-    return get(url, "/_subrouter/health", timeout)["build"]["commit"]
+def identity(url, timeout):
+    health = get(url, "/_subrouter/health", timeout)
+    return health["build"]["commit"], health.get("generation_started_at")
 
 
 def wait(check, timeout):
@@ -85,34 +90,52 @@ def switch(route, gateway, candidate, previous, expected, timeout=15):
         current = server["url"]
         if current not in (previous, candidate):
             raise ValueError("route selects a third backend; refusing to overwrite it")
-        candidate_selected = current == candidate
+        changed = current != candidate
+        published = False
+
+        def ready_candidate(remaining):
+            if get(candidate, "/_subrouter/ready", remaining).get("ok"):
+                found = identity(candidate, remaining)
+                if found[0] == expected[:12]:
+                    return found
+
+        def serving_candidate(remaining):
+            found = ready_candidate(remaining)
+            return found and identity(gateway, remaining) == found
+
         try:
-            wait(lambda remaining: get(candidate, "/_subrouter/ready", remaining).get("ok")
-                 and revision(candidate, remaining) == expected[:12], timeout)
-            if not candidate_selected:
+            found = wait(ready_candidate, timeout)
+            if changed:
+                if not found[1]:
+                    try:
+                        old_revision, _ = identity(previous, timeout)
+                    except OSError:
+                        old_revision = None
+                    if old_revision == found[0]:
+                        raise ValueError("same-revision switch requires a candidate that reports its generation")
                 server["url"] = candidate
-                candidate_selected = True
+                published = True
                 replace(route, document)
-            wait(lambda remaining: revision(gateway, remaining) == expected[:12], timeout)
+            wait(serving_candidate, timeout)
         except Exception as error:
-            if candidate_selected:
+            if published:
                 # The candidate may already have accepted connections. Only
                 # restore routing here; neither process is stopped.
                 try:
                     wait(lambda remaining: get(previous, "/_subrouter/ready", remaining).get("ok"), timeout)
-                    old_revision = revision(previous, timeout)
+                    old = identity(previous, timeout)
                     latest = json.loads(route.read_text())
                     if selected(latest)["url"] not in (candidate, previous):
                         raise ValueError("route changed during verification")
                     selected(latest)["url"] = previous
                     replace(route, latest)
-                    wait(lambda remaining: revision(gateway, remaining) == old_revision, timeout)
+                    wait(lambda remaining: identity(gateway, remaining) == old, timeout)
                 except Exception as rollback:
                     raise RuntimeError(f"{error}; could not confirm rollback: {rollback}; keep both containers") from error
                 raise RuntimeError(f"{error}; previous backend restored; keep both containers") from error
             raise
         return {"active": candidate, "previous": previous, "revision": expected,
-                "changed": current != candidate}
+                "changed": changed}
 
 
 def main():

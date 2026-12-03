@@ -53,8 +53,12 @@ The sequence is:
 
 1. Start the candidate through systemd and wait for its healthy startup.
 2. Run `switch-traefik.py` with its expected source commit.
-3. After successful public verification, stop the previous unit through
-   systemd and allow its configured shutdown grace.
+3. After successful public verification, send SIGUSR1 to the previous worker.
+   This stops optional polling and closes idle Responses sockets with code
+   1012. Accepted HTTP requests and Responses turns can finish.
+4. Stop and disable the previous unit through systemd after
+   `/_subrouter/drain-status` reports zero active proxy requests. A later
+   run can repeat retirement if the previous unit is still draining.
 
 Keep the routers and middleware in the existing managed configuration. Give
 the release step a separate JSON-formatted `.yml` file containing the
@@ -69,11 +73,11 @@ explicit ports. The gateway is the client-facing service URL. No credentials
 are needed for its health and readiness probes.
 
 An interrupted switch leaves its backend choice in the route file. Repeating
-the same command verifies that choice without switching again. Failed public
-verification restores the previous backend if it is ready. A failure never
-means that the candidate is unused: retain both containers until routing has
-been reconciled, because either may hold accepted connections. The previous
-unit must remain available until promotion verification finishes.
+the same command uses that choice, including after a process restart. Public
+verification checks the candidate's source commit and process start time.
+An invocation that changes the route restores the previous backend after failed
+public verification if the previous backend is ready. Retain both containers
+until routing has been reconciled, since either may hold accepted connections.
 
 ## Verification
 

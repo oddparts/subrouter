@@ -24,12 +24,15 @@ class SwitchTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.route = Path(directory.name) / "active.yml"
         self.old_ready = self.new_ready = True
+        self.old_revision, self.new_revision = "a", "b"
+        self.new_generation = "new"
+        self.stale_gateway = False
         self.gateway_failure = False
         self.block_gateway = False
         self.gateway_entered, self.gateway_release = threading.Event(), threading.Event()
         self.addCleanup(self.gateway_release.set)
-        self.old = self.server(lambda path: self.response("a", self.old_ready, path))
-        self.new = self.server(lambda path: self.response("b", self.new_ready, path))
+        self.old = self.server(self.old_response)
+        self.new = self.server(self.new_response)
         self.gateway = self.server(self.gateway_response)
         self.document = {"http": {"services": {"subrouter": {"loadBalancer": {
             "servers": [{"url": self.old}]}}}}}
@@ -59,9 +62,15 @@ class SwitchTests(unittest.TestCase):
         self.addCleanup(server.shutdown)
         return f"http://127.0.0.1:{server.server_port}"
 
-    def response(self, identity, ready, path):
+    def response(self, identity, generation, ready, path):
         return (200 if ready or path.endswith("health") else 503,
-                {"ok": ready, "build": {"commit": identity * 12}})
+                {"ok": ready, "build": {"commit": identity * 12}, "generation_started_at": generation})
+
+    def old_response(self, path):
+        return self.response(self.old_revision, "old", self.old_ready, path)
+
+    def new_response(self, path):
+        return self.response(self.new_revision, self.new_generation, self.new_ready, path)
 
     def gateway_response(self, path):
         selected = rollout.selected(json.loads(self.route.read_text()))["url"]
@@ -71,7 +80,7 @@ class SwitchTests(unittest.TestCase):
                 self.gateway_release.wait(5)
             if self.gateway_failure:
                 return 503, {}
-        return self.response("b" if selected == self.new else "a", True, path)
+        return self.new_response(path) if selected == self.new and not self.stale_gateway else self.old_response(path)
 
     def apply(self):
         return rollout.switch(self.route, self.gateway, self.new, self.old, "b" * 40, timeout=0.25)
@@ -106,6 +115,23 @@ class SwitchTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "previous backend restored"):
             self.apply()
         self.assertEqual(self.active(), self.old)
+
+    def test_same_revision_waits_for_the_candidate_process(self):
+        self.old_revision = self.new_revision
+        self.stale_gateway = True
+        with self.assertRaisesRegex(RuntimeError, "previous backend restored"):
+            self.apply()
+        self.assertEqual(self.active(), self.old)
+
+    def test_retry_preserves_the_selected_slot_during_restart(self):
+        self.apply()
+        self.new_ready = False
+        with self.assertRaisesRegex(RuntimeError, "timed out"):
+            self.apply()
+        self.assertEqual(self.active(), self.new)
+        self.new_ready = True
+        self.new_generation = "restarted"
+        self.assertFalse(self.apply()["changed"])
 
     def test_unavailable_previous_backend_is_not_selected_for_rollback(self):
         self.gateway_failure = True

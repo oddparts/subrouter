@@ -967,6 +967,8 @@ func serve(args []string) error {
 		ClaudeOverloadRetry:           claudeOverloadRetry,
 		FableBedrockPrimary:           fableBedrockEnabled,
 		Transcripts:                   transcriptRecorder,
+
+		ClaudeCodeClassifyWithSessionModel: envTrue("SUBROUTER_CLAUDE_CODE_CLASSIFY_WITH_SESSION_MODEL"),
 	}
 	if err := server.ValidateCredentialUpstreams(); err != nil {
 		return err

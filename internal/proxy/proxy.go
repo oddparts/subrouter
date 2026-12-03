@@ -241,6 +241,8 @@ type Server struct {
 	// ClaudeOverloadRetry shapes that same-account backoff; nil uses the
 	// defaults (1s, 2s, 4s, 8s, then every 15s for up to 8m).
 	ClaudeOverloadRetry *ClaudeOverloadRetryConfig
+	// ClaudeCodeClassifyWithSessionModel opts mounted clients into session model classification.
+	ClaudeCodeClassifyWithSessionModel bool
 	// overloadHeld counts requests currently waiting out an overload on
 	// their own account, per provider.
 	overloadHeld     *overloadHeldGauge
@@ -249,6 +251,7 @@ type Server struct {
 	// (same-account retries, switches, exhaustion, marks) for traffic.
 	codexCapacityCounters *codexCapacityCounterStore
 	retryStatuses         *retryStatusRegistry
+	claudeCode            *claudeCodeState
 	// softMoveState remembers recent capacity-driven session moves. It is
 	// initialized with the request handler so copies of Server share the same
 	// bounded in-process state.
@@ -3067,6 +3070,9 @@ func (s Server) Handler() http.Handler {
 	}
 	if s.softMoveState == nil {
 		s.softMoveState = newSoftMoveState()
+	}
+	if s.claudeCode == nil {
+		s.claudeCode = newClaudeCodeState()
 	}
 	if s.admission == nil {
 		s.admission = newAdmissionControlWithLimits(s.AdmissionLimits)
@@ -6192,6 +6198,7 @@ func (s Server) proxyHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Token usage latency runs from here, when the request arrived.
 		requestStarted := time.Now()
+		r, claudeCodeMode := claudeCodeMounted(r)
 		r = withModelMetadataIntent(r)
 		if baseURLProbeRequest(r) {
 			if s.RequireSessionLease || !s.localProxyAuthorized(r) {
@@ -6226,6 +6233,18 @@ func (s Server) proxyHandler() http.Handler {
 			return
 		}
 		agentType := session.ExtractAgentType(r)
+		if claudeCodeMode {
+			var finish func()
+			var admitted bool
+			r, finish, admitted = s.beginClaudeCodeRequest(w, r)
+			if !admitted {
+				return
+			}
+			defer finish()
+			if s.serveClaudeCode(w, r) {
+				return
+			}
+		}
 		requestProvider := providerForRequest(agentType, r.URL.Path)
 		if requestProvider == accounts.ProviderCodex && strings.HasPrefix(r.URL.Path, "/v1/live/") && !codexLivePath(r.URL.Path) {
 			http.Error(w, "invalid realtime call id", http.StatusBadRequest)
@@ -6310,7 +6329,7 @@ func (s Server) proxyHandler() http.Handler {
 		}
 		r = s.withCodexFault(r)
 		routingRequest := r
-		if modelCatalogRequest && boundLease == nil {
+		if modelCatalogRequest && boundLease == nil && !modelMetadataIntent(r.Context()) {
 			var pinnedCatalogAccount string
 			routingRequest, pinnedCatalogAccount = s.codexModelCatalogRoutingRequest(r)
 			if pinnedCatalogAccount != "" {
@@ -6356,20 +6375,22 @@ func (s Server) proxyHandler() http.Handler {
 			retryPolicy, noRetry, forcedAccountSelection, boundLease != nil || s.CredentialBroker != nil,
 		)
 
-		if s.Lifecycle != nil && s.Lifecycle.Quiesced() {
-			http.Error(w, "subrouter is quiesced", http.StatusServiceUnavailable)
-			return
+		if s.claudeCodeLogical(r) == nil {
+			if s.Lifecycle != nil && s.Lifecycle.Quiesced() {
+				http.Error(w, "subrouter is quiesced", http.StatusServiceUnavailable)
+				return
+			}
+			if s.Lifecycle != nil && s.Lifecycle.Draining() && !s.allowDrainingProxyRequest(agentType, sessionID) {
+				http.Error(w, "subrouter is draining", http.StatusServiceUnavailable)
+				return
+			}
+			endProxyRequest, admitted := s.Lifecycle.TryBeginProxyRequest()
+			if !admitted {
+				http.Error(w, "subrouter is quiesced", http.StatusServiceUnavailable)
+				return
+			}
+			defer endProxyRequest()
 		}
-		if s.Lifecycle != nil && s.Lifecycle.Draining() && !s.allowDrainingProxyRequest(agentType, sessionID) {
-			http.Error(w, "subrouter is draining", http.StatusServiceUnavailable)
-			return
-		}
-		endProxyRequest, admitted := s.Lifecycle.TryBeginProxyRequest()
-		if !admitted {
-			http.Error(w, "subrouter is quiesced", http.StatusServiceUnavailable)
-			return
-		}
-		defer endProxyRequest()
 		// Claude Fable routing order: subscription pool (Max accounts) first, then
 		// AWS Bedrock, then the dedicated Anthropic API key. The fallback stages
 		// run when the pool gives up (usageLimitRetryTransport exhausts failover)
@@ -6401,7 +6422,7 @@ func (s Server) proxyHandler() http.Handler {
 		// has answered, the session is pinned so the following turns reuse the
 		// same Azure prompt cache instead of alternating providers, which would
 		// re-upload the whole conversation as a cache miss every turn.
-		azureCodexConfigured := !forcedAccountSelection && boundLease == nil && s.CredentialBroker == nil &&
+		azureCodexConfigured := claudeCodeBackendMode(r.Context()) == "" && !forcedAccountSelection && boundLease == nil && s.CredentialBroker == nil &&
 			requestProvider == accounts.ProviderCodex && s.AzureCodex.configured() &&
 			azureCodexRequest(r.Method, r.URL.Path)
 		azureCodexSessionKey := ""
@@ -6467,10 +6488,10 @@ func (s Server) proxyHandler() http.Handler {
 		}
 		var err error
 		if s.CredentialBroker != nil {
-			requiredAuthMode := accounts.AuthMode("")
+			requiredAuthMode := claudeCodeBackendMode(r.Context())
 			if platformChat {
 				requiredAuthMode = accounts.AuthModeAPIKey
-			} else if requestProvider == accounts.ProviderCodex &&
+			} else if requiredAuthMode == "" && requestProvider == accounts.ProviderCodex &&
 				(codexOAuthRequiredPath(r.URL.Path) || modelCatalogRequest) {
 				requiredAuthMode = accounts.AuthModeOAuth
 			}
@@ -6517,7 +6538,7 @@ func (s Server) proxyHandler() http.Handler {
 					routingRequest,
 					account,
 				)
-				pendingSessionCommit = pendingSessionCommit || refreshPendingSessionCommit
+				pendingSessionCommit = pendingSessionCommit || refreshPendingSessionCommit && !modelMetadataIntent(r.Context())
 				if refreshPendingSessionCommit {
 					pendingSessionMoveReason = accountMoveCredential
 				}
@@ -6531,7 +6552,7 @@ func (s Server) proxyHandler() http.Handler {
 			}
 		}
 		if err != nil {
-			if s.SchedulerRef != nil && s.CredentialBroker == nil {
+			if s.SchedulerRef != nil && s.CredentialBroker == nil && !modelMetadataIntent(r.Context()) {
 				// Turned away is still demand: the reset-credit spender
 				// reads it to tell a blocked pool nobody is using from one
 				// that is stopping work (see codexPoolLooksBlocked).
@@ -6545,7 +6566,7 @@ func (s Server) proxyHandler() http.Handler {
 			}) {
 				return
 			}
-			if !autonomousRetry && !forcedAccountSelection && azureCodexUpgradeShouldFallBack(s, boundLease, requestProvider, r) {
+			if !autonomousRetry && !forcedAccountSelection && claudeCodeBackendMode(r.Context()) == "" && azureCodexUpgradeShouldFallBack(s, boundLease, requestProvider, r) {
 				http.Error(w, "codex pool has no usable account; retry over https", http.StatusUpgradeRequired)
 				return
 			}
@@ -6575,6 +6596,10 @@ func (s Server) proxyHandler() http.Handler {
 			writeAccountSelectionUnavailable(w, err)
 			return
 		}
+		if mode := claudeCodeBackendMode(r.Context()); mode != "" && account.AuthMode != mode {
+			http.Error(w, "selected credential does not support the requested backend", http.StatusServiceUnavailable)
+			return
+		}
 		// A broker lease already carries its own short-lived credential and the
 		// account is not in the local store, so refreshing it here would strip
 		// the very token the lease provided. The non-broker branch above does
@@ -6595,7 +6620,7 @@ func (s Server) proxyHandler() http.Handler {
 			}) {
 				return
 			}
-			if !autonomousRetry && !forcedAccountSelection && azureCodexUpgradeShouldFallBack(s, boundLease, requestProvider, r) {
+			if !autonomousRetry && !forcedAccountSelection && claudeCodeBackendMode(r.Context()) == "" && azureCodexUpgradeShouldFallBack(s, boundLease, requestProvider, r) {
 				http.Error(w, "codex pool has no usable credential; retry over https", http.StatusUpgradeRequired)
 				return
 			}
@@ -11259,8 +11284,17 @@ func (s Server) accountList() []accounts.Account {
 }
 
 func (s Server) accountListContext(ctx context.Context) []accounts.Account {
-	accounts, _ := s.accountListSnapshotContext(ctx)
-	return accounts
+	items, _ := s.accountListSnapshotContext(ctx)
+	if mode := claudeCodeBackendMode(ctx); mode != "" {
+		filtered := make([]accounts.Account, 0, len(items))
+		for _, account := range items {
+			if account.AuthMode == mode {
+				filtered = append(filtered, account)
+			}
+		}
+		return filtered
+	}
+	return items
 }
 
 func (s Server) accountListSnapshot() ([]accounts.Account, uint64) {
@@ -11312,9 +11346,13 @@ func (s Server) accountPolicyCandidatesForProvider(ctx context.Context, provider
 		return nil, err
 	}
 	candidates := filterAccountPoliciesForProvider(decorated, provider)
+	mode := claudeCodeBackendMode(ctx)
 	if provider == accounts.ProviderCodex && ctx.Value(codexPlatformChatContextKey{}) == true {
+		mode = accounts.AuthModeAPIKey
+	}
+	if mode != "" {
 		candidates = slices.DeleteFunc(candidates, func(candidate accounts.AccountWithPolicy) bool {
-			return candidate.Account.AuthMode != accounts.AuthModeAPIKey
+			return candidate.Account.AuthMode != mode
 		})
 	}
 	return candidates, nil

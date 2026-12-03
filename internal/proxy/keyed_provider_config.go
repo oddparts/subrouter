@@ -48,6 +48,7 @@ var reservedProviderNames = map[string]bool{
 	"v1": true, "backend-api": true, "messages": true, "responses": true,
 	"chat": true, "completions": true, "embeddings": true,
 	"models": true, "alpha": true, "ps": true, "plugins": true,
+	"claude-code": true,
 }
 
 // ConfigureOpenAICompatibleProviders registers operator-declared providers.

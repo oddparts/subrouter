@@ -429,6 +429,9 @@ Remote server-pool launches need neither local Claude profiles nor a local
 Subrouter daemon; Claude arguments such as `--resume <session-id>` pass through
 unchanged.
 
+To use other models from Claude Code, point it at `/claude-code`. See
+[Use Subrouter models in Claude Code](docs/claude-code-models.md).
+
 Overload (Anthropic 529 or another 5xx) should be rare and brief, and it is
 API-wide, so by default Subrouter waits it out on the session's own account,
 where its prompt cache lives: it retries after 1s, 2s, 4s and 8s, then every

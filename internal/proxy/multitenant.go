@@ -204,7 +204,11 @@ func (m *MultiTenant) serveResolvedTenant(
 		http.Error(w, "tenant unavailable", http.StatusInternalServerError)
 		return
 	}
-	scoped := r.Clone(r.Context())
+	ctx := r.Context()
+	if path == claudeCodeMount || strings.HasPrefix(path, claudeCodeMount+"/") {
+		ctx = context.WithValue(ctx, claudeCodeTenantKey{}, freshCredential.Hash)
+	}
+	scoped := r.Clone(ctx)
 	scoped.URL = cloneURL(r.URL)
 	scoped.URL.Path = path
 	if path != r.URL.Path {

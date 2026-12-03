@@ -21,6 +21,7 @@ import (
 
 	"golang.org/x/term"
 	"oddparts.dev/subrouter/internal/accounts"
+	agentclaude "oddparts.dev/subrouter/internal/agents/claude"
 	"oddparts.dev/subrouter/internal/broker"
 	"oddparts.dev/subrouter/internal/proxy"
 	"oddparts.dev/subrouter/internal/tenant"
@@ -1476,7 +1477,7 @@ func (r srRunner) account(ctx context.Context, args []string) error {
 	}
 
 	switch args[0] {
-	case "disable", "enable", "priority", "ends-at", "renews-at":
+	case "disable", "enable", "priority", "ends-at", "renews-at", "rename":
 		return remotePolicyCommand()
 	case "remove", "rm":
 		server, ok, err := r.selectedAccountAdminServer()
@@ -1504,7 +1505,7 @@ func (r srRunner) accountPolicyCommand(ctx context.Context, server srServerConfi
 		return fmt.Errorf("usage: %s account remove <provider> <account-id>", r.programOrSubrouter())
 	}
 	if len(args) < 3 {
-		return fmt.Errorf("usage: %s account <enable|disable|priority|ends-at|renews-at|remove> <provider> <account-id> [value]", r.programOrSubrouter())
+		return fmt.Errorf("usage: %s account <enable|disable|priority|ends-at|renews-at|remove|rename> <provider> <account-id> [value]", r.programOrSubrouter())
 	}
 	provider := strings.TrimSpace(args[1])
 	accountID := strings.TrimSpace(args[2])
@@ -1513,6 +1514,15 @@ func (r srRunner) accountPolicyCommand(ctx context.Context, server srServerConfi
 	}
 
 	switch args[0] {
+	case "rename":
+		if len(args) != 4 || provider != "claude" || agentclaude.ValidateProfileNameAllowEmail(args[3]) != nil {
+			return fmt.Errorf("usage: %s account rename claude <account-id> <new-name>", r.programOrSubrouter())
+		}
+		if err := r.serverAccountPolicyRequest(ctx, server, http.MethodPost, provider, accountID, "rename", map[string]string{"name": args[3]}, nil); err != nil {
+			return err
+		}
+		fmt.Fprintf(r.out, "Renamed Claude account %s to %s.\n", accountID, args[3])
+		return nil
 	case "ends-at", "renews-at":
 		if len(args) != 4 {
 			return fmt.Errorf("usage: %s account %s <provider> <account-id> <RFC3339|clear>", r.programOrSubrouter(), args[0])
@@ -1583,17 +1593,17 @@ func (r srRunner) accountPolicyCommand(ctx context.Context, server srServerConfi
 
 func (r srRunner) updateServerAccountPolicy(ctx context.Context, server srServerConfig, provider, accountID string, patch any) (remoteAccountPolicy, error) {
 	var policy remoteAccountPolicy
-	if err := r.serverAccountPolicyRequest(ctx, server, http.MethodPatch, provider, accountID, patch, &policy); err != nil {
+	if err := r.serverAccountPolicyRequest(ctx, server, http.MethodPatch, provider, accountID, "", patch, &policy); err != nil {
 		return remoteAccountPolicy{}, err
 	}
 	return policy, nil
 }
 
 func (r srRunner) deleteServerAccountPolicy(ctx context.Context, server srServerConfig, provider, accountID string) error {
-	return r.serverAccountPolicyRequest(ctx, server, http.MethodDelete, provider, accountID, nil, nil)
+	return r.serverAccountPolicyRequest(ctx, server, http.MethodDelete, provider, accountID, "", nil, nil)
 }
 
-func (r srRunner) serverAccountPolicyRequest(ctx context.Context, server srServerConfig, method, provider, accountID string, body any, out any) error {
+func (r srRunner) serverAccountPolicyRequest(ctx context.Context, server srServerConfig, method, provider, accountID, operation string, body any, out any) error {
 	baseURL, err := serverControlBaseURL(server)
 	if err != nil {
 		return err
@@ -1606,6 +1616,9 @@ func (r srRunner) serverAccountPolicyRequest(ctx context.Context, server srServe
 		}
 	}
 	endpoint := baseURL + "/_subrouter/accounts/" + url.PathEscape(provider) + "/" + url.PathEscape(accountID)
+	if operation != "" {
+		endpoint += "/" + url.PathEscape(operation)
+	}
 	req, err := http.NewRequestWithContext(ctx, method, endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return redactServerRequestError(err, server)

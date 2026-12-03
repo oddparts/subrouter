@@ -3399,6 +3399,10 @@ type accountPolicyPatch struct {
 }
 
 func (s Server) handleAccountPolicy(w http.ResponseWriter, r *http.Request) {
+	if provider, id, ok := accountRenamePath(r); ok {
+		s.handleAccountRename(w, r, provider, id)
+		return
+	}
 	provider, accountID, ok := accountPolicyPath(r)
 	if !ok {
 		http.NotFound(w, r)
@@ -3501,8 +3505,12 @@ func decodeAccountPolicyPatch(r io.Reader) (accountPolicyPatch, error) {
 }
 
 func accountPolicyPath(r *http.Request) (accounts.Provider, string, bool) {
+	return accountPolicyRoute(r.URL.EscapedPath())
+}
+
+func accountPolicyRoute(path string) (accounts.Provider, string, bool) {
 	const prefix = "/_subrouter/accounts/"
-	escaped, ok := strings.CutPrefix(r.URL.EscapedPath(), prefix)
+	escaped, ok := strings.CutPrefix(path, prefix)
 	if !ok {
 		return "", "", false
 	}
@@ -3601,7 +3609,9 @@ func (s Server) removeAccountPolicyCredential(ctx context.Context, provider acco
 	}
 	removed, err := removeTenantAccountWithCleanup(ctx, s.AccountRef, owner, accountID, cleanup)
 	if err != nil {
-		return err
+		// An incomplete cleanup journal fences the old serving snapshot.
+		_, _, reloadErr := s.AccountRef.ReloadSnapshot()
+		return errors.Join(err, reloadErr)
 	}
 	if !removed {
 		return errAccountPolicyNotFound

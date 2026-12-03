@@ -285,6 +285,38 @@ func (s *Store) DeleteMatching(match func(Assignment) bool) (int, error) {
 	return deleted, nil
 }
 
+// ReassignMatching moves selected session assignments in one durable update.
+func (s *Store) ReassignMatching(match func(Assignment) bool, accountID string) (int, error) {
+	if match == nil || accountID == "" {
+		return 0, errors.New("account reassignment needs a selector and target")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	lock, err := lockSessionStore(s.path)
+	if err != nil {
+		return 0, err
+	}
+	defer lock.Close()
+	if err := s.loadLocked(); err != nil {
+		return 0, err
+	}
+	changed := 0
+	for key, assignment := range s.data {
+		if match(assignment) && assignment.AccountID != accountID {
+			assignment.AccountID = accountID
+			s.data[key] = assignment
+			changed++
+		}
+	}
+	if changed == 0 {
+		return 0, s.syncDirectory()
+	}
+	if err := s.saveLocked(); err != nil {
+		return 0, err
+	}
+	return changed, nil
+}
+
 func (s *Store) All() []Assignment {
 	s.mu.Lock()
 	defer s.mu.Unlock()

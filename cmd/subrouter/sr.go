@@ -158,6 +158,8 @@ Advanced setup:
                         Record an expected renewal date (informational)
   sr account remove <codex|claude> <account-id>
                         Remove one Codex or Claude account from the selected server
+  sr account rename claude <account-id> <new-name>
+                        Rename a subscription profile without moving its credential
   sr account import --only <label>
                         Copy one local credential for a canary
   sr account import --all

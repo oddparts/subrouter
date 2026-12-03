@@ -141,3 +141,18 @@ func TestAccountAdministrationPublishesWithoutScoringProviders(t *testing.T) {
 		}
 	}
 }
+
+func TestTenantLegacyDeleteRejectsAmbiguousProviderLabel(t *testing.T) {
+	_, ref, codex, claude, sessions := newAccountPolicyAdminServer(t)
+	w := httptest.NewRecorder()
+	handleTenantAccountDelete(&Server{AccountRef: ref, Sessions: sessions}, w, httptest.NewRequest("DELETE", "/_subrouter/accounts/shared", nil))
+	if w.Code != http.StatusConflict {
+		t.Fatalf("ambiguous legacy delete=%d: %s", w.Code, w.Body.String())
+	}
+	if _, ok, err := codex.FindStored("shared"); err != nil || !ok {
+		t.Fatal("ambiguous delete removed Codex account")
+	}
+	if _, ok := claude.FindProfile("shared"); !ok {
+		t.Fatal("ambiguous delete removed Claude account")
+	}
+}

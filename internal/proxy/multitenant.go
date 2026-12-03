@@ -502,7 +502,8 @@ func tenantScopedHandler(server Server, t tenant.Tenant) http.Handler {
 			server.handleQwenConsoleImport(w, r)
 			return
 		}
-		if _, _, qualified := accountPolicyPath(r); qualified {
+		_, _, rename := accountRenamePath(r)
+		if _, _, qualified := accountPolicyPath(r); qualified || rename {
 			server.handleAccountPolicy(w, r)
 			return
 		}
@@ -1035,7 +1036,7 @@ func handleTenantMigrationRollback(server *Server, w http.ResponseWriter, r *htt
 		http.Error(w, "rollback migration accounts", http.StatusInternalServerError)
 		return
 	}
-	if _, _, err := server.reloadAccounts(r.Context()); err != nil {
+	if _, _, err := server.reloadAccountsPassive(r.Context()); err != nil {
 		http.Error(w, "rollback migration accounts", http.StatusInternalServerError)
 		return
 	}
@@ -1346,13 +1347,23 @@ func handleTenantAccountDelete(server *Server, w http.ResponseWriter, r *http.Re
 		return
 	}
 	matches := 0
+	var matched accounts.Account
 	for _, account := range loaded {
 		if account.ID == id {
 			matches++
+			matched = account
 		}
 	}
 	if matches > 1 {
 		http.Error(w, "account is ambiguous; use the provider-qualified path", http.StatusConflict)
+		return
+	}
+	if matches == 1 && (accountProviderFor(matched.Provider) == accounts.ProviderCodex || accountProviderFor(matched.Provider) == accounts.ProviderClaude) {
+		if err := server.removeAccountPolicyCredential(r.Context(), accountProviderFor(matched.Provider), id); err != nil {
+			http.Error(w, "remove account", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, map[string]bool{"ok": true})
 		return
 	}
 	removed, removeErr := removeTenantAccounts(r.Context(), server.AccountRef, id)

@@ -912,6 +912,21 @@ func (a *admissionControl) pausedUntil(key admissionKey, now time.Time) time.Tim
 	return time.Time{}
 }
 
+func (a *admissionControl) accountPausedUntil(provider accounts.Provider, accountID string, now time.Time) time.Time {
+	if a == nil {
+		return time.Time{}
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var until time.Time
+	for key, bucket := range a.buckets {
+		if key.provider == provider && key.account == accountID && bucket.pausedTil.After(now) && bucket.pausedTil.After(until) {
+			until = bucket.pausedTil
+		}
+	}
+	return until
+}
+
 func (a *admissionControl) paused(key admissionKey, now time.Time) bool {
 	if a == nil || key.account == "" {
 		return false

@@ -29,6 +29,7 @@ const (
 	accountRollbackTargetClaudeDelete = "claude-profile-delete"
 	accountRollbackTargetTenantDelete = "tenant-account-delete"
 	accountRollbackTargetPolicyDelete = "account-policy-delete"
+	accountRollbackTargetClaudeRename = "claude-profile-rename"
 	accountRollbackPrepared           = "prepared"
 	accountRollbackClaudeRemoved      = "claude-removed"
 	accountRollbackRemoved            = "removed"
@@ -41,27 +42,29 @@ const (
 var errAccountRollbackIncomplete = errors.New("account credential rollback is incomplete")
 
 type accountRollbackJournal struct {
-	Version              int    `json:"version"`
-	Target               string `json:"target"`
-	TargetID             string `json:"target_id,omitempty"`
-	TargetStoreDir       string `json:"target_store_dir,omitempty"`
-	TargetInstanceDir    string `json:"target_instance_dir,omitempty"`
-	PreconditionVersion  string `json:"precondition_version,omitempty"`
-	CredentialVersion    string `json:"credential_version,omitempty"`
-	StoredTargetID       string `json:"stored_target_id,omitempty"`
-	StoredStoreDir       string `json:"stored_store_dir,omitempty"`
-	StoredProvider       string `json:"stored_provider,omitempty"`
-	StoredVersion        string `json:"stored_version,omitempty"`
-	QwenConsoleRoot      string `json:"qwen_console_root,omitempty"`
-	QwenConsoleFound     bool   `json:"qwen_console_found,omitempty"`
-	QwenConsoleVersion   string `json:"qwen_console_version,omitempty"`
-	Progress             string `json:"progress"`
-	CompletionGeneration string `json:"completion_generation,omitempty"`
-	PolicyProvider       string `json:"policy_provider,omitempty"`
-	PolicyAccountID      string `json:"policy_account_id,omitempty"`
-	PolicyStorePath      string `json:"policy_store_path,omitempty"`
-	SessionStorePath     string `json:"session_store_path,omitempty"`
-	CredentialBackend    string `json:"credential_backend,omitempty"`
+	Version              int                     `json:"version"`
+	Target               string                  `json:"target"`
+	TargetID             string                  `json:"target_id,omitempty"`
+	TargetStoreDir       string                  `json:"target_store_dir,omitempty"`
+	TargetInstanceDir    string                  `json:"target_instance_dir,omitempty"`
+	PreconditionVersion  string                  `json:"precondition_version,omitempty"`
+	CredentialVersion    string                  `json:"credential_version,omitempty"`
+	StoredTargetID       string                  `json:"stored_target_id,omitempty"`
+	StoredStoreDir       string                  `json:"stored_store_dir,omitempty"`
+	StoredProvider       string                  `json:"stored_provider,omitempty"`
+	StoredVersion        string                  `json:"stored_version,omitempty"`
+	QwenConsoleRoot      string                  `json:"qwen_console_root,omitempty"`
+	QwenConsoleFound     bool                    `json:"qwen_console_found,omitempty"`
+	QwenConsoleVersion   string                  `json:"qwen_console_version,omitempty"`
+	Progress             string                  `json:"progress"`
+	CompletionGeneration string                  `json:"completion_generation,omitempty"`
+	PolicyProvider       string                  `json:"policy_provider,omitempty"`
+	PolicyAccountID      string                  `json:"policy_account_id,omitempty"`
+	PolicyStorePath      string                  `json:"policy_store_path,omitempty"`
+	SessionStorePath     string                  `json:"session_store_path,omitempty"`
+	CredentialBackend    string                  `json:"credential_backend,omitempty"`
+	RenameTo             string                  `json:"rename_to,omitempty"`
+	RenamePolicy         *accounts.AccountPolicy `json:"rename_policy,omitempty"`
 }
 
 type accountPolicyDeletionCleanup struct {
@@ -357,6 +360,11 @@ func readAccountRollbackJournal(storeDir string) (accountRollbackJournal, bool, 
 		return journal, true, fmt.Errorf("account rollback journal version %d is unsupported", journal.Version)
 	}
 	switch journal.Target {
+	case accountRollbackTargetClaudeRename:
+		if err := validateAccountRenameJournal(journal); err != nil {
+			return journal, true, err
+		}
+		return journal, true, nil
 	case accountRollbackTargetGeneric:
 		if journal.TargetID != "" || journal.TargetStoreDir != "" || journal.TargetInstanceDir != "" || journal.PreconditionVersion != "" || journal.CredentialVersion != "" || journal.StoredTargetID != "" || journal.StoredStoreDir != "" || journal.StoredProvider != "" || journal.StoredVersion != "" || journal.QwenConsoleRoot != "" || journal.QwenConsoleFound || journal.QwenConsoleVersion != "" {
 			return journal, true, errors.New("generic account rollback journal unexpectedly names a target")
@@ -490,6 +498,9 @@ func reconcileCompletedAccountRollback(ctx context.Context, accountStore account
 	}
 	if journal.Target == accountRollbackTargetPolicyDelete {
 		return reconcileAccountPolicyDelete(ctx, storeDir, journal, publishGeneration)
+	}
+	if journal.Target == accountRollbackTargetClaudeRename {
+		return reconcileClaudeAccountRename(ctx, storeDir, journal, publishGeneration)
 	}
 	switch journal.Progress {
 	case accountRollbackPrepared:

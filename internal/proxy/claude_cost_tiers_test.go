@@ -183,14 +183,14 @@ func TestClaudeSpentCreditConcurrentCallersSkipHeldKey(t *testing.T) {
 	}
 	server.markClaudeCreditExhausted("claude:spent")
 	var spentHits, fundedHits atomic.Int32
-	stub := &stubRoundTripper{responses: func(req *http.Request) *http.Response {
+	stub := roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		if req.Header.Get("X-Api-Key") == "tok-spent" {
 			spentHits.Add(1)
 		} else {
 			fundedHits.Add(1)
 		}
-		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"id":"ok"}`))}
-	}}
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"id":"ok"}`))}, nil
+	})
 	const callers = 8
 	var wg sync.WaitGroup
 	errs := make(chan error, callers)

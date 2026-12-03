@@ -176,6 +176,73 @@ func TestLogicalRecoveryBudgetBoundsHandlerReentry(t *testing.T) {
 	}
 }
 
+func TestLogicalRecoveryKeepsLastProviderRefusalAtSendLimit(t *testing.T) {
+	const refusal = `{"error":{"code":"rate_limit_exceeded"}}`
+	calls := 0
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if calls == 1 {
+			io.WriteString(w, `{"id":"ok","status":"completed","output":[]}`)
+			return
+		}
+		w.Header().Set("X-Request-ID", "req_last_rate_limit")
+		w.WriteHeader(http.StatusTooManyRequests)
+		io.WriteString(w, refusal)
+	}))
+	defer up.Close()
+	server := Server{
+		Accounts: []accounts.Account{
+			{ID: "apikey:a", Provider: accounts.ProviderCodex, AuthMode: accounts.AuthModeAPIKey, Token: "a"},
+			{ID: "apikey:b", Provider: accounts.ProviderCodex, AuthMode: accounts.AuthModeAPIKey, Token: "b"},
+		},
+		Sessions: newSessionStore(t), SchedulerRef: selectacct.NewSchedulerRef(selectacct.NewScheduler(nil)),
+		APIUpstream: mustParseURL(t, up.URL), MaxBodyBytes: 4096,
+	}
+	shared := withRecoveryBudget(t.Context(), 2)
+	send := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", "/v1/responses", strings.NewReader(`{"model":"gpt-test","input":"Reply OK."}`)).WithContext(shared)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		server.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+	if rec := send(); rec.Code != http.StatusOK {
+		t.Fatalf("first response = %d %s", rec.Code, rec.Body)
+	}
+	rec := send()
+	if calls != 2 || rec.Code != http.StatusTooManyRequests || rec.Body.String() != refusal || rec.Header().Get("X-Request-ID") != "req_last_rate_limit" {
+		t.Fatalf("upstream calls = %d, final response = %d %v %s", calls, rec.Code, rec.Header(), rec.Body)
+	}
+}
+
+func TestLogicalRecoveryBudgetCountsDirectProviderSends(t *testing.T) {
+	for _, name := range []string{"azure", "fable"} {
+		t.Run(name, func(t *testing.T) {
+			body := []byte(`{"model":"fable","messages":[]}`)
+			calls := 0
+			transport := roundTripFunc(func(*http.Request) (*http.Response, error) {
+				calls++
+				return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Header: make(http.Header)}, nil
+			})
+			server := Server{Transport: transport, ClaudeFableAPIKey: "test-key", ClaudeUpstream: mustParseURL(t, "https://example.test")}
+			ctx := withRecoveryBudget(t.Context(), 1)
+			send := func() (*http.Response, error) {
+				req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(string(body))).WithContext(ctx)
+				if name == "azure" {
+					return server.azureCodexRoundTrip(ctx, transport, req, body, "fixture")
+				}
+				return server.claudeFableAPIKeyResponse(req, body)
+			}
+			if res, err := send(); err != nil || res.StatusCode != http.StatusOK {
+				t.Fatalf("first send = %v, %v", res, err)
+			}
+			if _, err := send(); err != errRecoveryBudgetExhausted || calls != 1 {
+				t.Fatalf("spent budget: err=%v calls=%d", err, calls)
+			}
+		})
+	}
+}
+
 func TestProviderFailureEvidenceSeparatesThrottleAndCredit(t *testing.T) {
 	for _, tc := range []struct {
 		name, body string

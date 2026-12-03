@@ -7,9 +7,8 @@ import (
 	"oddparts.dev/subrouter/internal/accounts"
 )
 
-// UsageWindows normalizes provider observations for routing and display.
-// Missing or invalid measurements stay unknown. Only explicitly null buckets
-// use Anthropic's unused-window semantics, independently of scheduler defaults.
+// UsageWindows keeps missing and invalid measurements unknown.
+// An explicit null marks an unused Anthropic quota window.
 func UsageWindows(usage *UsageResponse, now time.Time) []accounts.UsageWindow {
 	if usage == nil {
 		return nil

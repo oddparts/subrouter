@@ -6724,7 +6724,7 @@ func (s Server) proxyHandler() http.Handler {
 			if layers.codexOutcome {
 				transport = codexCapacityOutcomeTransport{base: transport, attempt: attempt}
 			}
-		} else if s.CredentialBroker == nil {
+		} else if s.CredentialBroker == nil || recoveryState(proxyRequest.Context()) != nil {
 			// Non-replayable requests bypass the retry stack, so give their
 			// single physical attempt the same response-lifetime accounting.
 			transport = inflightAttemptTransport{
@@ -13056,6 +13056,9 @@ func (t usageLimitRetryTransport) RoundTrip(req *http.Request) (*http.Response, 
 			t.server.markAccountExhaustedFromResponseBodyForAccount(accounts.Account{
 				ID: accountID, Provider: accountProvider, CredentialVersion: accountCredential,
 			}, quotaPool, response.StatusCode, response.Header, peekResponseBodyPrefix(response))
+		}
+		if !recoveryBudgetAvailable(req.Context()) {
+			return response, nil
 		}
 		if claudeTransient429 && claudeTransient429Rerouted {
 			// One alternate is enough for a request-scoped throttle. Returning

@@ -535,7 +535,7 @@ func (s Server) signAndForwardBedrockFrom(ctx context.Context, attempts []bedroc
 		// TPM) or a Bedrock-side 5xx (e.g. 503 "Bedrock is unable to process
 		// your request"): both are specific to this source's account/endpoint
 		// and another source may serve the request fine.
-		if (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500) && i+1 < len(attempts) {
+		if (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500) && i+1 < len(attempts) && recoveryBudgetAvailable(ctx) {
 			if s.Logger != nil {
 				s.Logger.Warn("bedrock source unusable, retrying next source", "bedrock_source", attempt.Source.Name, "region", attempt.Region, "path", upstreamPath, "status", resp.StatusCode)
 			}
@@ -584,6 +584,9 @@ func (s Server) signAndForwardBedrockWithSource(ctx context.Context, source Bedr
 	}
 	if transport == nil {
 		transport = http.DefaultTransport
+	}
+	if err := beginRecoverySend(outReq); err != nil {
+		return nil, err
 	}
 	return transport.RoundTrip(outReq)
 }

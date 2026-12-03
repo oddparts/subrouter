@@ -135,7 +135,7 @@ func (s Server) claudeFableFallbackResponse(r *http.Request, body []byte) (*http
 	if s.Bedrock != nil && s.Bedrock.configured() {
 		resp, err := s.claudeFableBedrockResponse(r.Context(), body)
 		if err == nil {
-			if !claudeFableBedrockUnusable(resp.StatusCode) || s.ClaudeFableAPIKey == "" {
+			if !claudeFableBedrockUnusable(resp.StatusCode) || s.ClaudeFableAPIKey == "" || !recoveryBudgetAvailable(r.Context()) {
 				return resp, true
 			}
 			if s.Logger != nil {
@@ -226,6 +226,9 @@ func (s Server) claudeFableAPIKeyResponse(r *http.Request, body []byte) (*http.R
 	transport := s.Transport
 	if transport == nil {
 		transport = http.DefaultTransport
+	}
+	if err := beginRecoverySend(outReq); err != nil {
+		return nil, err
 	}
 	return transport.RoundTrip(outReq)
 }

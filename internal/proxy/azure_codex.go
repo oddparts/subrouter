@@ -195,6 +195,7 @@ type attemptBudget struct {
 	// whole pool, while transport and overload retries keep the request-wide
 	// bounded budget above.
 	quotaRemaining atomic.Int64
+	sendRemaining  *atomic.Int64
 	// quotaPerPass is restored only after the outer autonomous loop starts
 	// another pass. A reset wake must get the full, bounded pool allowance.
 	quotaPerPass int64
@@ -230,6 +231,9 @@ func (b *attemptBudget) consume() bool {
 	if b == nil {
 		return true
 	}
+	if b.sendRemaining != nil && b.sendRemaining.Load() <= 0 {
+		return false
+	}
 	for {
 		remaining := b.remaining.Load()
 		if remaining <= 0 {
@@ -244,6 +248,9 @@ func (b *attemptBudget) consume() bool {
 func (b *attemptBudget) consumeQuota() bool {
 	if b == nil {
 		return true
+	}
+	if b.sendRemaining != nil && b.sendRemaining.Load() <= 0 {
+		return false
 	}
 	for {
 		remaining := b.quotaRemaining.Load()
@@ -655,7 +662,7 @@ func (s Server) azureCodexResponse(
 	preferred int,
 	reason string,
 ) (*http.Response, int, bool) {
-	if !s.AzureCodex.configured() {
+	if !s.AzureCodex.configured() || !recoveryBudgetAvailable(req.Context()) {
 		return nil, 0, false
 	}
 	path, ok := azureCodexPath(req.URL.Path)
@@ -783,7 +790,7 @@ func (s Server) azureCodexEndpointResponse(
 		outReq.ContentLength = int64(len(encoded))
 
 		response, err := s.azureCodexRoundTrip(req.Context(), transport, outReq, encoded, endpoint.Name)
-		if err != nil || response.StatusCode != http.StatusBadRequest || attempt >= azureCodexUnknownParamRetries {
+		if err != nil || response.StatusCode != http.StatusBadRequest || attempt >= azureCodexUnknownParamRetries || !recoveryBudgetAvailable(req.Context()) {
 			return response, err
 		}
 		// Azure names the field it does not know. Drop that one field and send
@@ -858,11 +865,14 @@ func (s Server) azureCodexRoundTrip(
 			retryReq.ContentLength = int64(len(body))
 			req = retryReq
 		}
+		if err := beginRecoverySend(req); err != nil {
+			return nil, err
+		}
 		response, err := transport.RoundTrip(req)
 		if err == nil {
 			return response, nil
 		}
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || !recoveryBudgetAvailable(ctx) {
 			return nil, err
 		}
 		lastErr = err

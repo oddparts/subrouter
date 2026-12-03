@@ -170,6 +170,7 @@ func withRecoveryBudget(ctx context.Context, maxAttempts int) context.Context {
 	}
 	state := &logicalRecovery{budget: newAttemptBudgetWithQuota(maxAttempts-1, maxAttempts-1)}
 	state.remaining.Store(int64(maxAttempts))
+	state.budget.sendRemaining = &state.remaining
 	return context.WithValue(ctx, recoveryContextKey{}, state)
 }
 func recoveryState(ctx context.Context) *logicalRecovery {
@@ -263,6 +264,16 @@ func consumeRecoverySend(ctx context.Context) bool {
 	}
 }
 
+func beginRecoverySend(req *http.Request) error {
+	if req.Method != http.MethodPost || consumeRecoverySend(req.Context()) {
+		return nil
+	}
+	if req.Body != nil {
+		_ = req.Body.Close()
+	}
+	return errRecoveryBudgetExhausted
+}
+
 // recoveryPhysicalTransport is below admission and every retry layer. A native
 // adapter may re-enter the handler, but no re-entry can create another send budget.
 type recoveryPhysicalTransport struct {
@@ -275,12 +286,8 @@ func (t recoveryPhysicalTransport) RoundTrip(req *http.Request) (*http.Response,
 	if req.Method != http.MethodPost {
 		return t.base.RoundTrip(req)
 	}
-	if !consumeRecoverySend(req.Context()) {
-		if req.Body != nil {
-			_ = req.Body.Close()
-		}
-		noteRecoveryOutcome(req.Context(), recoveryDecision{Kind: recoveryUnknown, Scope: recoveryRequestScope, Action: recoveryPass, Evidence: "attempt_budget_exhausted"})
-		return nil, errRecoveryBudgetExhausted
+	if err := beginRecoverySend(req); err != nil {
+		return nil, err
 	}
 	response, err := t.base.RoundTrip(req)
 	if recoveryState(req.Context()) == nil {

@@ -6329,7 +6329,8 @@ func (s Server) proxyHandler() http.Handler {
 		}
 		r = s.withCodexFault(r)
 		routingRequest := r
-		if modelCatalogRequest && boundLease == nil && !modelMetadataIntent(r.Context()) {
+		nativeMetadata := modelMetadataIntent(r.Context()) && s.claudeCodeLogical(r) != nil
+		if modelCatalogRequest && boundLease == nil && !nativeMetadata {
 			var pinnedCatalogAccount string
 			routingRequest, pinnedCatalogAccount = s.codexModelCatalogRoutingRequest(r)
 			if pinnedCatalogAccount != "" {
@@ -6538,7 +6539,7 @@ func (s Server) proxyHandler() http.Handler {
 					routingRequest,
 					account,
 				)
-				pendingSessionCommit = pendingSessionCommit || refreshPendingSessionCommit && !modelMetadataIntent(r.Context())
+				pendingSessionCommit = pendingSessionCommit || refreshPendingSessionCommit && !nativeMetadata
 				if refreshPendingSessionCommit {
 					pendingSessionMoveReason = accountMoveCredential
 				}

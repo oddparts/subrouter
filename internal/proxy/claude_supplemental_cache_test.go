@@ -347,7 +347,7 @@ func TestClaudeSupplementalCacheExcludesGlobalAndExtraWindows(t *testing.T) {
 	}
 }
 
-func TestClaudeExhaustedSupplementalSkipsProbesUntilKnownReset(t *testing.T) {
+func TestClaudeExhaustedSupplementalRechecksForEarlyReset(t *testing.T) {
 	transport := &supplementalProbeCounter{includeSupplemental: true, primaryUsed: 30}
 	ref := claudeCollectionTestRef(t)
 	client := &http.Client{Transport: transport}
@@ -367,13 +367,10 @@ func TestClaudeExhaustedSupplementalSkipsProbesUntilKnownReset(t *testing.T) {
 	}
 	cached.windows[0].UsedPercent = 100
 	cached.windows[0].ResetAt = time.Now().Add(2 * time.Hour)
-	cached.at = time.Now().Add(-claudeSupplementalProbeTTL - time.Minute)
+	cached.at = time.Now()
 	ref.claudeSupplemental[key] = cached
 	ref.usageWindowsMu.Unlock()
 
-	// Simulate repeated ordinary status refreshes beyond the original 10m TTL.
-	// None should issue another synthetic Messages request while the model
-	// window is exhausted and its authoritative reset is in the future.
 	for i := 0; i < 4; i++ {
 		advanceClaudeCollectionForTest(ref)
 		expirePrimaryClaudeUsageForTest(t, ref, account)
@@ -393,16 +390,18 @@ func TestClaudeExhaustedSupplementalSkipsProbesUntilKnownReset(t *testing.T) {
 
 	ref.usageWindowsMu.Lock()
 	cached = ref.claudeSupplemental[key]
-	cached.windows[0].ResetAt = time.Now().Add(-time.Second)
+	cached.at = time.Now().Add(-90 * time.Second)
 	ref.claudeSupplemental[key] = cached
 	ref.usageWindowsMu.Unlock()
 	advanceClaudeCollectionForTest(ref)
 	expirePrimaryClaudeUsageForTest(t, ref, account)
-	if _, _, err := ref.FetchUsageWindowsCached(context.Background(), client, account); err != nil {
+	windows, fresh, err := ref.FetchUsageWindowsCached(context.Background(), client, account)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if transport.probeCalls != 2 {
-		t.Fatalf("model bucket reset did not trigger one new verification: probes=%d", transport.probeCalls)
+	window, ok := fableUsageWindow(windows)
+	if !fresh || !ok || window.UsedPercent >= 100 || transport.probeCalls != 2 {
+		t.Fatalf("early model reset stayed hidden: windows=%+v fresh=%t probes=%d", windows, fresh, transport.probeCalls)
 	}
 }
 

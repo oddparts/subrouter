@@ -218,11 +218,11 @@ func TestKnownExhaustionStillProbesForEarlyReset(t *testing.T) {
 	}
 
 	ref.usageWindowsMu.Lock()
-	ref.earlyResetProbeAt[usageWindowsCredentialKey(account)] = time.Now().Add(-earlyResetProbeInterval - time.Second)
+	ref.earlyResetProbeAt[usageWindowsCredentialKey(account)] = time.Now().Add(-90 * time.Second)
 	ref.usageWindowsMu.Unlock()
 	scores, fetched := server.scoreAccounts(context.Background(), []accounts.Account{account})
 	if fetched != 1 || transport.count(account.Token) == 0 {
-		t.Fatalf("fetched=%d upstream=%d after %s, want one usage probe", fetched, transport.count(account.Token), earlyResetProbeInterval)
+		t.Fatalf("fetched=%d upstream=%d after 90s, want one usage probe", fetched, transport.count(account.Token))
 	}
 	if len(scores) != 1 || scores[0].Headroom <= 0 {
 		t.Fatalf("scores=%+v, want the recovered quota", scores)

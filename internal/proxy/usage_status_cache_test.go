@@ -147,6 +147,44 @@ func TestUsageStatusesCachesWithinTTL(t *testing.T) {
 	}
 }
 
+func TestCodexStatusNoticesQuotaResetAfterOneMinute(t *testing.T) {
+	store := accounts.CodexStore{Dir: t.TempDir()}
+	stored := proxyStoredOAuthAccount("reset@example.com", "fresh", time.Now().Add(time.Hour))
+	if err := store.SaveStored(stored); err != nil {
+		t.Fatal(err)
+	}
+	used := float64(100)
+	transport := &countingTransport{responses: func() *http.Response { return codexUsageResponseForTest(used) }}
+	client := &http.Client{Transport: transport}
+	worker := NewAccountRef(store, nil, client)
+	clock := time.Now()
+	worker.collectionNow = func() time.Time { return clock }
+	scheduler := selectacct.NewSchedulerRef(selectacct.NewScheduler(nil))
+	handler := Server{AccountRef: worker, SchedulerRef: scheduler}.Handler()
+	first := httptest.NewRecorder()
+	handler.ServeHTTP(first, httptest.NewRequest(http.MethodGet, "/_subrouter/usage-status?refresh=1", nil))
+	var statuses []AccountUsageStatus
+	if err := json.Unmarshal(first.Body.Bytes(), &statuses); err != nil || len(statuses) != 1 || !scheduler.Get().Exhausted(accounts.ProviderCodex, stored.Email) {
+		t.Fatalf("initial exhausted quota: statuses=%+v err=%v", statuses, err)
+	}
+	used = 0
+	clock = clock.Add(time.Minute)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/_subrouter/usage-status?refresh=1", nil))
+	if response.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &statuses); err != nil {
+		t.Fatal(err)
+	}
+	if len(statuses) != 1 || len(statuses[0].Windows) == 0 || statuses[0].Windows[0].UsedPercent != 0 || scheduler.Get().Exhausted(accounts.ProviderCodex, stored.Email) {
+		t.Fatalf("quota reset did not recover status and routing: %+v", statuses)
+	}
+	if transport.calls != 2 {
+		t.Fatalf("provider calls=%d, want one before and one after reset", transport.calls)
+	}
+}
+
 func TestUsageStatusesFreshSharesConcurrentSweep(t *testing.T) {
 	transport := &blockingUsageRoundTripper{started: make(chan struct{}), release: make(chan struct{})}
 	ref := cacheTestAccountRef(t, transport)

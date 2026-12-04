@@ -94,6 +94,46 @@ func TestFetchUsageWindowsCachedServesFromCacheWithinTTL(t *testing.T) {
 	}
 }
 
+func TestFetchUsageWindowsCachedNoticesQuotaResetAfterOneMinute(t *testing.T) {
+	for _, provider := range []accounts.Provider{accounts.ProviderClaude, accounts.ProviderCodex} {
+		t.Run(string(provider), func(t *testing.T) {
+			used := float64(100)
+			transport := &countingTransport{responses: func() *http.Response {
+				if provider == accounts.ProviderClaude {
+					return claudeFullUsageResponse(used)
+				}
+				return codexUsageResponseForTest(used)
+			}}
+			ref := usageCollectionTestRef(t)
+			clock := time.Now()
+			ref.collectionNow = func() time.Time { return clock }
+			client := &http.Client{Transport: transport}
+			account := accounts.Account{ID: "reset@example.com", Provider: provider, AuthMode: accounts.AuthModeOAuth, Token: "fixture"}
+			windows, _, err := ref.FetchUsageWindowsCached(t.Context(), client, account)
+			if err != nil || len(windows) == 0 || windows[0].UsedPercent != 100 {
+				t.Fatalf("initial exhausted quota: windows=%+v err=%v", windows, err)
+			}
+			calls := transport.calls
+			used = 0
+			if _, _, err := ref.FetchUsageWindowsCached(t.Context(), client, account); err != nil || transport.calls != calls {
+				t.Fatalf("repeated read bypassed cache: calls=%d err=%v", transport.calls, err)
+			}
+			clock = clock.Add(time.Minute)
+			ref.usageWindowsMu.Lock()
+			key := account.ID + "\x00" + string(provider)
+			entry := ref.usageWindows[key]
+			entry.at = time.Now().Add(-time.Minute)
+			ref.usageWindows[key] = entry
+			ref.usageWindowsMu.Unlock()
+
+			windows, fresh, err := ref.FetchUsageWindowsCached(t.Context(), client, account)
+			if err != nil || !fresh || len(windows) == 0 || windows[0].UsedPercent != 0 {
+				t.Fatalf("reset still hidden after one minute: windows=%+v fresh=%t err=%v", windows, fresh, err)
+			}
+		})
+	}
+}
+
 func TestFetchUsageWindowsCachedFallsBackToLastGoodOn429(t *testing.T) {
 	transport := &countingTransport{responses: claudeUsageOK}
 	ref := usageCollectionTestRef(t)

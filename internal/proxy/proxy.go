@@ -855,7 +855,7 @@ func (r *AccountRef) claimClaudeQuotaProbe(account accounts.Account, now time.Ti
 // reset when an operator redeems a usage reset, tops up, or changes plan,
 // and nothing else reports it: without this probe a recovered account stays
 // out of routing until its old reset time.
-const earlyResetProbeInterval = 10 * time.Minute
+const earlyResetProbeInterval = time.Minute
 
 // claimEarlyResetProbe reports whether a spent account is due its sparse
 // usage fetch, and records the claim.
@@ -1008,7 +1008,7 @@ func (r *AccountRef) FetchUsageWindowsCachedWithObservation(ctx context.Context,
 	entryMatchesCredential := ok && (entry.credentialKey == "" || entry.credentialKey == credentialKey)
 	failure, throttled := r.usageWindowsFailures[failureKey]
 	r.usageWindowsMu.Unlock()
-	if !usageCollectionRefresh(ctx) && entryMatchesCredential && now.Sub(entry.at) < usageWindowsTTL && !r.claudeLimitResetsNeedRefresh(ctx, account) {
+	if !usageCollectionRefresh(ctx) && entryMatchesCredential && now.Sub(entry.at) < min(usageWindowsTTL, usageCollectionDelay(account, entry.windows)) && !r.claudeLimitResetsNeedRefresh(ctx, account) {
 		windows, supplementalFresh, fetchedAt := r.cachedUsageWindowsResult(entry, account, now)
 		return windows, supplementalFresh, fetchedAt, false, nil
 	}
@@ -1116,7 +1116,7 @@ func (r *AccountRef) fetchUsageWindowsShared(ctx context.Context, client *http.C
 		now := time.Now()
 		if entry, ok := r.usageWindows[cacheKey]; ok && !usageCollectionRefresh(ctx) &&
 			(entry.credentialKey == "" || entry.credentialKey == credentialKey) &&
-			now.Sub(entry.at) < usageWindowsTTL &&
+			now.Sub(entry.at) < min(usageWindowsTTL, usageCollectionDelay(account, entry.windows)) &&
 			!r.claudeLimitResetsNeedRefreshLocked(account) {
 			r.usageWindowsMu.Unlock()
 			windows, supplementalFresh, fetchedAt := r.cachedUsageWindowsResult(entry, account, now)

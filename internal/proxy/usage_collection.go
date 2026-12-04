@@ -137,7 +137,7 @@ func (r *AccountRef) claimUsageCollection(account accounts.Account, resources ..
 			*record = usageCollectionRecord{CredentialKey: credentialKey}
 		}
 		record.Meta.AttemptedAt = now
-		record.Meta.NextAttemptAt = now.Add(usageCollectionInterval(account.Provider) + time.Duration(sha256.Sum256([]byte(account.ID))[0]%60)*usageCollectionInterval(account.Provider)/600)
+		record.Meta.NextAttemptAt = now.Add(usageCollectionDelay(account, nil))
 		record.Meta.RetrySource = "cadence"
 		record.Meta.Source = string(account.Provider) + "_" + resource
 		claim.record = *record
@@ -154,6 +154,7 @@ func (r *AccountRef) completeUsageCollection(claim *usageCollectionClaim, accoun
 		meta.State = accounts.ObservationFresh
 		meta.ObservedAt = now
 		meta.Failure = nil
+		meta.NextAttemptAt = claim.started.Add(usageCollectionDelay(account, windows))
 	} else {
 		meta.State = accounts.ObservationUnavailable
 		meta.Failure = &accounts.ObservationFailure{Kind: "provider_error"}
@@ -313,6 +314,19 @@ func usageCollectionInterval(provider accounts.Provider) time.Duration {
 		return claudeUsageCollectionInterval
 	}
 	return usageWindowsTTL
+}
+
+func usageCollectionDelay(account accounts.Account, windows []accounts.UsageWindow) time.Duration {
+	interval := usageCollectionInterval(account.Provider)
+	if account.AuthMode == accounts.AuthModeOAuth && (account.Provider == accounts.ProviderClaude || account.Provider == accounts.ProviderCodex) {
+		for _, window := range windows {
+			if window.ExtraUsage == nil && window.UsedPercent >= 100 {
+				// Keep the collection deadline aligned with the early-reset probe.
+				return min(interval, earlyResetProbeInterval)
+			}
+		}
+	}
+	return interval + time.Duration(sha256.Sum256([]byte(account.ID))[0]%60)*interval/600
 }
 
 func (r *AccountRef) acquireUsageCollectionSlot(ctx context.Context, provider accounts.Provider) (func(), error) {

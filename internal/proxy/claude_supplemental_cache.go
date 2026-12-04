@@ -113,22 +113,16 @@ func supplementalClaudeWindows(windows []accounts.UsageWindow) []accounts.UsageW
 	return out
 }
 
-// An authoritative exhausted model bucket needs no synthetic Messages probe
-// before its reported reset. Healthy/unknown buckets keep a short freshness
-// TTL because their utilization may continue changing.
+// Exhausted model buckets need early-reset checks just like account-wide quota.
 func claudeSupplementalFreshEnough(cached claudeSupplementalUsage, now time.Time) bool {
-	if now.Sub(cached.at) < claudeSupplementalProbeTTL {
-		return true
-	}
-	if len(cached.windows) == 0 {
-		return false
-	}
+	ttl := claudeSupplementalProbeTTL
 	for _, window := range cached.windows {
-		if window.UsedPercent < 100 || window.ResetAt.IsZero() || !now.Before(window.ResetAt) {
-			return false
+		if window.UsedPercent >= 100 {
+			ttl = min(ttl, earlyResetProbeInterval)
+			break
 		}
 	}
-	return true
+	return now.Sub(cached.at) < ttl
 }
 
 func (r *AccountRef) cachedClaudeSupplemental(account accounts.Account, now time.Time) ([]accounts.UsageWindow, bool) {

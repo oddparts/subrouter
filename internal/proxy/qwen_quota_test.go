@@ -143,3 +143,84 @@ func TestQwenQuotaProtectedEnrollmentPublishesWeeklyUsage(t *testing.T) {
 		t.Fatal("mixed telemetry/inference mutation accepted")
 	}
 }
+
+func TestQwenQuotaReadKeepsUsageStatusSnapshot(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("SUBROUTER_STATE_DIR", t.TempDir())
+	qwen := qwensubscription.Store{Dir: t.TempDir()}
+	oauth, err := qwen.SaveManagedCredential("work", qwensubscription.CredentialInfo{AccessToken: "inference-access", RefreshToken: "inference-refresh", Subject: "owner", Email: "owner@example.test", MemberType: "plus", ExpiresAt: time.Now().Add(time.Hour)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		headers := make(http.Header)
+		body := `{}`
+		switch {
+		case r.URL.String() == "https://auth.qwen.ai/api/v2/auths/refresh":
+			headers.Add("Set-Cookie", "refresh_token=rotated-cookie; Path=/; Secure; HttpOnly")
+			body = `{"success":true,"data":{"access_token":"quota-secret","expires_in":900}}`
+		case r.URL.String() == "https://auth.qwen.ai/api/oauth/userinfo":
+			body = `{"sub":"owner","email":"owner@example.test","member_type":"plus"}`
+		case r.URL.Host == "auth.qwen.ai" && r.URL.Path == "/api/v2/auths/":
+			body = `{"success":true,"data":{"id":"web-owner","email":"owner@example.test"}}`
+		case r.URL.Host == "sg-entitlement.qwen.com":
+			data, _ := json.Marshal(map[string]any{"success": true, "data": map[string]any{"remainingPercent": 62.5, "resetAt": time.Now().Add(72 * time.Hour).UnixMilli()}})
+			body = string(data)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: headers, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}
+	if err := qwen.EnrollQuota(t.Context(), client, "work", qwensubscription.QuotaSession{Version: 2, Cookies: []qwensubscription.QuotaCookie{{Name: "refresh_token", Value: "initial-cookie", Domain: "auth.qwen.ai", Path: "/", Secure: true, HTTPOnly: true}}}); err != nil {
+		t.Fatal(err)
+	}
+	store := accounts.CodexStore{Dir: t.TempDir()}
+	if _, _, err := store.AddProviderAPIKey(accounts.ProviderQwenToken, "token", "sk-qwen-token"); err != nil {
+		t.Fatal(err)
+	}
+	ref, err := OpenAccountRefWithSources(t.Context(), store, agentclaude.Store{Dir: t.TempDir()}, client, []OAuthAccountSource{qwen})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var token accounts.Account
+	loaded, _ := ref.Snapshot()
+	for _, account := range loaded {
+		if account.Provider == accounts.ProviderQwenToken {
+			token = account
+		}
+	}
+	// The last full sweep saw the Token Plan account healthy.
+	ref.usageStatusCache = []AccountUsageStatus{{
+		AccountStatus: AccountStatus{ID: token.ID, Provider: token.Provider, AuthMode: token.AuthMode, AuthChecked: true, AuthValid: true},
+		Windows:       []accounts.UsageWindow{{Name: "5h", UsedPercent: 96}}, UsageFetchedAt: time.Now(),
+	}}
+	ref.usageStatusAt = time.Now()
+
+	// The background score refresh reads Qwen subscription quota between sweeps.
+	if _, err := ref.fetchAccountUsageWindowsLive(t.Context(), client, oauth); err != nil {
+		t.Fatal(err)
+	}
+
+	server := Server{AccountRef: ref, SchedulerRef: selectacct.NewSchedulerRef(selectacct.NewScheduler(nil))}
+	checkSnapshot := func(when string) {
+		t.Helper()
+		response := httptest.NewRecorder()
+		server.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/_subrouter/usage-status?snapshot=1", nil))
+		var rows []AccountUsageStatus
+		if err := json.Unmarshal(response.Body.Bytes(), &rows); err != nil {
+			t.Fatalf("HTTP %d: %s", response.Code, response.Body.String())
+		}
+		for _, row := range rows {
+			if row.ID == token.ID {
+				if !row.AuthValid || len(row.Windows) != 1 {
+					t.Fatalf("%s: qwen-token row = auth_valid %v windows %+v, want the last sweep's healthy row", when, row.AuthValid, row.Windows)
+				}
+				return
+			}
+		}
+		t.Fatalf("%s: snapshot = %+v, want the qwen-token row", when, rows)
+	}
+	checkSnapshot("after quota read")
+	// The score refresh then republishes the OAuth accounts it scored.
+	ref.usageWindows = map[string]usageWindowsEntry{oauth.ID + "\x00" + string(oauth.Provider): {windows: []accounts.UsageWindow{{Name: "weekly", UsedPercent: 37.5}}, at: time.Now()}}
+	ref.RefreshUsageStatusSnapshotFromWindows(selectacct.Score{AccountID: oauth.ID, Provider: oauth.Provider, Fresh: true})
+	checkSnapshot("after score republish")
+}

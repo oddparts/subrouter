@@ -509,8 +509,8 @@ func (s Store) quotaWindows(ctx context.Context, client *http.Client, label stri
 		windows, readErr = s.pollQuotaSession(ctx, client, label, &session)
 		return readErr
 	}
-	if s.RefreshTransaction != nil {
-		err = s.RefreshTransaction(ctx, read)
+	if s.QuotaTransaction != nil {
+		err = s.QuotaTransaction(ctx, read)
 	} else {
 		select {
 		case standaloneQuotaGate <- struct{}{}:

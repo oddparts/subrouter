@@ -342,7 +342,7 @@ func TestQwenQuotaWaitCannotUndoRemovalOrRelogin(t *testing.T) {
 			var ownership sync.Mutex
 			ownership.Lock()
 			attempted := make(chan struct{})
-			store.RefreshTransaction = func(ctx context.Context, read func() error) error {
+			store.QuotaTransaction = func(ctx context.Context, read func() error) error {
 				close(attempted)
 				ownership.Lock()
 				defer ownership.Unlock()

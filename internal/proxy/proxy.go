@@ -1551,6 +1551,9 @@ func OpenAccountRefWithSources(ctx context.Context, store accounts.CodexStore, c
 			store.RefreshTransaction = func(ctx context.Context, refresh func() error) error {
 				return PublishAccountDiskMutation(ctx, credentialStoreDir, func() (bool, error) { return true, refresh() })
 			}
+			// The quota session is not part of the account snapshot; publishing on
+			// every read made the gateway reload and drop its usage snapshot.
+			store.QuotaTransaction = refreshTransaction
 			configuredSources[i] = store
 		case *agentantigravity.Store:
 			if store != nil {

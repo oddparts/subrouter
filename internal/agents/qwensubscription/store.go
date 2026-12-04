@@ -54,6 +54,8 @@ type Store struct {
 	Dir string
 	// The serving proxy supplies its cross-process account mutation lock.
 	RefreshTransaction func(context.Context, func() error) error
+	// Quota reads take the same lock without publishing an account change.
+	QuotaTransaction func(context.Context, func() error) error
 }
 
 func (s Store) dir() string {

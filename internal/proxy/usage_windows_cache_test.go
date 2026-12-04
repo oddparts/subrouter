@@ -134,6 +134,57 @@ func TestFetchUsageWindowsCachedNoticesQuotaResetAfterOneMinute(t *testing.T) {
 	}
 }
 
+func TestPassiveExhaustionShortensOnlySuccessfulCollectionCadence(t *testing.T) {
+	for _, state := range []string{"healthy", "cooldown", "failed", "inflight"} {
+		t.Run(state, func(t *testing.T) {
+			transport := &countingTransport{responses: func() *http.Response { return claudeFullUsageResponse(0) }}
+			ref := usageCollectionTestRef(t)
+			clock := time.Now()
+			ref.collectionNow = func() time.Time { return clock }
+			account := accounts.Account{ID: "reset@example.com", Provider: accounts.ProviderClaude, AuthMode: accounts.AuthModeOAuth, Token: "fixture"}
+			ref.accounts = []accounts.Account{account}
+			client := &http.Client{Transport: transport}
+			if _, _, err := ref.FetchUsageWindowsCached(t.Context(), client, account); err != nil {
+				t.Fatal(err)
+			}
+			if state != "healthy" {
+				clock = clock.Add(11 * time.Minute)
+				claim, err := ref.claimUsageCollection(account)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if state != "inflight" {
+					message := "provider unavailable"
+					if state == "cooldown" {
+						message = "usage fetch failed: 429 Too Many Requests"
+					}
+					ref.completeUsageCollection(claim, account, nil, errors.New(message))
+				}
+			}
+			header := passiveClaudeHeader("5h", "1")
+			header.Set("Anthropic-Ratelimit-Unified-5h-Status", "rejected")
+			if _, ok, _, _ := ref.observeClaudeQuotaHeaders(account, header, clock.Add(time.Second)); !ok {
+				t.Fatal("passive response did not record exhausted quota")
+			}
+			ref.usageWindowsMu.Lock()
+			key := account.ID + "\x00" + string(account.Provider)
+			entry := ref.usageWindows[key]
+			entry.at = time.Now().Add(-time.Minute)
+			ref.usageWindows[key] = entry
+			ref.usageWindowsMu.Unlock()
+			clock = clock.Add(time.Minute)
+			windows, fresh, err := ref.FetchUsageWindowsCached(t.Context(), client, account)
+			if state == "healthy" {
+				if err != nil || !fresh || len(windows) == 0 || windows[0].UsedPercent != 0 || transport.calls != 2 {
+					t.Fatalf("passive exhaustion retained healthy polling delay: windows=%+v fresh=%t calls=%d err=%v", windows, fresh, transport.calls, err)
+				}
+			} else if fresh || transport.calls != 1 {
+				t.Fatalf("passive response bypassed %s hold: fresh=%t calls=%d err=%v", state, fresh, transport.calls, err)
+			}
+		})
+	}
+}
+
 func TestFetchUsageWindowsCachedFallsBackToLastGoodOn429(t *testing.T) {
 	transport := &countingTransport{responses: claudeUsageOK}
 	ref := usageCollectionTestRef(t)

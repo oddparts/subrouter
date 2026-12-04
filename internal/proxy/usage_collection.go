@@ -119,10 +119,19 @@ func (r *AccountRef) claimUsageCollection(account accounts.Account, resources ..
 	if len(resources) > 0 {
 		resource = resources[0]
 	}
+	credentialKey := usageWindowsCredentialKey(account)
+	exhaustedAt := r.exhaustedUsageObservedAt(account)
 	now := r.collectionClock()
 	claim := &usageCollectionClaim{path: usageCollectionPath(r.store, account, resource), started: now, resource: resource}
 	err := withUsageCollectionRecord(claim.path, func(record *usageCollectionRecord) error {
-		credentialKey := usageWindowsCredentialKey(account)
+		if record.CredentialKey == credentialKey && record.Meta.State == accounts.ObservationFresh &&
+			record.Meta.Failure == nil && record.Meta.RetrySource == "cadence" &&
+			!record.Meta.ObservedAt.IsZero() && !record.Meta.ObservedAt.Before(record.Meta.AttemptedAt) &&
+			exhaustedAt.After(record.Meta.AttemptedAt) {
+			if next := record.Meta.AttemptedAt.Add(earlyResetProbeInterval); next.Before(record.Meta.NextAttemptAt) {
+				record.Meta.NextAttemptAt = next
+			}
+		}
 		claim.record = *record
 		// The deadline belongs to the account. Measurements and failures belong
 		// to the exact credential that produced them.
@@ -327,6 +336,30 @@ func usageCollectionDelay(account accounts.Account, windows []accounts.UsageWind
 		}
 	}
 	return interval + time.Duration(sha256.Sum256([]byte(account.ID))[0]%60)*interval/600
+}
+
+func (r *AccountRef) exhaustedUsageObservedAt(account accounts.Account) time.Time {
+	r.usageWindowsMu.Lock()
+	defer r.usageWindowsMu.Unlock()
+	var at time.Time
+	entry := r.usageWindows[account.ID+"\x00"+string(account.Provider)]
+	if entry.credentialKey == usageWindowsCredentialKey(account) && usageCollectionDelay(account, entry.windows) == earlyResetProbeInterval {
+		at = entry.orderAt
+		if at.IsZero() {
+			at = entry.at
+		}
+	}
+	supplemental := r.claudeSupplemental[claudeSupplementalCacheKey(account)]
+	if usageCollectionDelay(account, supplemental.windows) == earlyResetProbeInterval {
+		observedAt := supplemental.requestStarted
+		if observedAt.IsZero() {
+			observedAt = supplemental.at
+		}
+		if observedAt.After(at) {
+			at = observedAt
+		}
+	}
+	return at
 }
 
 func (r *AccountRef) acquireUsageCollectionSlot(ctx context.Context, provider accounts.Provider) (func(), error) {

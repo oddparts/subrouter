@@ -32,7 +32,7 @@ func TestUsageThrottleDeadlineFromProviderHeaders(t *testing.T) {
 		{"malformed", "oops", usageThrottleFallbackWait},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := usageThrottleRetryAt(tc.raw, now)
+			got, _ := usageThrottleRetryAt(tc.raw, now)
 			if got.Sub(now) != tc.want {
 				t.Fatalf("Retry-After %q: got %s, want %s", tc.raw, got.Sub(now), tc.want)
 			}

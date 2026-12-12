@@ -454,6 +454,54 @@ func TestDeferredClaudeMessagesProbeKeepsNewerPassiveExhaustion(t *testing.T) {
 	}
 }
 
+func TestLongClaudeMessagesRetryAfterWithKnownReset(t *testing.T) {
+	account := probeAccount()
+	ref := claudeCollectionTestRef(t)
+	transport := &supplementalProbeCounter{primaryUsed: 10}
+	header := passiveClaudeHeader("7d_oi", "1")
+	header.Set("Anthropic-Ratelimit-Unified-7d_oi-Status", "rejected")
+	header.Set("Anthropic-Ratelimit-Unified-7d_oi-Reset", fmt.Sprint(time.Now().Add(time.Hour).Unix()))
+	header.Set("Retry-After", "1200")
+	probeCalls := 0
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == "/v1/messages" {
+			probeCalls++
+			return &http.Response{
+				Status:     "429 Too Many Requests",
+				StatusCode: http.StatusTooManyRequests,
+				Header:     header,
+				Body:       io.NopCloser(strings.NewReader("{}")),
+			}, nil
+		}
+		return transport.RoundTrip(req)
+	})}
+	windows, _, err := ref.FetchUsageWindowsCached(t.Context(), client, account)
+	fable, ok := fableUsageWindow(windows)
+	if err != nil || !ok || fable.UsedPercent != 100 || probeCalls != 1 {
+		t.Fatalf("initial Fable measurement: usage=%+v calls=%d err=%v", fable, probeCalls, err)
+	}
+
+	advanceClaudeCollectionForTest(ref)
+	expirePrimaryClaudeUsageForTest(t, ref, account)
+	key := claudeSupplementalCacheKey(account)
+	ref.usageWindowsMu.Lock()
+	cached := ref.claudeSupplemental[key]
+	cached.at = cached.at.Add(-11 * time.Minute)
+	ref.claudeSupplemental[key] = cached
+	ref.usageWindowsMu.Unlock()
+	if _, _, err := ref.FetchUsageWindowsCached(t.Context(), client, account); err != nil {
+		t.Fatal(err)
+	}
+	if transport.usageCalls != 2 || probeCalls != 1 {
+		t.Fatalf("usage calls=%d, Messages calls=%d after 11m; want 2+1 during 20m Retry-After", transport.usageCalls, probeCalls)
+	}
+	_, err = ref.claimUsageCollection(account, "messages_probe")
+	var deferred *usageCollectionDeferred
+	if !errors.As(err, &deferred) || deferred.meta.RetrySource != "provider_header" {
+		t.Fatalf("expected durable Messages Retry-After, got %v", err)
+	}
+}
+
 func TestClaudeExhaustedSupplementalRechecksForEarlyReset(t *testing.T) {
 	transport := &supplementalProbeCounter{includeSupplemental: true, primaryUsed: 30}
 	ref := claudeCollectionTestRef(t)

@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -156,6 +157,58 @@ func TestUsageCollectionRecordPreservesProviderDeadline(t *testing.T) {
 	}
 	if decideUsageCollection(now.Add(30*time.Minute), restored) {
 		t.Fatal("restart shortened provider deadline")
+	}
+}
+
+func TestMessagesRetryAfterFencesReplacementClaims(t *testing.T) {
+	for _, replace := range []bool{false, true} {
+		name := "routine refresh"
+		if replace {
+			name = "replacement at the same clock time"
+		}
+		t.Run(name, func(t *testing.T) {
+			ref := usageCollectionTestRef(t)
+			now := time.Now().UTC()
+			ref.collectionNow = func() time.Time { return now }
+			original := probeAccount()
+			current := original
+			current.Token = "new-fixture"
+			claim, err := ref.claimUsageCollection(original, "messages_probe")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if replace {
+				ref.clearUsageCollectionState(original)
+				if _, err := ref.claimUsageCollection(current, "messages_probe"); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				ref.migrateUsageCredentialState(original, current)
+			}
+
+			read := func() usageCollectionRecord {
+				t.Helper()
+				var result usageCollectionRecord
+				if err := withUsageCollectionRecord(claim.path, func(record *usageCollectionRecord) error {
+					result = *record
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				return result
+			}
+			want := read()
+			claim.providerRetryAt = now.Add(time.Hour)
+			ref.completeUsageCollection(claim, original, []accounts.UsageWindow{{Name: "7d", UsedPercent: 95}}, nil)
+			if !replace {
+				want.Meta.NextAttemptAt = claim.providerRetryAt.UTC()
+				want.Meta.RetrySource = "provider_header"
+			}
+			if got := read(); !reflect.DeepEqual(got, want) {
+				t.Fatalf("deadline=%s source=%q, want %s %q with other observation fields preserved",
+					got.Meta.NextAttemptAt, got.Meta.RetrySource, want.Meta.NextAttemptAt, want.Meta.RetrySource)
+			}
+		})
 	}
 }
 

@@ -4060,25 +4060,25 @@ func (e *UsageThrottleError) Error() string { return "usage fetch failed: " + e.
 
 const usageThrottleFallbackWait = 5 * time.Minute
 
-func usageThrottleRetryAt(raw string, now time.Time) time.Time {
+func usageThrottleRetryAt(raw string, now time.Time) (time.Time, bool) {
 	raw = strings.TrimSpace(raw)
 	if seconds, err := strconv.ParseInt(raw, 10, 64); err == nil && seconds > 0 {
 		// Bound the arithmetic while preserving long provider holds.
 		if seconds < int64((30*24*time.Hour)/time.Second) {
-			return now.Add(time.Duration(seconds) * time.Second)
+			return now.Add(time.Duration(seconds) * time.Second), true
 		}
-		return now.Add(30 * 24 * time.Hour)
+		return now.Add(30 * 24 * time.Hour), true
 	}
 	if deadline, err := http.ParseTime(raw); err == nil && deadline.After(now) {
 		maxDeadline := now.Add(30 * 24 * time.Hour)
 		if deadline.After(maxDeadline) {
-			return maxDeadline
+			return maxDeadline, true
 		}
-		return deadline
+		return deadline, true
 	}
 	// Retry-After: 0 and absent/malformed hints do not mean that a
 	// saturated usage endpoint has recovered. Give its budget room to clear.
-	return now.Add(usageThrottleFallbackWait)
+	return now.Add(usageThrottleFallbackWait), false
 }
 
 // UsageScopeError means the token lacks the scope the usage endpoint requires.
@@ -4136,15 +4136,13 @@ func FetchUsage(ctx context.Context, client *http.Client, accessToken string) (*
 			requestID = BoundedToken(res.Header.Get("request-id"))
 		}
 		retrySource := "local_backoff"
-		rawRetry := strings.TrimSpace(res.Header.Get("Retry-After"))
-		if seconds, err := strconv.ParseInt(rawRetry, 10, 64); err == nil && seconds > 0 {
-			retrySource = "provider_header"
-		} else if at, err := http.ParseTime(rawRetry); err == nil && at.After(now) {
+		retryAt, explicitRetry := usageThrottleRetryAt(res.Header.Get("Retry-After"), now)
+		if explicitRetry {
 			retrySource = "provider_header"
 		}
 		return nil, &UsageThrottleError{
 			Status:      res.Status,
-			RetryAt:     usageThrottleRetryAt(res.Header.Get("Retry-After"), now),
+			RetryAt:     retryAt,
 			Windows:     usageWindowsFromFableHeaders(res.Header, now),
 			RetrySource: retrySource,
 			Failure:     &accounts.ObservationFailure{HTTPStatus: 429, Kind: "rate_limit", Code: BoundedToken(code), RequestID: requestID},
@@ -4213,6 +4211,7 @@ type FableProbeResult struct {
 	// CreditsRequired is a model credit gate, not account-wide exhaustion.
 	CreditsRequired bool
 	Failure         *ProbeError
+	RetryAt         time.Time
 	// quotaHeaders is set when the answer carried anthropic-ratelimit-unified-*
 	// headers, which only an authenticated credential gets.
 	quotaHeaders bool
@@ -4274,12 +4273,16 @@ func messagesUsageProbe(ctx context.Context, client *http.Client, accessToken, m
 	}
 	defer res.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(res.Body, 64<<10))
+	now := time.Now()
 	result := FableProbeResult{
-		StatusCode: res.StatusCode, Windows: usageWindowsFromFableHeaders(res.Header, time.Now()),
+		StatusCode: res.StatusCode, Windows: usageWindowsFromFableHeaders(res.Header, now),
 		quotaHeaders: hasUnifiedQuotaHeaders(res.Header),
 		QuotaAllowed: res.StatusCode >= 200 && res.StatusCode < 300 && UnifiedQuotaAllowed(res.Header),
 	}
 	if res.StatusCode == http.StatusTooManyRequests {
+		if retryAt, explicit := usageThrottleRetryAt(res.Header.Get("Retry-After"), now); explicit {
+			result.RetryAt = retryAt
+		}
 		var rejection struct {
 			Error struct {
 				Type    string `json:"type"`

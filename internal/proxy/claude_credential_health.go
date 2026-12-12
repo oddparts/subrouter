@@ -524,12 +524,12 @@ func (r *AccountRef) claudeFableProbe(ctx context.Context, client *http.Client, 
 }
 
 func (r *AccountRef) claudeFableProbeWithFreshness(ctx context.Context, client *http.Client, account accounts.Account) ([]accounts.UsageWindow, bool, error) {
-	ownedResource, _ := ctx.Value(usageCollectionOwnedKey{}).(string)
-	if ownedResource == "messages_probe" {
-		windows, err := r.claudeFableProbeLive(ctx, client, account)
+	ownedClaim, _ := ctx.Value(usageCollectionOwnedKey{}).(*usageCollectionClaim)
+	if ownedClaim != nil && ownedClaim.resource == "messages_probe" {
+		windows, err := r.claudeFableProbeLive(ctx, client, account, ownedClaim)
 		return windows, true, err
 	}
-	if ownedResource == "" {
+	if ownedClaim == nil {
 		release, slotErr := r.acquireUsageCollectionSlot(ctx, account.Provider)
 		if slotErr != nil {
 			return nil, false, slotErr
@@ -539,7 +539,7 @@ func (r *AccountRef) claudeFableProbeWithFreshness(ctx context.Context, client *
 	claim, err := r.claimUsageCollection(account, "messages_probe")
 	if err != nil {
 		var deferred *usageCollectionDeferred
-		if ownedResource == "usage" && errors.As(err, &deferred) &&
+		if ownedClaim != nil && errors.As(err, &deferred) &&
 			claim.record.CredentialKey == usageWindowsCredentialKey(account) && deferred.meta.State == accounts.ObservationFresh &&
 			r.collectionClock().Sub(deferred.meta.ObservedAt) < min(usageWindowsTTL, usageCollectionDelay(account, claim.record.Windows)) &&
 			!r.claudeSupplementalObservedAfter(account, deferred.meta.AttemptedAt) {
@@ -547,18 +547,19 @@ func (r *AccountRef) claudeFableProbeWithFreshness(ctx context.Context, client *
 		}
 		return nil, false, err
 	}
-	windows, fetchErr := r.claudeFableProbeLive(ctx, client, account)
+	windows, fetchErr := r.claudeFableProbeLive(ctx, client, account, claim)
 	r.completeUsageCollection(claim, account, windows, fetchErr)
 	return windows, true, fetchErr
 }
 
-func (r *AccountRef) claudeFableProbeLive(ctx context.Context, client *http.Client, account accounts.Account) ([]accounts.UsageWindow, error) {
+func (r *AccountRef) claudeFableProbeLive(ctx context.Context, client *http.Client, account accounts.Account, claim *usageCollectionClaim) ([]accounts.UsageWindow, error) {
 	result, err := agentclaude.FableProbe(ctx, client, account.Token)
 	if err != nil {
 		return nil, err
 	}
+	claim.providerRetryAt = result.RetryAt
 	r.noteClaudeProbeResult(account, result)
-	if (result.CreditsRequired && !fableProbeHasPrimaryWindows(result.Windows) ||
+	if result.RetryAt.IsZero() && (result.CreditsRequired && !fableProbeHasPrimaryWindows(result.Windows) ||
 		result.Failure == nil && fableProbeHasPrimaryWindows(result.Windows) && !usageWindowNamed(result.Windows, "5h")) &&
 		r.claudeUsageScopeDeniedFor(ctx, account) {
 		// A setup token cannot read /usage. Fable may return a credit gate
@@ -570,6 +571,7 @@ func (r *AccountRef) claudeFableProbeLive(ctx context.Context, client *http.Clie
 		if err != nil {
 			return nil, err
 		}
+		claim.providerRetryAt = primary.RetryAt
 		r.noteClaudeProbeResult(account, primary)
 		if primary.QuotaAllowed {
 			r.noteClaudePrimaryAllowance(account, started)

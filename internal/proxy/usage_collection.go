@@ -23,21 +23,23 @@ import (
 const claudeUsageCollectionInterval = 10 * time.Minute
 
 type usageCollectionRecord struct {
-	CredentialKey string                     `json:"credential_key"`
-	Meta          accounts.ObservationMeta   `json:"observation"`
-	Windows       []accounts.UsageWindow     `json:"windows,omitempty"`
-	Resets        *accounts.LimitResetStatus `json:"limit_resets,omitempty"`
-	Identity      string                     `json:"identity,omitempty"`
-	PlanType      string                     `json:"plan_type,omitempty"`
-	Status        *AccountUsageStatus        `json:"status,omitempty"`
-	Failures      int                        `json:"failures,omitempty"`
+	CredentialKey      string                     `json:"credential_key"`
+	ClaimCredentialKey string                     `json:"claim_credential_key,omitempty"`
+	Meta               accounts.ObservationMeta   `json:"observation"`
+	Windows            []accounts.UsageWindow     `json:"windows,omitempty"`
+	Resets             *accounts.LimitResetStatus `json:"limit_resets,omitempty"`
+	Identity           string                     `json:"identity,omitempty"`
+	PlanType           string                     `json:"plan_type,omitempty"`
+	Status             *AccountUsageStatus        `json:"status,omitempty"`
+	Failures           int                        `json:"failures,omitempty"`
 }
 
 type usageCollectionClaim struct {
-	path     string
-	resource string
-	started  time.Time
-	record   usageCollectionRecord
+	path            string
+	resource        string
+	started         time.Time
+	providerRetryAt time.Time
+	record          usageCollectionRecord
 }
 
 type usageCollectionDeferred struct{ meta accounts.ObservationMeta }
@@ -150,6 +152,9 @@ func (r *AccountRef) claimUsageCollection(account accounts.Account, resources ..
 		if record.CredentialKey != credentialKey {
 			*record = usageCollectionRecord{CredentialKey: credentialKey}
 		}
+		if resource == "messages_probe" {
+			record.ClaimCredentialKey = credentialKey
+		}
 		record.Meta.AttemptedAt = now
 		record.Meta.NextAttemptAt = now.Add(usageCollectionDelay(account, nil))
 		record.Meta.RetrySource = "cadence"
@@ -207,9 +212,23 @@ func (r *AccountRef) completeUsageCollection(claim *usageCollectionClaim, accoun
 			}
 		}
 	}
+	if claim.providerRetryAt.After(meta.NextAttemptAt) {
+		meta.NextAttemptAt = claim.providerRetryAt
+		meta.RetrySource = "provider_header"
+	}
 	credentialKey := usageWindowsCredentialKey(account)
 	_ = withUsageCollectionRecord(claim.path, func(record *usageCollectionRecord) error {
-		if !record.Meta.AttemptedAt.Equal(claim.started) || (record.CredentialKey != claim.record.CredentialKey && record.CredentialKey != credentialKey) {
+		if !record.Meta.AttemptedAt.Equal(claim.started) {
+			return &usageCollectionDeferred{meta: record.Meta}
+		}
+		if record.CredentialKey != claim.record.CredentialKey && record.CredentialKey != credentialKey {
+			// A rotated claim can inherit its original probe's deadline only.
+			if claim.resource == "messages_probe" && record.ClaimCredentialKey == claim.record.CredentialKey &&
+				claim.providerRetryAt.After(record.Meta.NextAttemptAt) {
+				record.Meta.NextAttemptAt = claim.providerRetryAt
+				record.Meta.RetrySource = "provider_header"
+				return nil
+			}
 			return &usageCollectionDeferred{meta: record.Meta}
 		}
 		if resultErr == nil {
@@ -313,7 +332,7 @@ func (r *AccountRef) fetchClaudeUsageWithBudget(ctx context.Context, client *htt
 		}
 		return nil, false, accounts.ObservationMeta{State: accounts.ObservationUnavailable, Failure: &accounts.ObservationFailure{Kind: "coordination"}}, err
 	}
-	windows, fresh, fetchErr := r.fetchClaudeUsageWindowsReusingSupplementalWithFreshness(context.WithValue(ctx, usageCollectionOwnedKey{}, resource), client, account)
+	windows, fresh, fetchErr := r.fetchClaudeUsageWindowsReusingSupplementalWithFreshness(context.WithValue(ctx, usageCollectionOwnedKey{}, claim), client, account)
 	meta = r.completeUsageCollection(claim, account, windows, fetchErr)
 	return windows, fresh, meta, fetchErr
 }

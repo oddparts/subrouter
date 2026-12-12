@@ -73,15 +73,16 @@ def _binary() -> Path:
     suffix = ".exe" if goos == "windows" else ""
     asset_name = f"subrouter_{VERSION}_{goos}_{goarch}{suffix}"
     cache_root = Path(os.environ.get("SUBROUTER_INSTALL_DIR", Path.home() / ".cache" / "subrouter"))
-    binary = cache_root / VERSION / asset_name
+    base_url = os.environ.get(
+        "SUBROUTER_DOWNLOAD_BASE",
+        f"https://github.com/manaflow-ai/subrouter/releases/download/v{VERSION}",
+    ).rstrip("/")
+    source_key = hashlib.sha256(base_url.encode("utf-8")).hexdigest()
+    binary = cache_root / source_key / VERSION / asset_name
     if binary.exists():
         return binary
 
     binary.parent.mkdir(parents=True, exist_ok=True)
-    base_url = os.environ.get(
-        "SUBROUTER_DOWNLOAD_BASE",
-        f"https://github.com/manaflow-ai/subrouter/releases/download/v{VERSION}",
-    )
     tmp = binary.with_name(f"{binary.name}.{os.getpid()}.tmp")
     tmp.write_bytes(_download(f"{base_url}/{asset_name}"))
     try:

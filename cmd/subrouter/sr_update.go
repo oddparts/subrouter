@@ -490,8 +490,8 @@ func (u *updater) refuseTeamManaged(paths ...string) error {
 	return nil
 }
 
-// wrapperManager recognizes the per-version cache the npm and pip wrappers
-// download into: <cache>/<version>/subrouter_<version>_<os>_<arch>[.exe].
+// wrapperManager recognizes a package cache binary by the version shared by
+// its parent directory and filename, regardless of the cache root.
 func (u *updater) wrapperManager(exe string) (string, bool) {
 	base := strings.TrimSuffix(filepath.Base(exe), ".exe")
 	version := filepath.Base(filepath.Dir(exe))

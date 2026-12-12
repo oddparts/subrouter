@@ -472,25 +472,27 @@ func TestUpdateRefusesPackageManagerWrappers(t *testing.T) {
 		{"#!/usr/bin/python3\nfrom subrouter_cli import sr\n", "pip install --upgrade subrouter"},
 	} {
 		f := newUpdateFixture(t, "v1.0.0")
-		cached := filepath.Join(f.root, "cache", "1.0.0", "subrouter_1.0.0_linux_amd64")
-		if err := os.MkdirAll(filepath.Dir(cached), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(cached, fakeBinaryScript("v1.0.0"), 0o755); err != nil {
-			t.Fatal(err)
-		}
 		shim := filepath.Join(f.root, "shim-sr")
 		if err := os.WriteFile(shim, []byte(tc.shim), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		f.u.executable = func() (string, error) { return cached, nil }
 		f.u.lookPath = func(string) (string, error) { return shim, nil }
-		err := f.u.runUpdateArgs(context.Background(), []string{"--yes"})
-		if err == nil || !strings.Contains(err.Error(), tc.want) {
-			t.Fatalf("wrapper install: err=%v, want %q", err, tc.want)
-		}
-		if got := f.u.binaryVersion(context.Background(), cached); got != "v1.0.0" {
-			t.Fatalf("wrapper cache was modified: %s", got)
+		for _, cache := range []string{"cache", filepath.Join("cache", strings.Repeat("a", 64))} {
+			cached := filepath.Join(f.root, cache, "1.0.0", "subrouter_1.0.0_linux_amd64")
+			if err := os.MkdirAll(filepath.Dir(cached), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(cached, fakeBinaryScript("v1.0.0"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			f.u.executable = func() (string, error) { return cached, nil }
+			err := f.u.runUpdateArgs(context.Background(), []string{"--yes"})
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("wrapper install at %s: err=%v, want %q", cache, err, tc.want)
+			}
+			if got := f.u.binaryVersion(context.Background(), cached); got != "v1.0.0" {
+				t.Fatalf("wrapper cache at %s was modified: %s", cache, got)
+			}
 		}
 	}
 }

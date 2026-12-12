@@ -65,11 +65,12 @@ function ensureBinary() {
   const exe = platform === "windows" ? ".exe" : "";
   const assetName = `subrouter_${version}_${platform}_${arch}${exe}`;
   const cacheRoot = process.env.SUBROUTER_INSTALL_DIR || path.join(os.homedir(), ".cache", "subrouter");
-  const binary = path.join(cacheRoot, version, assetName);
+  const baseURL = (process.env.SUBROUTER_DOWNLOAD_BASE || `https://github.com/manaflow-ai/subrouter/releases/download/v${version}`).replace(/\/+$/, "");
+  const sourceKey = crypto.createHash("sha256").update(baseURL).digest("hex");
+  const binary = path.join(cacheRoot, sourceKey, version, assetName);
   if (fs.existsSync(binary)) return binary;
 
   fs.mkdirSync(path.dirname(binary), { recursive: true });
-  const baseURL = process.env.SUBROUTER_DOWNLOAD_BASE || `https://github.com/manaflow-ai/subrouter/releases/download/v${version}`;
   const tmp = `${binary}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, download(`${baseURL}/${assetName}`), { mode: 0o755 });
   try {

@@ -45,6 +45,11 @@ def picker(command, env, root, label):
             slave = None
             try:
                 wait_for(("❯",))
+                deadline = time.monotonic() + 12
+                while not (root / "catalog-ready").exists():
+                    if time.monotonic() >= deadline or client.poll() is not None:
+                        raise AssertionError("Claude Code did not finish fetching the gateway catalog")
+                    time.sleep(0.05)
                 for reopened in (False, True):
                     os.write(master, b"/model")
                     wait_for(("/model",))

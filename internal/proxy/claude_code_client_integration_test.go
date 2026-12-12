@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -91,7 +92,7 @@ func TestClaudeCodeClientDiscoveryAndCompaction(t *testing.T) {
 			fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":%q},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n", reply)
 		},
 	})
-	server := httptest.NewServer(Server{
+	router := Server{
 		LocalProxyToken: gatewayCredential,
 		ClaudeUpstream:  upstream.url(t, "/claude"), DeepSeekUpstream: upstream.url(t, "/deepseek"),
 		Accounts: []accounts.Account{
@@ -99,13 +100,29 @@ func TestClaudeCodeClientDiscoveryAndCompaction(t *testing.T) {
 			{ID: "fixture", Provider: accounts.ProviderDeepSeek, AuthMode: accounts.AuthModeAPIKey, Token: upstreamCredential},
 		},
 		Sessions: newSessionStore(t), MaxBodyBytes: 1 << 20,
-	}.Handler())
+	}.Handler()
+	clientDir := t.TempDir()
+	var catalogReady sync.Once
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		router.ServeHTTP(w, r)
+		if r.Method == http.MethodGet && r.URL.Path == "/claude-code/v1/models" {
+			catalogReady.Do(func() {
+				if err := http.NewResponseController(w).Flush(); err != nil {
+					t.Errorf("flush client catalog: %v", err)
+					return
+				}
+				if err := os.WriteFile(filepath.Join(clientDir, "catalog-ready"), nil, 0o600); err != nil {
+					t.Errorf("signal client catalog completion: %v", err)
+				}
+			})
+		}
+	}))
 	t.Cleanup(server.Close)
 	t.Cleanup(claudeCodeBackground.Wait)
 
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "python3", "-B", "../../tools/claude-code-integration.py", binary, server.URL+"/claude-code", gatewayCredential, claudeCodeTestedClientVersion, alias, label, t.TempDir())
+	cmd := exec.CommandContext(ctx, "python3", "-B", "../../tools/claude-code-integration.py", binary, server.URL+"/claude-code", gatewayCredential, claudeCodeTestedClientVersion, alias, label, clientDir)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("native client integration: %v\n%s", err, output)

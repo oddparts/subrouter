@@ -198,6 +198,21 @@ func TestKnownExhaustedQuotaNoticesReplacementCredential(t *testing.T) {
 	}
 }
 
+func TestEarlyResetProbeKeepsOtherProviderCadence(t *testing.T) {
+	ref := &AccountRef{}
+	now := time.Now()
+	account := accounts.Account{ID: "fixture", Provider: accounts.ProviderKimi, AuthMode: accounts.AuthModeOAuth, Token: "fixture"}
+	if ref.claimEarlyResetProbe(account, now) {
+		t.Fatal("first observation immediately started a probe")
+	}
+	if ref.claimEarlyResetProbe(account, now.Add(time.Minute)) {
+		t.Fatal("Kimi probed at the Claude and Codex cadence")
+	}
+	if !ref.claimEarlyResetProbe(account, now.Add(10*time.Minute)) {
+		t.Fatal("Kimi missed its regular ten-minute probe")
+	}
+}
+
 // Quota can come back before the reset the provider last reported: an
 // operator redeems a usage reset, tops up, or changes plan. A spent account
 // must still be asked for its usage now and then, or it stays out of routing

@@ -185,6 +185,50 @@ func TestPassiveExhaustionShortensOnlySuccessfulCollectionCadence(t *testing.T) 
 	}
 }
 
+func TestCachedUsageRechecksPassiveClaudeModelExhaustion(t *testing.T) {
+	account := passiveClaudeAccount("fixture", "fixture")
+	ref := usageCollectionTestRef(t)
+	ref.accounts = []accounts.Account{account}
+	clock := time.Now()
+	ref.collectionNow = func() time.Time { return clock }
+
+	transport := &supplementalProbeCounter{primaryUsed: 10, primaryIncludesFable: true, primaryFableUsed: 20}
+	client := &http.Client{Transport: transport}
+	if _, _, err := ref.FetchUsageWindowsCached(t.Context(), client, account); err != nil {
+		t.Fatal(err)
+	}
+
+	header := passiveClaudeHeader("7d_oi", "1")
+	header.Set("Anthropic-Ratelimit-Unified-7d_oi-Status", "rejected")
+	if _, ok, _, _ := ref.observeClaudeQuotaHeaders(account, header, time.Now()); !ok {
+		t.Fatal("missing exhausted Fable quota from passive response")
+	}
+	windows, _, err := ref.FetchUsageWindowsCached(t.Context(), client, account)
+	fable, ok := fableUsageWindow(windows)
+	if err != nil || !ok || fable.UsedPercent != 100 || transport.usageCalls != 1 {
+		t.Fatalf("cached read did not serve exhausted Fable quota: usage=%+v calls=%d err=%v", fable, transport.usageCalls, err)
+	}
+
+	transport.primaryFableUsed = 30
+	clock = clock.Add(90 * time.Second)
+	ref.usageWindowsMu.Lock()
+	key := account.ID + "\x00" + string(account.Provider)
+	entry := ref.usageWindows[key]
+	entry.at = entry.at.Add(-90 * time.Second)
+	ref.usageWindows[key] = entry
+	supplementalKey := claudeSupplementalCacheKey(account)
+	supplemental := ref.claudeSupplemental[supplementalKey]
+	supplemental.at = supplemental.at.Add(-90 * time.Second)
+	ref.claudeSupplemental[supplementalKey] = supplemental
+	ref.usageWindowsMu.Unlock()
+
+	windows, fresh, err := ref.FetchUsageWindowsCached(t.Context(), client, account)
+	fable, ok = fableUsageWindow(windows)
+	if err != nil || !fresh || !ok || fable.UsedPercent != 30 || transport.usageCalls != 2 {
+		t.Fatalf("cached read did not verify recovered Fable quota: usage=%+v fresh=%t calls=%d err=%v", fable, fresh, transport.usageCalls, err)
+	}
+}
+
 func TestFetchUsageWindowsCachedFallsBackToLastGoodOn429(t *testing.T) {
 	transport := &countingTransport{responses: claudeUsageOK}
 	ref := usageCollectionTestRef(t)

@@ -347,6 +347,35 @@ func TestClaudeSupplementalCacheExcludesGlobalAndExtraWindows(t *testing.T) {
 	}
 }
 
+func TestClaudeMessagesProbeKeepsCadenceAfterQuotaRejection(t *testing.T) {
+	account := passiveClaudeAccount("fixture", "fixture")
+	ref := claudeCollectionTestRef(t)
+	header := passiveClaudeHeader("7d_oi", "1")
+	header.Set("Anthropic-Ratelimit-Unified-7d_oi-Status", "rejected")
+	header.Set("Retry-After", "600")
+	transport := &countingTransport{responses: func() *http.Response {
+		return &http.Response{
+			Status:     "429 Too Many Requests",
+			StatusCode: http.StatusTooManyRequests,
+			Header:     header,
+			Body:       io.NopCloser(strings.NewReader("{}")),
+		}
+	}}
+	client := &http.Client{Transport: transport}
+	windows, err := ref.claudeFableProbe(t.Context(), client, account)
+	fable, ok := fableUsageWindow(windows)
+	if err != nil || !ok || fable.UsedPercent != 100 {
+		t.Fatalf("probe did not observe exhausted Fable quota: usage=%+v err=%v", fable, err)
+	}
+
+	advanceUsageCollectionTestClock(ref, time.Minute)
+	_, err = ref.claudeFableProbe(t.Context(), client, account)
+	var deferred *usageCollectionDeferred
+	if !errors.As(err, &deferred) || transport.calls != 1 {
+		t.Fatalf("probe retried before its regular cadence: calls=%d err=%v", transport.calls, err)
+	}
+}
+
 func TestClaudeExhaustedSupplementalRechecksForEarlyReset(t *testing.T) {
 	transport := &supplementalProbeCounter{includeSupplemental: true, primaryUsed: 30}
 	ref := claudeCollectionTestRef(t)

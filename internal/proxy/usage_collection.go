@@ -120,7 +120,10 @@ func (r *AccountRef) claimUsageCollection(account accounts.Account, resources ..
 		resource = resources[0]
 	}
 	credentialKey := usageWindowsCredentialKey(account)
-	exhaustedAt := r.exhaustedUsageObservedAt(account)
+	var exhaustedAt time.Time
+	if resource == "usage" {
+		exhaustedAt = r.exhaustedUsageObservedAt(account)
+	}
 	now := r.collectionClock()
 	claim := &usageCollectionClaim{path: usageCollectionPath(r.store, account, resource), started: now, resource: resource}
 	err := withUsageCollectionRecord(claim.path, func(record *usageCollectionRecord) error {
@@ -163,7 +166,10 @@ func (r *AccountRef) completeUsageCollection(claim *usageCollectionClaim, accoun
 		meta.State = accounts.ObservationFresh
 		meta.ObservedAt = now
 		meta.Failure = nil
-		meta.NextAttemptAt = claim.started.Add(usageCollectionDelay(account, windows))
+		// Messages probes can report quota windows from a 429 without its retry deadline.
+		if claim.resource == "usage" {
+			meta.NextAttemptAt = claim.started.Add(usageCollectionDelay(account, windows))
+		}
 	} else {
 		meta.State = accounts.ObservationUnavailable
 		meta.Failure = &accounts.ObservationFailure{Kind: "provider_error"}

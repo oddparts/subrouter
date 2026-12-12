@@ -105,7 +105,11 @@ func (p qwenErrorEnvelope) quotaWindow() string {
 	if p.modelFreeTierSpent() {
 		return "free"
 	}
-	m := modelStudioQuotaWindow.FindStringSubmatch(p.message())
+	message := p.message()
+	if slices.Contains(p.codes(), "insufficient_quota") && strings.Contains(strings.ToLower(message), "token-plan 1-month quota has been exhausted") {
+		return "month"
+	}
+	m := modelStudioQuotaWindow.FindStringSubmatch(message)
 	if m == nil {
 		return ""
 	}
@@ -128,9 +132,9 @@ func (p qwenErrorEnvelope) quotaFailureFor(provider accounts.Provider) bool {
 	return false
 }
 
-// Hour and month errors omit the next reset. Weekly quota resets Monday
-// at midnight UTC+8, and spent free quota does not renew.
-func modelStudioQuotaExpiry(window string, now time.Time) (time.Time, bool) {
+// Weekly quota resets Monday at midnight UTC+8. Hour and month waits
+// provide a recheck when the provider gives no deadline.
+func modelStudioQuotaExpiry(window string, header http.Header, now time.Time) (time.Time, bool) {
 	switch window {
 	case "hour":
 		return now.Add(30 * time.Minute), true
@@ -143,6 +147,9 @@ func modelStudioQuotaExpiry(window string, now time.Time) (time.Time, bool) {
 		}
 		return midnight.AddDate(0, 0, days), true
 	case "month":
+		if until := parseRetryAfter(strings.TrimSpace(header.Get("Retry-After")), now); !until.IsZero() {
+			return until, true
+		}
 		return now.Add(24 * time.Hour), true
 	case "free":
 		return now.Add(8 * 24 * time.Hour), true
@@ -168,7 +175,7 @@ func responseQwenQuotaFailure(response *http.Response, provider accounts.Provide
 	return payload.quotaFailureFor(provider), err
 }
 
-func qwenQuotaExpiry(provider accounts.Provider, body []byte, now time.Time) (time.Time, bool) {
+func qwenQuotaExpiry(provider accounts.Provider, header http.Header, body []byte, now time.Time) (time.Time, bool) {
 	var payload qwenErrorEnvelope
 	if json.Unmarshal(qwenErrorJSON(body), &payload) != nil || !payload.quotaFailureFor(provider) {
 		return time.Time{}, false
@@ -177,7 +184,7 @@ func qwenQuotaExpiry(provider accounts.Provider, body []byte, now time.Time) (ti
 		if !qwenPlanProvider(provider) {
 			return time.Time{}, false
 		}
-		return modelStudioQuotaExpiry(payload.quotaWindow(), now)
+		return modelStudioQuotaExpiry(payload.quotaWindow(), header, now)
 	}
 	until := time.Unix(payload.Error.Quota.ResetAt, 0)
 	if until.Before(now.Add(time.Minute)) {

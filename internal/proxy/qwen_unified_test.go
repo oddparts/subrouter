@@ -367,7 +367,7 @@ func TestQwenErrorJSONFindsTheFirstDataLine(t *testing.T) {
 func TestQwenQuotaBodiesAreReadThroughSSEFraming(t *testing.T) {
 	reset := time.Now().Add(48 * time.Hour).Truncate(time.Second)
 	body := []byte(fmt.Sprintf("event: error\ndata: {\"error\":{\"code\":\"insufficient_quota\",\"quota\":{\"reset_at\":%d}}}\n\n", reset.Unix()))
-	if until, ok := qwenQuotaExpiry(accounts.ProviderQwenOAuth, body, time.Now()); !ok || !until.Equal(reset) {
+	if until, ok := qwenQuotaExpiry(accounts.ProviderQwenOAuth, nil, body, time.Now()); !ok || !until.Equal(reset) {
 		t.Fatalf("qwenQuotaExpiry = %v, %v; want %v", until, ok, reset)
 	}
 	if !qwenQuotaFailureJSON(accounts.ProviderQwenOAuth, body) {
@@ -385,7 +385,7 @@ func TestQwenQuotaBodiesAreReadThroughSSEFraming(t *testing.T) {
 func TestModelStudioPlanWindowHoldsUntilItsReset(t *testing.T) {
 	now := time.Date(2026, 11, 30, 9, 0, 0, 0, time.UTC) // a Monday, 17:00 in UTC+8
 	window := func(message string) (time.Time, bool) {
-		return qwenQuotaExpiry(accounts.ProviderQwenToken, []byte(`{"error":{"code":"insufficient_quota","message":"`+message+`"}}`), now)
+		return qwenQuotaExpiry(accounts.ProviderQwenToken, nil, []byte(`{"error":{"code":"insufficient_quota","message":"`+message+`"}}`), now)
 	}
 	if until, ok := window("hour allocated quota exceeded"); !ok || !until.Equal(now.Add(30*time.Minute)) {
 		t.Errorf("5-hour window held until %v, %v; want a recheck in 30 minutes, since the window may have started hours ago", until, ok)
@@ -400,7 +400,7 @@ func TestModelStudioPlanWindowHoldsUntilItsReset(t *testing.T) {
 		t.Errorf("monthly window held until %v, %v; want a daily recheck", until, ok)
 	}
 	freeTier := []byte(`{"error":{"code":"AllocationQuota.FreeTierOnly","message":"The free tier of the model has been exhausted. If you wish to continue access the model on a paid basis, please disable the \"use free tier only\" mode in the management console."}}`)
-	if until, ok := qwenQuotaExpiry(accounts.ProviderQwenToken, freeTier, now); !ok || !until.Equal(now.Add(8*24*time.Hour)) {
+	if until, ok := qwenQuotaExpiry(accounts.ProviderQwenToken, nil, freeTier, now); !ok || !until.Equal(now.Add(8*24*time.Hour)) {
 		t.Errorf("free-tier-only key held until %v, %v; want the longest hold", until, ok)
 	}
 	if _, ok := window("Allocated quota exceeded, please increase your quota limit."); ok {

@@ -546,7 +546,7 @@ func TestHandlerFailsOverBetweenQwenTokenPlanAccounts(t *testing.T) {
 		switch auth {
 		case "Bearer token-primary":
 			w.WriteHeader(http.StatusTooManyRequests)
-			_, _ = io.WriteString(w, `{"error":{"code":"Throttling.AllocationQuota","message":"month allocated quota exceeded"}}`)
+			_, _ = io.WriteString(w, `{"error":{"code":"insufficient_quota","message":"Your token-plan 1-month quota has been exhausted. The quota will reset at 12-15 16:00:00 UTC."}}`)
 		case "Bearer token-secondary":
 			_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"ok"}}]}`)
 		default:
@@ -728,6 +728,61 @@ func TestQwenTokenThrottlesKeepTheKeyAndQuotaEvidenceHoldsItOut(t *testing.T) {
 				if rec.Code != http.StatusOK {
 					t.Fatalf("sibling model status = %d, body = %s", rec.Code, rec.Body.String())
 				}
+			}
+		})
+	}
+}
+
+func TestQwenTokenMonthlyQuotaUsesRetryAfter(t *testing.T) {
+	const key = "qwen-token:only"
+	const monthly = "Your token-plan 1-month quota has been exhausted. The quota will reset at 12-15 16:00:00 UTC."
+	for _, tc := range []struct {
+		name, message, retryAfter string
+		delay                     time.Duration
+	}{
+		{"monthly", monthly, "399528", 399528 * time.Second},
+		{"monthly without Retry-After", monthly, "", 24 * time.Hour},
+		{"transient", "You exceeded your current quota, please check your plan and billing details.", "399528", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := `{"error":{"code":"insufficient_quota","message":"` + tc.message + `"}}`
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.retryAfter != "" {
+					w.Header().Set("Retry-After", tc.retryAfter)
+				}
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = io.WriteString(w, body)
+			}))
+			defer upstream.Close()
+
+			store, err := session.NewStore(filepath.Join(t.TempDir(), "sessions.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			schedulerRef := selectacct.NewSchedulerRef(selectacct.NewScheduler(nil))
+			server := Server{
+				Accounts:          []accounts.Account{{ID: key, Provider: accounts.ProviderQwenToken, AuthMode: accounts.AuthModeAPIKey, Token: "token-only"}},
+				Sessions:          store,
+				SchedulerRef:      schedulerRef,
+				QwenTokenUpstream: mustParseURL(t, upstream.URL+"/compatible-mode/v1"),
+				MaxBodyBytes:      1024,
+			}
+			req := httptest.NewRequest(http.MethodPost, "/qwen-token/v1/chat/completions", strings.NewReader(`{"model":"qwen4-max","messages":[]}`))
+			req.Header.Set("X-Subrouter-Session", "qwen-monthly-quota")
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			start := time.Now()
+			server.Handler().ServeHTTP(rec, req)
+			if rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") != tc.retryAfter || rec.Body.String() != body {
+				t.Fatalf("response = %d, Retry-After %q, body %q", rec.Code, rec.Header().Get("Retry-After"), rec.Body.String())
+			}
+
+			until, held := schedulerRef.ExhaustedUntilFor(accounts.ProviderQwenToken, key, "")
+			if wantHold := tc.delay > 0; held != wantHold {
+				t.Fatalf("account hold = %v, want %v", held, wantHold)
+			}
+			if held && (until.Before(start.Add(tc.delay)) || until.After(time.Now().Add(tc.delay))) {
+				t.Fatalf("account hold ends at %v, want %s after the response arrived", until, tc.delay)
 			}
 		})
 	}

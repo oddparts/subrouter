@@ -185,7 +185,7 @@ func (s Server) markAccountExhaustedFromResponseBodyForAccount(account accounts.
 	}
 
 	if account.Provider.Family() == accounts.ProviderQwen {
-		if until, ok := qwenQuotaExpiry(account.Provider, body, time.Now()); ok {
+		if until, ok := qwenQuotaExpiry(account.Provider, header, body, time.Now()); ok {
 			var qwenError qwenErrorEnvelope
 			if qwenPlanProvider(account.Provider) && json.Unmarshal(qwenErrorJSON(body), &qwenError) == nil && qwenError.modelFreeTierSpent() {
 				provider := schedulerAccountProvider(account.Provider)

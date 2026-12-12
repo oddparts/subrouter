@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import os
 import platform
 import stat
 import subprocess
 import sys
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -44,9 +46,15 @@ def _go_arch() -> str:
     return mapping[machine]
 
 
-def _download(url: str) -> bytes:
-    with urllib.request.urlopen(url, timeout=60) as response:
-        return response.read()
+def _download(base_url: str, filename: str) -> bytes:
+    try:
+        with urllib.request.urlopen(f"{base_url}/{filename}", timeout=60) as response:
+            return response.read()
+    except urllib.error.HTTPError as error:
+        reason = f"HTTP {error.code}"
+    except (OSError, ValueError, http.client.HTTPException) as error:
+        reason = type(error).__name__
+    raise SystemExit(f"Failed to download {filename}: {reason}")
 
 
 def _verify_checksum(binary: Path, asset_name: str, checksum_body: bytes) -> None:
@@ -84,9 +92,9 @@ def _binary() -> Path:
 
     binary.parent.mkdir(parents=True, exist_ok=True)
     tmp = binary.with_name(f"{binary.name}.{os.getpid()}.tmp")
-    tmp.write_bytes(_download(f"{base_url}/{asset_name}"))
+    tmp.write_bytes(_download(base_url, asset_name))
     try:
-        _verify_checksum(tmp, asset_name, _download(f"{base_url}/SHA256SUMS"))
+        _verify_checksum(tmp, asset_name, _download(base_url, "SHA256SUMS"))
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise

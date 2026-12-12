@@ -33,14 +33,18 @@ function goArch() {
   fail(`Unsupported architecture: ${process.arch}`);
 }
 
-function download(url) {
-  const curl = childProcess.spawnSync("curl", ["-fsSL", url], {
+function download(baseURL, filename) {
+  const url = `${baseURL}/${filename}`;
+  const curl = childProcess.spawnSync("curl", ["-fsL", "--write-out", "%{stderr}%{http_code}", url], {
     encoding: "buffer",
     maxBuffer: 200 * 1024 * 1024
   });
   if (curl.status !== 0) {
-    const stderr = curl.stderr ? curl.stderr.toString("utf8") : "";
-    fail(`Failed to download ${url}\n${stderr}`);
+    const status = curl.stderr?.toString("utf8");
+    const reason = /^[45]\d\d$/.test(status)
+      ? `HTTP ${status}`
+      : `curl error ${curl.error?.code || curl.signal || curl.status}`;
+    fail(`Failed to download ${filename}: ${reason}`);
   }
   return curl.stdout;
 }
@@ -72,9 +76,9 @@ function ensureBinary() {
 
   fs.mkdirSync(path.dirname(binary), { recursive: true });
   const tmp = `${binary}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, download(`${baseURL}/${assetName}`), { mode: 0o755 });
+  fs.writeFileSync(tmp, download(baseURL, assetName), { mode: 0o755 });
   try {
-    verifyChecksum(tmp, assetName, download(`${baseURL}/SHA256SUMS`));
+    verifyChecksum(tmp, assetName, download(baseURL, "SHA256SUMS"));
   } catch (error) {
     fs.rmSync(tmp, { force: true });
     throw error;

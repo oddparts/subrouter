@@ -22,6 +22,12 @@ import subrouter_cli
 
 
 class ReleaseHandler(http.server.SimpleHTTPRequestHandler):
+    def do_GET(self):
+        if self.path.startswith("/denied?"):
+            self.send_error(403, f"Access denied for {self.path}")
+            return
+        super().do_GET()
+
     def log_message(self, *_):
         pass
 
@@ -110,6 +116,18 @@ class LauncherCacheTests(unittest.TestCase):
                 self.assertNotEqual(missing.returncode, 0)
                 self.assertEqual(missing.stdout, "")
                 self.assertIn("404", missing.stderr)
+
+
+    def test_download_error_hides_private_url(self):
+        secret = "synthetic-release-secret"
+        for launcher, _, asset in self.launchers():
+            with self.subTest(launcher=launcher):
+                result = self.run_launcher(launcher, f"denied?key={secret}")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertTrue("403" in result.stderr, "HTTP status missing from the download error")
+                self.assertTrue(asset in result.stderr, "asset name missing from the download error")
+                self.assertFalse(secret in result.stderr, "download error exposed the URL credential")
+                self.assertFalse(secret in result.stdout, "download printed the URL credential")
 
 
 if __name__ == "__main__":

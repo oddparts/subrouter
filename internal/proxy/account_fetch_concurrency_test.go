@@ -99,31 +99,35 @@ func accountFetchConcurrencyFixture(t *testing.T) (*AccountRef, []accounts.Accou
 }
 
 func TestUsageStatusesLiveBoundsUpstreamConcurrency(t *testing.T) {
-	ref, _, transport := accountFetchConcurrencyFixture(t)
-	statuses := ref.usageStatusesLive(context.Background())
-	if len(statuses) != 8 {
-		t.Fatalf("statuses = %d, want 8", len(statuses))
-	}
-	calls, maximum := transport.counts()
-	if calls != 8 || maximum != accountFetchConcurrency {
-		t.Fatalf("usage fetch calls/max = %d/%d, want 8/%d", calls, maximum, accountFetchConcurrency)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		ref, _, transport := accountFetchConcurrencyFixture(t)
+		statuses := ref.usageStatusesLive(t.Context())
+		if len(statuses) != 8 {
+			t.Fatalf("statuses = %d, want 8", len(statuses))
+		}
+		calls, maximum := transport.counts()
+		if calls != 8 || maximum != accountFetchConcurrency {
+			t.Fatalf("usage fetch calls/max = %d/%d, want 8/%d", calls, maximum, accountFetchConcurrency)
+		}
+	})
 }
 
 func TestScoreAccountsBoundsUpstreamConcurrency(t *testing.T) {
-	ref, available, transport := accountFetchConcurrencyFixture(t)
-	server := Server{
-		AccountRef: ref,
-		Scheduler:  selectacct.NewScheduler(nil),
-	}
-	_, scored := server.scoreAccounts(context.Background(), available)
-	if scored != 8 {
-		t.Fatalf("scored = %d, want 8", scored)
-	}
-	calls, maximum := transport.counts()
-	if calls != 8 || maximum != accountFetchConcurrency {
-		t.Fatalf("score fetch calls/max = %d/%d, want 8/%d", calls, maximum, accountFetchConcurrency)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		ref, available, transport := accountFetchConcurrencyFixture(t)
+		server := Server{
+			AccountRef: ref,
+			Scheduler:  selectacct.NewScheduler(nil),
+		}
+		_, scored := server.scoreAccounts(t.Context(), available)
+		if scored != 8 {
+			t.Fatalf("scored = %d, want 8", scored)
+		}
+		calls, maximum := transport.counts()
+		if calls != 8 || maximum != accountFetchConcurrency {
+			t.Fatalf("score fetch calls/max = %d/%d, want 8/%d", calls, maximum, accountFetchConcurrency)
+		}
+	})
 }
 
 func TestAccountFetchSweepsUseOneDeadlineAcrossAllBatches(t *testing.T) {

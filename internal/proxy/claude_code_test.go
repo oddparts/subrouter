@@ -848,6 +848,9 @@ func TestClaudeCodeQwenBackendsKeepTheirCredentialsAndProtocols(t *testing.T) {
 		Sessions: newSessionStore(t),
 	}.Handler()
 	t.Cleanup(claudeCodeBackground.Wait)
+	// The initial response can omit a route while its catalog refresh is running.
+	ccCatalogRequest(h)
+	claudeCodeBackground.Wait()
 	models := ccCatalogRequest(h)
 	for _, tc := range []struct{ alias, text string }{
 		{"claude-sr.qwen-oauth.qwen3.8-max", "qwen-ai"},

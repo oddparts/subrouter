@@ -50,7 +50,7 @@ class LauncherCacheTests(unittest.TestCase):
         self.addCleanup(server.shutdown)
         self.base_url = f"http://127.0.0.1:{server.server_port}"
 
-    def run_launcher(self, launcher, source):
+    def run_launcher(self, launcher, source, **env_overrides):
         command = {
             "npm": ["node", str(ROOT / "npm/bin/sr.js")],
             "python": [sys.executable, "-c", "from subrouter_cli import sr; sr()"],
@@ -61,6 +61,7 @@ class LauncherCacheTests(unittest.TestCase):
         env["SUBROUTER_DOWNLOAD_BASE"] = f"{self.base_url}/{source}"
         env["CURL_HOME"] = str(self.root)
         env["NO_PROXY"] = env["no_proxy"] = "127.0.0.1"
+        env.update(env_overrides)
         return subprocess.run(command, cwd=ROOT, env=env, capture_output=True, text=True, timeout=10)
 
     def release(self, source, asset):
@@ -128,6 +129,30 @@ class LauncherCacheTests(unittest.TestCase):
                 self.assertTrue(asset in result.stderr, "asset name missing from the download error")
                 self.assertFalse(secret in result.stderr, "download error exposed the URL credential")
                 self.assertFalse(secret in result.stdout, "download printed the URL credential")
+
+    def test_curl_transport_error_ignores_partial_payload(self):
+        curl = self.root / "curl"
+        curl.write_text("#!/bin/sh\nprintf '%s' 'fixture-payload-404'\nexec sleep 1\n")
+        curl.chmod(0o755)
+
+        preload = self.root / "limit-curl-buffer.js"
+        preload.write_text(
+            'const childProcess = require("node:child_process");\n'
+            'const spawnSync = childProcess.spawnSync;\n'
+            'childProcess.spawnSync = (command, args, options) =>\n'
+            '  spawnSync(command, args, {...options, maxBuffer: 1});\n'
+        )
+
+        result = self.run_launcher(
+            "npm",
+            "unused",
+            PATH=os.pathsep.join((str(self.root), os.environ.get("PATH", os.defpath))),
+            NODE_OPTIONS=f'--require "{preload}"',
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue("curl error ENOBUFS" in result.stderr, "expected a curl transport error")
+        self.assertFalse("fixture-payload" in result.stderr, "download error printed child output")
+        self.assertFalse("fixture-payload" in result.stdout, "launcher printed child output")
 
 
 if __name__ == "__main__":

@@ -40,9 +40,9 @@ function download(baseURL, filename) {
     encoding: "buffer",
     maxBuffer: 200 * 1024 * 1024 + statusLength
   });
-  if (curl.status !== 0) {
+  if (curl.error || curl.status !== 0) {
     const status = curl.stdout?.subarray(-statusLength).toString("utf8");
-    const reason = /^[45]\d\d$/.test(status)
+    const reason = !curl.error && curl.status === 22 && /^[45]\d\d$/.test(status)
       ? `HTTP ${status}`
       : `curl error ${curl.error?.code || curl.signal || curl.status}`;
     fail(`Failed to download ${filename}: ${reason}`);

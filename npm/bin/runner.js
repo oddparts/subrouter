@@ -35,18 +35,19 @@ function goArch() {
 
 function download(baseURL, filename) {
   const url = `${baseURL}/${filename}`;
-  const curl = childProcess.spawnSync("curl", ["-fsL", "--write-out", "%{stderr}%{http_code}", url], {
+  const statusLength = 3;
+  const curl = childProcess.spawnSync("curl", ["-fsL", "--write-out", "%{http_code}", url], {
     encoding: "buffer",
-    maxBuffer: 200 * 1024 * 1024
+    maxBuffer: 200 * 1024 * 1024 + statusLength
   });
   if (curl.status !== 0) {
-    const status = curl.stderr?.toString("utf8");
+    const status = curl.stdout?.subarray(-statusLength).toString("utf8");
     const reason = /^[45]\d\d$/.test(status)
       ? `HTTP ${status}`
       : `curl error ${curl.error?.code || curl.signal || curl.status}`;
     fail(`Failed to download ${filename}: ${reason}`);
   }
-  return curl.stdout;
+  return curl.stdout.subarray(0, -statusLength);
 }
 
 function verifyChecksum(binary, assetName, checksumBody) {

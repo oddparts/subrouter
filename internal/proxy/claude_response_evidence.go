@@ -8,6 +8,34 @@ import (
 	agentclaude "oddparts.dev/subrouter/internal/agents/claude"
 )
 
+// Track request order per exhausted bucket because partial replies can retain older buckets.
+type claudePassiveExhaustion map[string]time.Time
+
+func (e claudePassiveExhaustion) withObservation(windows []accounts.UsageWindow, started time.Time) claudePassiveExhaustion {
+	for _, window := range windows {
+		key := usageWindowMergeKey(window)
+		if window.ExtraUsage != nil || window.UsedPercent < 100 {
+			delete(e, key)
+			continue
+		}
+		if e == nil {
+			e = make(claudePassiveExhaustion)
+		}
+		e[key] = started
+	}
+	return e
+}
+
+func (e claudePassiveExhaustion) latest(windows []accounts.UsageWindow, now time.Time) time.Time {
+	var latest time.Time
+	for _, window := range windows {
+		if at := e[usageWindowMergeKey(window)]; at.After(latest) && now.Before(window.ResetAt) {
+			latest = at
+		}
+	}
+	return latest
+}
+
 // observeClaudeQuotaHeaders learns model-specific quota from real upstream
 // responses, eliminating a later synthetic model probe when possible. It also
 // publishes account-wide reset headers to the scheduler so exhausted accounts
@@ -76,7 +104,9 @@ func (r *AccountRef) observeClaudeQuotaHeaders(routed accounts.Account, header h
 		}
 	}
 	observedAt := now // the headers arrived now, regardless of request duration
+	var passiveExhaustion claudePassiveExhaustion
 	if hadPrevious && claudeSupplementalFreshEnough(existing, now) {
+		passiveExhaustion = existing.passiveExhaustion.withObservation(windows, requestStarted)
 		// Merge partial headers, but do not renew the age of older buckets
 		// unless the reply contains a replacement for every prior bucket.
 		replaced := make(map[string]bool, len(windows))
@@ -90,15 +120,18 @@ func (r *AccountRef) observeClaudeQuotaHeaders(routed accounts.Account, header h
 			}
 		}
 		windows = mergeUsageWindows(existing.windows, windows)
+	} else {
+		passiveExhaustion = passiveExhaustion.withObservation(windows, requestStarted)
 	}
 	if len(windows) > 0 {
 		if r.claudeSupplemental == nil {
 			r.claudeSupplemental = map[string]claudeSupplementalUsage{}
 		}
 		r.claudeSupplemental[key] = claudeSupplementalUsage{
-			windows:        append([]accounts.UsageWindow(nil), windows...),
-			at:             observedAt,
-			requestStarted: requestStarted,
+			windows:           append([]accounts.UsageWindow(nil), windows...),
+			at:                observedAt,
+			requestStarted:    requestStarted,
+			passiveExhaustion: passiveExhaustion,
 		}
 	}
 
@@ -124,6 +157,7 @@ func (r *AccountRef) observeClaudeQuotaHeaders(routed accounts.Account, header h
 				}
 				base = append(base, window)
 			}
+			entry.passiveExhaustion = entry.passiveExhaustion.withObservation(accountWindows, requestStarted)
 			entry.windows = mergeUsageWindows(base, accountWindows)
 			entryAt := now
 			replaced := make(map[string]bool, len(accountWindows))

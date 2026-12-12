@@ -300,3 +300,43 @@ func TestScoreAccountsKeepsOptimisticScoreOnTransientFailure(t *testing.T) {
 	}
 	_ = server
 }
+
+func TestPartialHealthyResponseDoesNotRefreshOldExhaustion(t *testing.T) {
+	account := passiveClaudeAccount("fixture", "fixture")
+	ref := usageCollectionTestRef(t)
+	ref.accounts = []accounts.Account{account}
+	clock := time.Now()
+	ref.collectionNow = func() time.Time { return clock }
+
+	exhausted := passiveClaudeHeader("7d_opus", "1")
+	exhausted.Set("Anthropic-Ratelimit-Unified-7d_opus-Status", "rejected")
+	if _, ok, _, _ := ref.observeClaudeQuotaHeaders(account, exhausted, clock.Add(-time.Second)); !ok {
+		t.Fatal("missing initial Opus exhaustion")
+	}
+	claim, err := ref.claimUsageCollection(account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref.completeUsageCollection(claim, account, []accounts.UsageWindow{{Name: "5h", UsedPercent: 10}}, nil)
+
+	healthy := passiveClaudeHeader("7d_oi", "0.4")
+	if _, ok, _, _ := ref.observeClaudeQuotaHeaders(account, healthy, clock.Add(time.Second)); !ok {
+		t.Fatal("missing later Fable usage")
+	}
+	clock = clock.Add(time.Minute)
+	_, err = ref.claimUsageCollection(account)
+	var deferred *usageCollectionDeferred
+	if !errors.As(err, &deferred) {
+		t.Fatalf("healthy Fable header expedited collection using older Opus exhaustion: %v", err)
+	}
+
+	if _, ok, _, _ := ref.observeClaudeQuotaHeaders(account, exhausted, clock.Add(-2*time.Second)); !ok {
+		t.Fatal("missing newer Opus exhaustion")
+	}
+	if _, ok, _, _ := ref.observeClaudeQuotaHeaders(account, healthy, clock.Add(-time.Second)); !ok {
+		t.Fatal("missing newer Fable usage")
+	}
+	if _, err := ref.claimUsageCollection(account); err != nil {
+		t.Fatalf("new Opus exhaustion did not expedite collection: %v", err)
+	}
+}

@@ -23,7 +23,8 @@ type claudeSupplementalUsage struct {
 	at      time.Time
 	// Request start orders overlapping model observations independently of
 	// when their headers arrive. The at field controls cache freshness.
-	requestStarted time.Time
+	requestStarted    time.Time
+	passiveExhaustion claudePassiveExhaustion
 }
 
 func claudeSupplementalCacheKey(account accounts.Account) string {

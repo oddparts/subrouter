@@ -339,25 +339,20 @@ func usageCollectionDelay(account accounts.Account, windows []accounts.UsageWind
 }
 
 func (r *AccountRef) exhaustedUsageObservedAt(account accounts.Account) time.Time {
+	if account.Provider != accounts.ProviderClaude || account.AuthMode != accounts.AuthModeOAuth {
+		return time.Time{}
+	}
+	now := time.Now()
 	r.usageWindowsMu.Lock()
 	defer r.usageWindowsMu.Unlock()
 	var at time.Time
 	entry := r.usageWindows[account.ID+"\x00"+string(account.Provider)]
-	if entry.credentialKey == usageWindowsCredentialKey(account) && usageCollectionDelay(account, entry.windows) == earlyResetProbeInterval {
-		at = entry.orderAt
-		if at.IsZero() {
-			at = entry.at
-		}
+	if entry.credentialKey == usageWindowsCredentialKey(account) {
+		at = entry.passiveExhaustion.latest(entry.windows, now)
 	}
 	supplemental := r.claudeSupplemental[claudeSupplementalCacheKey(account)]
-	if usageCollectionDelay(account, supplemental.windows) == earlyResetProbeInterval {
-		observedAt := supplemental.requestStarted
-		if observedAt.IsZero() {
-			observedAt = supplemental.at
-		}
-		if observedAt.After(at) {
-			at = observedAt
-		}
+	if supplementalAt := supplemental.passiveExhaustion.latest(supplemental.windows, now); supplementalAt.After(at) {
+		at = supplementalAt
 	}
 	return at
 }

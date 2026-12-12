@@ -762,8 +762,9 @@ type usageWindowsEntry struct {
 	// credentialKey binds an observation to the credential that produced it.
 	// Account IDs survive re-login, so ID-only quota data cannot cross a
 	// credential rotation.
-	credentialKey string
-	observation   accounts.ObservationMeta
+	credentialKey     string
+	observation       accounts.ObservationMeta
+	passiveExhaustion claudePassiveExhaustion
 }
 
 // A temporary upstream usage throttle has a short-lived, account-scoped

@@ -559,14 +559,13 @@ func TestClaudeCodeCurationOffersTheNewestOfEachFamily(t *testing.T) {
 	}
 }
 
-func TestClaudeCodeFailsOverToAnotherRouteForTheSameModel(t *testing.T) {
+func TestClaudeCodeKeepsTheSelectedProviderForTheSameModel(t *testing.T) {
 	up := newCCFakeUpstream(t, map[string]http.HandlerFunc{
 		"/claude/v1/models":   jsonHandler(`{"data":[{"type":"model","id":"claude-haiku-4-5"}]}`),
 		"/kimi/v1/models":     jsonHandler(`{"data":[{"id":"shared-1"}]}`),
 		"/deepseek/v1/models": jsonHandler(`{"data":[{"id":"shared-1","object":"model"}]}`),
 		"/kimi/v1/messages": func(w http.ResponseWriter, _ *http.Request) {
-			w.Header().Set("Retry-After", "60")
-			http.Error(w, `{"error":{"message":"quota exhausted"}}`, http.StatusTooManyRequests)
+			http.Error(w, `{"error":{"code":"invalid_api_key","message":"invalid authentication"}}`, http.StatusUnauthorized)
 		},
 		"/deepseek/v1/chat/completions": func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "text/event-stream")
@@ -583,8 +582,11 @@ func TestClaudeCodeFailsOverToAnotherRouteForTheSameModel(t *testing.T) {
 		t.Fatalf("a model on two routes should be offered once: %s", list.Body.String())
 	}
 	rec := ccPost(t, h, `{"model":"claude-sr.kimi.shared-1","max_tokens":20,"stream":false,"messages":[{"role":"user","content":"hi"}]}`, nil)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "from deepseek") {
-		t.Fatalf("no failover to the other route: %d %s", rec.Code, rec.Body.String())
+	if up.last("/deepseek/v1/chat/completions") != "" {
+		t.Fatal("Kimi alias reached DeepSeek")
+	}
+	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "permission_error") {
+		t.Fatalf("Kimi refusal: status=%d body=%s", rec.Code, rec.Body.String())
 	}
 }
 

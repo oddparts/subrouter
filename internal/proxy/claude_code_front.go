@@ -174,7 +174,8 @@ func (s Server) serveClaudeCode(w http.ResponseWriter, r *http.Request) bool {
 	}
 	for _, candidate := range aliases {
 		routeName, candidateID, candidateAlias := parseClaudeCodeModel(candidate)
-		if target, ok := s.claudeCodeRoute(r.Context(), routeName); ok && target.AuthMode == requestedRoute.AuthMode {
+		if target, ok := s.claudeCodeRoute(r.Context(), routeName); ok &&
+			target.AccountProvider == requestedRoute.AccountProvider && target.AuthMode == requestedRoute.AuthMode {
 			if bound, err := s.claudeCodeLeaseRoute(r, target); err == nil {
 				candidates = append(candidates, ccCandidate{bound, candidateID, candidateAlias})
 			}

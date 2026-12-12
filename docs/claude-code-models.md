@@ -33,10 +33,11 @@ keep last-good metadata for up to 24 hours. Credential and policy changes invali
 skip inference quota collection.
 
 The gateway translates non-Claude requests through the existing account router.
-The selected route determines the credential mode. Pins, leases, and no-retry
-restrictions apply to translated requests. An interrupted stream reports an
-error before an incomplete tool call can finish. A model's context window
-triggers Claude Code compaction when the prompt reaches the limit.
+The selected route determines the credential pool. Retries stay in that pool
+when providers list the same model ID. Pins, leases, and no-retry restrictions
+apply to translated requests. An interrupted stream reports an error before
+an incomplete tool call can finish. A model's context window triggers Claude
+Code compaction when the prompt reaches the limit.
 
 Auto-mode classifier requests use the Claude model requested by the client.
 An operator can set `SUBROUTER_CLAUDE_CODE_CLASSIFY_WITH_SESSION_MODEL=1` on

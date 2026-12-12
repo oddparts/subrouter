@@ -89,14 +89,8 @@ func (s Server) poolExhaustedError(provider accounts.Provider, candidates []acco
 	return newPoolExhaustedError(provider, s.poolNextAvailable(candidates, poolModel, now), now)
 }
 
-// poolNextAvailable is the earliest time any candidate OAuth account stops
-// being exhausted. One account is usable again only when all of its
-// exhausting conditions clear: every measured usage window at zero headroom
-// (short/5h and weekly alike, read from the measured scores without the
-// request-time overlays) and any request-time mark (an upstream 429's reset,
-// credential or model exclusion). Accounts with any unknown part are skipped;
-// zero means no account's recovery time is known, and the caller must not
-// guess.
+// poolNextAvailable finds the first account whose measured windows and routing
+// holds all have a known end. Qwen plan keys use explicit holds only.
 func (s Server) poolNextAvailable(candidates []accounts.Account, poolModel string, now time.Time) time.Time {
 	base := s.Scheduler
 	if s.SchedulerRef != nil {
@@ -105,13 +99,17 @@ func (s Server) poolNextAvailable(candidates []accounts.Account, poolModel strin
 	base = base.ForModel(poolModel)
 	var earliest time.Time
 	for _, account := range candidates {
-		if account.AuthMode != accounts.AuthModeOAuth {
+		provider := schedulerAccountProvider(account.Provider)
+		if account.AuthMode != accounts.AuthModeOAuth && (account.AuthMode != accounts.AuthModeAPIKey || !qwenPlanProvider(provider)) {
 			continue
 		}
-		provider := schedulerAccountProvider(account.Provider)
-		clears, known := base.ScoreFor(provider, account.ID).ExhaustionClearsAt()
-		if !known {
-			continue
+		var clears time.Time
+		if account.AuthMode == accounts.AuthModeOAuth {
+			var known bool
+			clears, known = base.ScoreFor(provider, account.ID).ExhaustionClearsAt()
+			if !known {
+				continue
+			}
 		}
 		if s.SchedulerRef != nil {
 			if mark, blocked := s.SchedulerRef.ExplicitBlockedUntilFor(provider, account.ID, poolModel, now); blocked && mark.After(clears) {

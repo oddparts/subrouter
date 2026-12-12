@@ -1083,6 +1083,10 @@ func (r *SchedulerRef) markExhaustedUntilLocked(provider account.Provider, accou
 		r.exhaustedUntil = make(map[string]time.Time)
 	}
 	key := poolScopedExhaustionKey(provider, accountID, poolKey)
+	if poolKey == "" && provider.Family() == account.ProviderQwen && provider != account.ProviderQwenOAuth &&
+		r.exhaustedUntil[key].After(until) {
+		return
+	}
 	delete(r.membershipQuota, key)
 	// A session-level rejection cannot shorten a weekly-cooked block the
 	// account is already known to be under.
@@ -1220,6 +1224,11 @@ func (r *SchedulerRef) markCredentialExhaustedForSnapshot(
 	}
 	if r.credentialExhaustedUntil == nil {
 		r.credentialExhaustedUntil = make(map[string]time.Time)
+	}
+	// Late auth errors or fallback quota holds can carry shorter deadlines.
+	if model == "" && provider.Family() == account.ProviderQwen && provider != account.ProviderQwenOAuth &&
+		r.credentialExhaustedUntil[key].After(until) {
+		return true
 	}
 	r.credentialExhaustedUntil[key] = until
 	r.updatedAt = time.Now()

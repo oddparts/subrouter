@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -772,7 +773,8 @@ func TestQwenTokenMonthlyQuotaUsesRetryAfter(t *testing.T) {
 			req.Header.Set("Content-Type", "application/json")
 			rec := httptest.NewRecorder()
 			start := time.Now()
-			server.Handler().ServeHTTP(rec, req)
+			handler := server.Handler()
+			handler.ServeHTTP(rec, req)
 			if rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") != tc.retryAfter || rec.Body.String() != body {
 				t.Fatalf("response = %d, Retry-After %q, body %q", rec.Code, rec.Header().Get("Retry-After"), rec.Body.String())
 			}
@@ -783,6 +785,17 @@ func TestQwenTokenMonthlyQuotaUsesRetryAfter(t *testing.T) {
 			}
 			if held && (until.Before(start.Add(tc.delay)) || until.After(time.Now().Add(tc.delay))) {
 				t.Fatalf("account hold ends at %v, want %s after the response arrived", until, tc.delay)
+			}
+
+			if held {
+				req := httptest.NewRequest(http.MethodPost, "/qwen-token/v1/chat/completions", strings.NewReader(`{"model":"qwen3.7-plus","messages":[]}`))
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, req)
+				retryAfter, err := strconv.Atoi(rec.Header().Get("Retry-After"))
+				delay := time.Duration(retryAfter) * time.Second
+				if rec.Code != http.StatusServiceUnavailable || err != nil || delay < time.Until(until) || delay > tc.delay {
+					t.Fatalf("pool response = %d, Retry-After %q, want the account hold's remaining time", rec.Code, rec.Header().Get("Retry-After"))
+				}
 			}
 		})
 	}

@@ -147,7 +147,7 @@ func modelStudioQuotaExpiry(window string, header http.Header, now time.Time) (t
 		}
 		return midnight.AddDate(0, 0, days), true
 	case "month":
-		if until := parseRetryAfter(strings.TrimSpace(header.Get("Retry-After")), now); !until.IsZero() {
+		if until := retryAfterExpiry(header, now); !until.IsZero() {
 			return until, true
 		}
 		return now.Add(24 * time.Hour), true

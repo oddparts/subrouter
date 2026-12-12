@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/sha1"
 	"crypto/sha256"
@@ -236,6 +237,19 @@ esac
 		"--old-generation-check", fakeClient, "action", "cleanup", "10ms",
 	})
 	if err != nil {
+		if fixedGoldenFailure(err) == "baseline_chunk_samples_missing" {
+			if events, openErr := os.Open(filepath.Join(artifacts, "gate-events.jsonl")); openErr == nil {
+				defer events.Close()
+				scanner := bufio.NewScanner(events)
+				for scanner.Scan() {
+					var event struct{ Kind string }
+					if json.Unmarshal(scanner.Bytes(), &event) == nil && event.Kind == "continuity_baseline_missing" {
+						t.Logf("baseline timing: %s", scanner.Bytes())
+						break
+					}
+				}
+			}
+		}
 		result, _ := os.ReadFile(filepath.Join(artifacts, "result.json"))
 		t.Fatalf("golden harness: %v\n%s", err, result)
 	}

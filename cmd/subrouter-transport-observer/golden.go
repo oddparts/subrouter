@@ -3608,8 +3608,24 @@ func startGoldenContinuityMonitors(runner *goldenRunner, sessions []*goldenSessi
 		if _, err := validatedGoldenResponseRequests(session, 1); err != nil {
 			return nil, failGolden("baseline_response_request_invalid")
 		}
-		stamps := goldenSessionResponseChunkTimes(session, time.Time{}, baselineEnd)
+		chunks := goldenSessionResponseChunks(session)
+		stamps := goldenResponseChunkTimes(chunks, time.Time{}, baselineEnd)
 		if len(stamps) < goldenBaselineChunkSamples {
+			if runner != nil && runner.evidence != nil {
+				all := goldenResponseChunkTimes(chunks, time.Time{}, time.Time{})
+				first, last := "", ""
+				if len(all) > 0 {
+					first = all[0].UTC().Format(time.RFC3339Nano)
+					last = all[len(all)-1].UTC().Format(time.RFC3339Nano)
+				}
+				_ = runner.evidence.write(map[string]any{
+					"kind": "continuity_baseline_missing", "label": session.label,
+					"baseline_chunks": len(stamps), "timestamped_chunks": len(all),
+					"recorded_chunks": len(chunks),
+					"baseline_cutoff": baselineEnd.UTC().Format(time.RFC3339Nano),
+					"first_chunk_at":  first, "last_chunk_at": last,
+				})
+			}
 			return nil, failGolden("baseline_chunk_samples_missing")
 		}
 		preP99 := goldenP99Gap(stamps)
@@ -3731,7 +3747,10 @@ func stopGoldenContinuityMonitors(monitors []*goldenContinuityMonitor, start, en
 }
 
 func goldenSessionResponseChunkTimes(session *goldenSession, after, before time.Time) []time.Time {
-	chunks := goldenSessionResponseChunks(session)
+	return goldenResponseChunkTimes(goldenSessionResponseChunks(session), after, before)
+}
+
+func goldenResponseChunkTimes(chunks []transportEvent, after, before time.Time) []time.Time {
 	result := make([]time.Time, 0, len(chunks))
 	for _, chunk := range chunks {
 		stamp, _ := time.Parse(time.RFC3339Nano, chunk.Timestamp)

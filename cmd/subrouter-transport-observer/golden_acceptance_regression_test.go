@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1006,6 +1007,61 @@ func TestGoldenActivationSpanRequiresChunksOnBothSides(t *testing.T) {
 	session := &goldenSession{observer: &runningGoldenObserver{stats: stats}, done: make(chan struct{})}
 	if err := requireGoldenSessionSpans(session, boundary); err == nil {
 		t.Fatal("accepted a request with only old-side response bytes")
+	}
+}
+
+func TestGoldenMissingBaselineRecordsTimingEvidence(t *testing.T) {
+	cutoff := time.Date(2026, time.November, 28, 0, 0, 1, 0, time.UTC)
+	stats := newObserverStats()
+	event := transportEvent{
+		Kind: "request_started", Timestamp: cutoff.Add(-time.Second).Format(time.RFC3339Nano),
+		Transport: "websocket", Method: "GET", Path: "/v1/responses",
+		RequestID: "request-private", ConnectionID: strings.Repeat("a", 64),
+	}
+	stats.observe(event)
+	event.Kind = "response_chunk"
+	event.Bytes = 1
+	last := cutoff.Add(time.Millisecond)
+	event.Timestamp = last.Format(time.RFC3339Nano)
+	stats.observe(event)
+	first := cutoff.Add(-time.Duration(goldenBaselineChunkSamples-2) * time.Millisecond)
+	for index := range goldenBaselineChunkSamples - 1 {
+		event.Timestamp = first.Add(time.Duration(index) * time.Millisecond).Format(time.RFC3339Nano)
+		stats.observe(event)
+	}
+	event.Timestamp = "malformed"
+	stats.observe(event)
+
+	var evidence bytes.Buffer
+	runner := &goldenRunner{evidence: &jsonlRecorder{writer: &evidence}}
+	session := &goldenSession{
+		label: "rehearsal-local-websocket", transport: "websocket",
+		observer: &runningGoldenObserver{stats: stats},
+	}
+	monitors, err := startGoldenContinuityMonitors(runner, []*goldenSession{session}, cutoff)
+	if got := fixedGoldenFailure(err); got != "baseline_chunk_samples_missing" || len(monitors) != 0 {
+		t.Fatalf("failure = %q, monitors = %d", got, len(monitors))
+	}
+
+	var receipt map[string]any
+	if err := json.Unmarshal(evidence.Bytes(), &receipt); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]any{
+		"kind": "continuity_baseline_missing", "label": session.label,
+		"baseline_chunks":    float64(goldenBaselineChunkSamples - 1),
+		"timestamped_chunks": float64(goldenBaselineChunkSamples),
+		"recorded_chunks":    float64(goldenBaselineChunkSamples + 1),
+		"baseline_cutoff":    cutoff.Format(time.RFC3339Nano),
+		"first_chunk_at":     first.Format(time.RFC3339Nano), "last_chunk_at": last.Format(time.RFC3339Nano),
+	}
+	if len(receipt) != len(want) {
+		t.Fatalf("diagnostic fields = %v, want %v", receipt, want)
+	}
+	for field, value := range want {
+		if receipt[field] != value {
+			t.Errorf("%s = %v, want %v", field, receipt[field], value)
+		}
 	}
 }
 

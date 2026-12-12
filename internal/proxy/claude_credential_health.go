@@ -541,7 +541,8 @@ func (r *AccountRef) claudeFableProbeWithFreshness(ctx context.Context, client *
 		var deferred *usageCollectionDeferred
 		if ownedResource == "usage" && errors.As(err, &deferred) &&
 			claim.record.CredentialKey == usageWindowsCredentialKey(account) && deferred.meta.State == accounts.ObservationFresh &&
-			r.collectionClock().Sub(deferred.meta.ObservedAt) < min(usageWindowsTTL, usageCollectionDelay(account, claim.record.Windows)) {
+			r.collectionClock().Sub(deferred.meta.ObservedAt) < min(usageWindowsTTL, usageCollectionDelay(account, claim.record.Windows)) &&
+			!r.claudeSupplementalObservedAfter(account, deferred.meta.AttemptedAt) {
 			return claim.record.Windows, false, nil
 		}
 		return nil, false, err

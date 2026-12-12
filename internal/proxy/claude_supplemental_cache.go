@@ -126,6 +126,12 @@ func claudeSupplementalFreshEnough(cached claudeSupplementalUsage, now time.Time
 	return now.Sub(cached.at) < ttl
 }
 
+func (r *AccountRef) claudeSupplementalObservedAfter(account accounts.Account, started time.Time) bool {
+	r.usageWindowsMu.Lock()
+	defer r.usageWindowsMu.Unlock()
+	return r.claudeSupplemental[claudeSupplementalCacheKey(account)].requestStarted.After(started)
+}
+
 func (r *AccountRef) cachedClaudeSupplemental(account accounts.Account, now time.Time) ([]accounts.UsageWindow, bool) {
 	windows, _, ok := r.cachedClaudeSupplementalWithObservation(account, now)
 	return windows, ok

@@ -418,6 +418,42 @@ func TestClaudeUsageRefreshKeepsSupplementalMessagesCadence(t *testing.T) {
 	}
 }
 
+func TestDeferredClaudeMessagesProbeKeepsNewerPassiveExhaustion(t *testing.T) {
+	transport := &supplementalProbeCounter{includeSupplemental: true, primaryUsed: 10}
+	ref := claudeCollectionTestRef(t)
+	client := &http.Client{Transport: transport}
+	account := probeAccount()
+	ref.accounts = []accounts.Account{account}
+	windows, fresh, err := ref.FetchUsageWindowsCached(t.Context(), client, account)
+	fable, ok := fableUsageWindow(windows)
+	if err != nil || !fresh || !ok || fable.UsedPercent != 30 || transport.probeCalls != 1 {
+		t.Fatalf("initial Fable probe: usage=%+v fresh=%t calls=%d err=%v", fable, fresh, transport.probeCalls, err)
+	}
+
+	header := passiveClaudeHeader("7d_oi", "1")
+	header.Set("Anthropic-Ratelimit-Unified-7d_oi-Status", "rejected")
+	if _, ok, _, _ := ref.observeClaudeQuotaHeaders(account, header, time.Now()); !ok {
+		t.Fatal("missing passive Fable exhaustion")
+	}
+
+	advanceUsageCollectionTestClock(ref, 62*time.Second)
+	key := claudeSupplementalCacheKey(account)
+	ref.usageWindowsMu.Lock()
+	cached := ref.claudeSupplemental[key]
+	cached.at = cached.at.Add(-61 * time.Second)
+	ref.claudeSupplemental[key] = cached
+	ref.usageWindowsMu.Unlock()
+
+	transport.primaryUsed = 15
+	windows, fresh, err = ref.FetchUsageWindowsCached(t.Context(), client, account)
+	fable, ok = fableUsageWindow(windows)
+	if err != nil || fresh || (ok && fable.UsedPercent < 100) || len(windows) == 0 || windows[0].UsedPercent != 15 ||
+		transport.usageCalls != 2 || transport.probeCalls != 1 {
+		t.Fatalf("deferred probe overrode passive exhaustion: windows=%+v fresh=%t usage calls=%d probe calls=%d err=%v",
+			windows, fresh, transport.usageCalls, transport.probeCalls, err)
+	}
+}
+
 func TestClaudeExhaustedSupplementalRechecksForEarlyReset(t *testing.T) {
 	transport := &supplementalProbeCounter{includeSupplemental: true, primaryUsed: 30}
 	ref := claudeCollectionTestRef(t)

@@ -1,18 +1,15 @@
-//go:build claudeintegration
+//go:build claudeintegration && linux
 
 package proxy
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"os/exec"
-	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,24 +17,21 @@ import (
 	"time"
 
 	"oddparts.dev/subrouter/internal/accounts"
+	"oddparts.dev/subrouter/internal/testutil/claudecode"
 )
 
 func TestClaudeCodeClientDiscoveryAndCompaction(t *testing.T) {
-	binary := os.Getenv("CLAUDE_CODE_TEST_BINARY")
-	if !filepath.IsAbs(binary) {
-		t.Fatal("set CLAUDE_CODE_TEST_BINARY to the absolute path of the pinned Claude Code executable")
-	}
-
 	const model, label, window = "fixture-1", "Local Integration Model", 32768
 	const alias = "claude-sr.deepseek." + model
 	const gatewayCredential = "test-gateway"
 	const upstreamCredential = "test-deepseek"
 
-	var overflow, summaries, resumed atomic.Int32
+	var inference, overflow, summaries, resumed atomic.Int32
 	upstream := newCCFakeUpstream(t, map[string]http.HandlerFunc{
 		"/claude/v1/models":   jsonHandler(`{"data":[]}`),
 		"/deepseek/v1/models": jsonHandler(fmt.Sprintf(`{"data":[{"id":%q,"display_name":%q,"context_window":%d}]}`, model, label, window)),
 		"/deepseek/v1/chat/completions": func(w http.ResponseWriter, r *http.Request) {
+			inference.Add(1)
 			if r.Header.Get("Authorization") != "Bearer "+upstreamCredential {
 				t.Error("translated request used the wrong credential")
 				w.WriteHeader(http.StatusUnauthorized)
@@ -101,63 +95,134 @@ func TestClaudeCodeClientDiscoveryAndCompaction(t *testing.T) {
 		},
 		Sessions: newSessionStore(t), MaxBodyBytes: 1 << 20,
 	}.Handler()
-	clientDir := t.TempDir()
-	var catalogReady sync.Once
+	catalogDelivered := make(chan struct{})
+	var catalogOnce sync.Once
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		router.ServeHTTP(w, r)
 		if r.Method == http.MethodGet && r.URL.Path == "/claude-code/v1/models" {
-			catalogReady.Do(func() {
+			catalogOnce.Do(func() {
 				if err := http.NewResponseController(w).Flush(); err != nil {
 					t.Errorf("flush client catalog: %v", err)
 					return
 				}
-				if err := os.WriteFile(filepath.Join(clientDir, "catalog-ready"), nil, 0o600); err != nil {
-					t.Errorf("signal client catalog completion: %v", err)
-				}
+				close(catalogDelivered)
 			})
 		}
 	}))
 	t.Cleanup(server.Close)
 	t.Cleanup(claudeCodeBackground.Wait)
 
-	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "python3", "-B", "../../tools/claude-code-integration.py", binary, server.URL+"/claude-code", gatewayCredential, claudeCodeTestedClientVersion, alias, label, clientDir)
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("native client integration: %v\n%s", err, output)
-	}
-	if overflow.Load() != 1 || summaries.Load() != 1 || resumed.Load() != 1 {
-		t.Fatalf("upstream calls: overflow=%d summary=%d resumed=%d, want one each", overflow.Load(), summaries.Load(), resumed.Load())
-	}
-	before := upstream.last("/deepseek/v1/chat/completions")
-	body := fmt.Appendf(nil, `{"model":%q,"max_tokens":16,"messages":[{"role":"user","content":%q}]}`, alias, strings.Repeat("word ", window))
-	request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL+"/claude-code/v1/messages", bytes.NewReader(body))
-	if err != nil {
-		t.Fatal(err)
-	}
-	request.Header.Set("Authorization", "Bearer "+gatewayCredential)
-	request.Header.Set("Content-Type", "application/json")
-	response, err := server.Client().Do(request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer response.Body.Close()
-	var failure struct {
-		Error struct {
-			Type    string `json:"type"`
-			Message string `json:"message"`
-		} `json:"error"`
-	}
-	if err := json.NewDecoder(response.Body).Decode(&failure); err != nil {
-		t.Fatal("decode context-limit error:", err)
-	}
-	var estimate, limit int
-	_, err = fmt.Sscanf(failure.Error.Message, "prompt is too long: %d tokens > %d maximum", &estimate, &limit)
-	if err != nil || response.StatusCode != http.StatusBadRequest || failure.Error.Type != "invalid_request_error" || estimate <= window || limit != window {
-		t.Fatalf("catalog context window check returned %d %q (%v)", response.StatusCode, failure.Error.Message, err)
-	}
-	if upstream.last("/deepseek/v1/chat/completions") != before {
-		t.Fatal("the gateway forwarded an over-window prompt")
+	client := claudecode.New(t, server.URL+"/claude-code", gatewayCredential, claudeCodeTestedClientVersion)
+	t.Run("picker", func(t *testing.T) {
+		picker := client.StartTerminal(t)
+		picker.WaitFor("❯")
+		openPicker := func() {
+			picker.Send("/model")
+			picker.WaitFor("/model")
+			picker.Send("\r")
+		}
+		openPicker()
+		picker.WaitFor("Select model")
+		select {
+		case <-catalogDelivered:
+		case <-time.After(12 * time.Second):
+			t.Fatal("Claude Code did not fetch the gateway catalog")
+		}
+
+		var screen string
+		// The picker snapshots the catalog, including while the client processes a response.
+		for range 3 {
+			picker.Send("\x1b")
+			picker.WaitFor("❯")
+			openPicker()
+			if visible, ok := picker.WaitForWithin(4*time.Second, "Select model", label); ok {
+				screen = visible
+				break
+			}
+		}
+		if screen == "" {
+			t.Fatalf("reopened model picker did not show %q", label)
+		}
+		entry := regexp.MustCompile(`(?:^|[^0-9])([1-9])\.` + regexp.QuoteMeta(claudecode.VisibleText(label))).FindStringSubmatch(screen)
+		if entry == nil {
+			t.Fatal("discovered model was missing a selection shortcut")
+		}
+		picker.Send(entry[1])
+		picker.WaitFor("Set model to " + label)
+	})
+	t.Run("compaction", func(t *testing.T) {
+		stream := client.StartJSON(t, "--model", alias, "--system-prompt", "Fixture instructions")
+		if claudeCodeTurn(t, stream, "fixture-original remembers the word MAPLE", "fixture-ready MAPLE") {
+			t.Fatal("Claude Code compacted the first turn")
+		}
+		if !claudeCodeTurn(t, stream, "fixture-continue", "fixture-resumed") {
+			t.Fatal("Claude Code did not report an automatic compaction boundary")
+		}
+		stream.CloseAndWait()
+		if overflow.Load() != 1 || summaries.Load() != 1 || resumed.Load() != 1 {
+			t.Fatalf("upstream calls: overflow=%d summary=%d resumed=%d, want one each", overflow.Load(), summaries.Load(), resumed.Load())
+		}
+	})
+	t.Run("context limit", func(t *testing.T) {
+		before := inference.Load()
+		body := fmt.Appendf(nil, `{"model":%q,"max_tokens":16,"messages":[{"role":"user","content":%q}]}`, alias, strings.Repeat("word ", window))
+		request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL+"/claude-code/v1/messages", bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		request.Header.Set("Authorization", "Bearer "+gatewayCredential)
+		request.Header.Set("Content-Type", "application/json")
+		response, err := server.Client().Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer response.Body.Close()
+		var failure struct {
+			Error struct {
+				Type    string `json:"type"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if err := json.NewDecoder(response.Body).Decode(&failure); err != nil {
+			t.Fatal("decode context-limit error:", err)
+		}
+		var estimate, limit int
+		_, err = fmt.Sscanf(failure.Error.Message, "prompt is too long: %d tokens > %d maximum", &estimate, &limit)
+		if err != nil || response.StatusCode != http.StatusBadRequest || failure.Error.Type != "invalid_request_error" || estimate <= window || limit != window {
+			t.Fatalf("catalog context window check returned %d %q (%v)", response.StatusCode, failure.Error.Message, err)
+		}
+		if inference.Load() != before {
+			t.Fatal("the gateway forwarded an over-window prompt")
+		}
+	})
+}
+
+func claudeCodeTurn(t *testing.T, client *claudecode.JSONStream, prompt, want string) bool {
+	t.Helper()
+	client.Send(map[string]any{
+		"type": "user", "message": map[string]string{"role": "user", "content": prompt},
+		"session_id": "", "parent_tool_use_id": nil,
+	})
+	deadline := time.Now().Add(20 * time.Second)
+	autoCompacted := false
+	for {
+		var event struct {
+			Type            string `json:"type"`
+			Subtype         string `json:"subtype"`
+			Result          string `json:"result"`
+			CompactMetadata struct {
+				Trigger string `json:"trigger"`
+			} `json:"compact_metadata"`
+		}
+		client.Read(deadline, &event)
+		switch {
+		case event.Type == "system" && event.Subtype == "compact_boundary":
+			autoCompacted = autoCompacted || event.CompactMetadata.Trigger == "auto"
+		case event.Type == "result":
+			if event.Subtype != "success" || event.Result != want {
+				t.Fatalf("Claude Code did not return %q (result subtype %q)", want, event.Subtype)
+			}
+			return autoCompacted
+		}
 	}
 }

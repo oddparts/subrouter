@@ -6,7 +6,7 @@ IMAGE_PLATFORM ?= linux/$(shell go env GOARCH)
 GO_TEST ?= go test
 export CGO_ENABLED := 0
 
-.PHONY: build install test check snapshot artifacts image image-check release run accounts mock-upstream
+.PHONY: build install test check integration-check snapshot artifacts image image-check release run accounts mock-upstream
 
 build:
 	$(GORELEASER) build --snapshot --single-target --output bin/subrouter
@@ -21,6 +21,9 @@ check:
 	@files=$$(gofmt -l .); test -z "$$files" || { printf '%s\n' "$$files"; exit 1; }
 	go vet ./...
 	$(MAKE) test
+
+integration-check:
+	./ci/integration/check.sh
 
 snapshot:
 	$(GORELEASER) release --snapshot --clean

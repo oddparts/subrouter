@@ -41,10 +41,16 @@ Claude model. Inference usage is recorded against the backend that answers.
 
 ## Claude Code updates
 
-CI runs Claude Code 2.1.332 on Linux against Subrouter with disposable client
-settings and a local fixture backend. It opens and reopens `/model`, checks the
-catalog's context limit, and verifies that Claude Code automatically compacts
-and retries a turn with the returned summary after a context-limit error.
+Run the integration suite with `make integration-check`. The Go test starts
+Subrouter and a fixture backend inside a container with loopback networking.
+It selects a model in the real Claude Code picker, checks the catalog's context
+limit, and verifies that an overflow triggers compaction and a retry using the
+returned summary.
+
+The first run on a container engine builds the pinned Linux amd64 fixture
+image. Subsequent runs on that engine reuse it. Set `CONTAINER_ENGINE=podman`
+to use Podman or `INTEGRATION_FIXTURE_IMAGE` to use a prebuilt fixture already
+in the container store. On ARM machines, the engine needs amd64 emulation.
 
 The mount returns `X-Subrouter-Claude-Code-Compatibility: 2.1.332`, the version
 used to identify the request and picker formats. Claude Code 2.1.332 can take

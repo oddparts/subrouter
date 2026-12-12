@@ -41,6 +41,11 @@ Claude model. Inference usage is recorded against the backend that answers.
 
 ## Claude Code updates
 
+CI runs Claude Code 2.1.332 on Linux against Subrouter with disposable client
+settings and a local fixture backend. It opens and reopens `/model`, checks the
+catalog's context limit, and verifies that Claude Code automatically compacts
+and retries a turn with the returned summary after a context-limit error.
+
 The mount returns `X-Subrouter-Claude-Code-Compatibility: 2.1.332`, the version
 used to identify the request and picker formats. Claude Code 2.1.332 can take
 a snapshot of the picker before discovery ends. Close `/model` and open it

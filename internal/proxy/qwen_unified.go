@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -134,7 +136,7 @@ func (p qwenErrorEnvelope) quotaFailureFor(provider accounts.Provider) bool {
 
 // Weekly quota resets Monday at midnight UTC+8. Hour and month waits
 // provide a recheck when the provider gives no deadline.
-func modelStudioQuotaExpiry(window string, header http.Header, now time.Time) (time.Time, bool) {
+func modelStudioQuotaExpiry(window string, now time.Time) (time.Time, bool) {
 	switch window {
 	case "hour":
 		return now.Add(30 * time.Minute), true
@@ -147,9 +149,6 @@ func modelStudioQuotaExpiry(window string, header http.Header, now time.Time) (t
 		}
 		return midnight.AddDate(0, 0, days), true
 	case "month":
-		if until := retryAfterExpiry(header, now); !until.IsZero() {
-			return until, true
-		}
 		return now.Add(24 * time.Hour), true
 	case "free":
 		return now.Add(8 * 24 * time.Hour), true
@@ -175,25 +174,66 @@ func responseQwenQuotaFailure(response *http.Response, provider accounts.Provide
 	return payload.quotaFailureFor(provider), err
 }
 
-func qwenQuotaExpiry(provider accounts.Provider, header http.Header, body []byte, now time.Time) (time.Time, bool) {
+type qwenQuotaHold struct {
+	until         time.Time
+	monthly       bool
+	authoritative bool
+}
+
+const modelStudioMonthlyQuotaMax = 31 * 24 * time.Hour
+
+func modelStudioMonthlyRetryAfter(header http.Header, now time.Time) time.Time {
+	raw := strings.TrimSpace(header.Get("Retry-After"))
+	if seconds, err := strconv.ParseUint(raw, 10, 64); err == nil || errors.Is(err, strconv.ErrRange) {
+		if seconds == 0 {
+			return time.Time{}
+		}
+		return now.Add(time.Duration(min(seconds, uint64(modelStudioMonthlyQuotaMax/time.Second))) * time.Second)
+	}
+	until, err := http.ParseTime(raw)
+	if err != nil || !until.After(now) {
+		return time.Time{}
+	}
+	if maximum := now.Add(modelStudioMonthlyQuotaMax); until.After(maximum) {
+		return maximum
+	}
+	return until
+}
+
+func qwenQuotaExpiry(provider accounts.Provider, header http.Header, body []byte, now time.Time) (qwenQuotaHold, bool) {
 	var payload qwenErrorEnvelope
 	if json.Unmarshal(qwenErrorJSON(body), &payload) != nil || !payload.quotaFailureFor(provider) {
-		return time.Time{}, false
+		return qwenQuotaHold{}, false
 	}
+	window := ""
+	if qwenPlanProvider(provider) {
+		window = payload.quotaWindow()
+	}
+	hold := qwenQuotaHold{monthly: window == "month"}
 	if payload.Error.Quota.ResetAt <= 0 {
-		if !qwenPlanProvider(provider) {
-			return time.Time{}, false
+		if hold.monthly {
+			if until := modelStudioMonthlyRetryAfter(header, now); !until.IsZero() {
+				hold.until, hold.authoritative = until, true
+				return hold, true
+			}
 		}
-		return modelStudioQuotaExpiry(payload.quotaWindow(), header, now)
+		until, ok := modelStudioQuotaExpiry(window, now)
+		hold.until = until
+		return hold, ok
 	}
 	until := time.Unix(payload.Error.Quota.ResetAt, 0)
 	if until.Before(now.Add(time.Minute)) {
 		until = now.Add(time.Minute)
 	}
-	if until.After(now.Add(8 * 24 * time.Hour)) {
-		until = now.Add(8 * 24 * time.Hour)
+	maximum := now.Add(8 * 24 * time.Hour)
+	if hold.monthly {
+		maximum = now.Add(modelStudioMonthlyQuotaMax)
 	}
-	return until, true
+	if until.After(maximum) {
+		until = maximum
+	}
+	hold.until, hold.authoritative = until, true
+	return hold, true
 }
 
 func qwenQuotaFailureJSON(provider accounts.Provider, body []byte) bool {

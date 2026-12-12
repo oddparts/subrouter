@@ -52,6 +52,7 @@ type SchedulerRef struct {
 	// Temporary credential exclusions apply only while their fingerprint is
 	// current. Model-specific exclusions append the normalized model to the key.
 	credentialExhaustedUntil map[string]time.Time
+	monthlyQuotaHolds        map[string]monthlyQuotaHold
 	credentialFingerprints   map[string]string
 	credentialRevision       uint64
 	// accountUnavailableUntil records account-state exclusions, such as an
@@ -533,6 +534,14 @@ func (r *SchedulerRef) pruneExpired(now time.Time) {
 		}
 	}
 	if !anyExpired {
+		for _, hold := range r.monthlyQuotaHolds {
+			if !hold.until.After(now) {
+				anyExpired = true
+				break
+			}
+		}
+	}
+	if !anyExpired {
 		for _, until := range r.accountUnavailableUntil {
 			if !until.After(now) {
 				anyExpired = true
@@ -587,6 +596,11 @@ func (r *SchedulerRef) pruneExpired(now time.Time) {
 	for key, until := range r.credentialExhaustedUntil {
 		if !until.After(now) {
 			delete(r.credentialExhaustedUntil, key)
+		}
+	}
+	for key, hold := range r.monthlyQuotaHolds {
+		if !hold.until.After(now) {
+			delete(r.monthlyQuotaHolds, key)
 		}
 	}
 	for key, until := range r.accountUnavailableUntil {
@@ -1083,10 +1097,6 @@ func (r *SchedulerRef) markExhaustedUntilLocked(provider account.Provider, accou
 		r.exhaustedUntil = make(map[string]time.Time)
 	}
 	key := poolScopedExhaustionKey(provider, accountID, poolKey)
-	if poolKey == "" && provider.Family() == account.ProviderQwen && provider != account.ProviderQwenOAuth &&
-		r.exhaustedUntil[key].After(until) {
-		return
-	}
 	delete(r.membershipQuota, key)
 	// A session-level rejection cannot shorten a weekly-cooked block the
 	// account is already known to be under.
@@ -1225,11 +1235,6 @@ func (r *SchedulerRef) markCredentialExhaustedForSnapshot(
 	if r.credentialExhaustedUntil == nil {
 		r.credentialExhaustedUntil = make(map[string]time.Time)
 	}
-	// Late auth errors or fallback quota holds can carry shorter deadlines.
-	if model == "" && provider.Family() == account.ProviderQwen && provider != account.ProviderQwenOAuth &&
-		r.credentialExhaustedUntil[key].After(until) {
-		return true
-	}
 	r.credentialExhaustedUntil[key] = until
 	r.updatedAt = time.Now()
 	return true
@@ -1300,6 +1305,59 @@ func credentialFingerprint(token string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+type monthlyQuotaHold struct {
+	until         time.Time
+	fingerprint   string
+	authoritative bool
+}
+
+// MarkMonthlyQuotaUntil records quota for an account without a managed snapshot.
+func (r *SchedulerRef) MarkMonthlyQuotaUntil(provider account.Provider, accountID string, until time.Time, authoritative bool) {
+	if r == nil || accountID == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.markMonthlyQuotaLocked(provider, accountID, "", until, authoritative)
+}
+
+// MarkCredentialMonthlyQuotaForSnapshot fences a monthly hold to its exact key.
+func (r *SchedulerRef) MarkCredentialMonthlyQuotaForSnapshot(
+	provider account.Provider,
+	accountID, credentialIdentity string,
+	until time.Time,
+	authoritative bool,
+	accountGeneration, credentialRevision uint64,
+	accounts []account.Account,
+) {
+	if r == nil || accountID == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, current := r.currentCredentialSnapshotLocked(provider, accountID, credentialIdentity, accountGeneration, credentialRevision, accounts); !current {
+		return
+	}
+	r.markMonthlyQuotaLocked(provider, accountID, r.credentialFingerprints[ScoreKey(provider, accountID)], until, authoritative)
+}
+
+func (r *SchedulerRef) markMonthlyQuotaLocked(provider account.Provider, accountID, fingerprint string, until time.Time, authoritative bool) {
+	key := poolScopedExhaustionKey(provider, accountID, "")
+	now := time.Now()
+	previous := r.monthlyQuotaHolds[key]
+	if previous.fingerprint == fingerprint && previous.until.After(now) {
+		// A provider reset supersedes a recheck estimate in either arrival order.
+		if previous.authoritative && !authoritative || previous.authoritative == authoritative && previous.until.After(until) {
+			return
+		}
+	}
+	if r.monthlyQuotaHolds == nil {
+		r.monthlyQuotaHolds = make(map[string]monthlyQuotaHold)
+	}
+	r.monthlyQuotaHolds[key] = monthlyQuotaHold{until: until, fingerprint: fingerprint, authoritative: authoritative}
+	r.updatedAt = now
+}
+
 func (r *SchedulerRef) activeCredentialExhaustionLocked() map[string]time.Time {
 	active := make(map[string]time.Time)
 	for _, marks := range []map[string]time.Time{r.credentialExhaustedUntil, r.creditExhaustedUntil} {
@@ -1320,6 +1378,17 @@ func (r *SchedulerRef) activeCredentialExhaustionLocked() map[string]time.Time {
 			if until.After(active[key]) {
 				active[key] = until
 			}
+		}
+	}
+	for key, hold := range r.monthlyQuotaHolds {
+		if hold.fingerprint != "" {
+			scoreKey, _, _, _ := exhaustionKeyParts(key)
+			if r.credentialFingerprints[scoreKey] != hold.fingerprint {
+				continue
+			}
+		}
+		if hold.until.After(active[key]) {
+			active[key] = hold.until
 		}
 	}
 	return active

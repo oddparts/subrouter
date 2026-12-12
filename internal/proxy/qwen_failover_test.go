@@ -742,6 +742,8 @@ func TestQwenTokenMonthlyQuotaUsesRetryAfter(t *testing.T) {
 		delay                     time.Duration
 	}{
 		{"monthly", monthly, "399528", 399528 * time.Second},
+		{"monthly longer than eight days", monthly, "1728000", 20 * 24 * time.Hour},
+		{"monthly with implausibly long Retry-After", monthly, "9223372036854775807", 31 * 24 * time.Hour},
 		{"monthly without Retry-After", monthly, "", 24 * time.Hour},
 		{"transient", "You exceeded your current quota, please check your plan and billing details.", "399528", 0},
 	} {

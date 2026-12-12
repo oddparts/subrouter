@@ -185,7 +185,18 @@ func (s Server) markAccountExhaustedFromResponseBodyForAccount(account accounts.
 	}
 
 	if account.Provider.Family() == accounts.ProviderQwen {
-		if until, ok := qwenQuotaExpiry(account.Provider, header, body, time.Now()); ok {
+		if hold, ok := qwenQuotaExpiry(account.Provider, header, body, time.Now()); ok {
+			until := hold.until
+			if hold.monthly {
+				provider := schedulerAccountProvider(account.Provider)
+				if s.AccountRef == nil {
+					s.SchedulerRef.MarkMonthlyQuotaUntil(provider, account.ID, until, hold.authoritative)
+				} else {
+					loaded, generation, revision := s.AccountRef.CredentialSnapshot()
+					s.SchedulerRef.MarkCredentialMonthlyQuotaForSnapshot(provider, account.ID, account.CredentialIdentity(), until, hold.authoritative, generation, revision, SchedulerAccounts(loaded))
+				}
+				return
+			}
 			var qwenError qwenErrorEnvelope
 			if qwenPlanProvider(account.Provider) && json.Unmarshal(qwenErrorJSON(body), &qwenError) == nil && qwenError.modelFreeTierSpent() {
 				provider := schedulerAccountProvider(account.Provider)

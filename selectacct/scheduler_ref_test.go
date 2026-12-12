@@ -518,6 +518,40 @@ func TestCredentialExhaustionIsScopedToAccountGeneration(t *testing.T) {
 	}
 }
 
+func TestMonthlyQuotaHoldClearsWhenCredentialLeavesSnapshot(t *testing.T) {
+	key := account.Account{ID: "qwen-token:plan", Provider: account.ProviderQwenToken, Token: "first"}
+	replacement := key
+	replacement.Token = "second"
+	for _, tc := range []struct {
+		name string
+		next []account.Account
+	}{
+		{"rotation", []account.Account{replacement}},
+		{"removal", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ref := NewSchedulerRef(NewScheduler(nil))
+			snapshot := []account.Account{key}
+			now := time.Now()
+			until := now.Add(24 * time.Hour)
+			ref.AdvanceAccountGenerationWithAccounts(1, 1, snapshot)
+			ref.MarkCredentialMonthlyQuotaForSnapshot(key.Provider, key.ID, key.CredentialIdentity(), until, true, 1, 1, snapshot)
+			ref.AdvanceAccountGenerationWithAccounts(2, 2, snapshot)
+			if expiry, held := ref.ExplicitBlockedUntilFor(key.Provider, key.ID, "", now); !held || !expiry.Equal(until) {
+				t.Fatal("unchanged credential lost its monthly hold")
+			}
+
+			if !ref.SyncAccountCredentials(2, 3, tc.next) {
+				t.Fatal("new credential snapshot was rejected")
+			}
+			ref.AdvanceAccountGenerationWithAccounts(3, 4, snapshot)
+			if _, held := ref.ExplicitBlockedUntilFor(key.Provider, key.ID, "", now); held {
+				t.Fatal("re-enrolled credential inherited a stale monthly hold")
+			}
+		})
+	}
+}
+
 func TestCredentialFailureAtomicallyAdvancesAccountSnapshot(t *testing.T) {
 	old := account.Account{
 		ID: "reloaded@example.com", Provider: account.ProviderCodex,

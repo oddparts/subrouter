@@ -762,10 +762,7 @@ func (r *SchedulerRef) AdvanceAccountGenerationWithAccounts(generation, credenti
 	r.advanceAccountGenerationLocked(generation)
 	r.credentialRevision = credentialRevision
 	r.pruneExhaustedMarksForAccountsLocked(accounts)
-	r.credentialFingerprints = make(map[string]string, len(accounts))
-	for _, candidate := range accounts {
-		r.credentialFingerprints[ScoreKey(candidate.Provider, candidate.ID)] = credentialFingerprint(candidate.CredentialIdentity())
-	}
+	r.setCredentialFingerprintsLocked(accounts)
 }
 
 // pruneExhaustedMarksForAccountsLocked removes quota marks for accounts that
@@ -849,10 +846,7 @@ func (r *SchedulerRef) SyncAccountCredentials(generation, credentialRevision uin
 	}
 	r.credentialRevision = credentialRevision
 	r.pruneMembershipQuotaLocked(accounts)
-	r.credentialFingerprints = make(map[string]string, len(accounts))
-	for _, candidate := range accounts {
-		r.credentialFingerprints[ScoreKey(candidate.Provider, candidate.ID)] = credentialFingerprint(candidate.CredentialIdentity())
-	}
+	r.setCredentialFingerprintsLocked(accounts)
 	return true
 }
 
@@ -1283,10 +1277,7 @@ func (r *SchedulerRef) currentCredentialSnapshotLocked(provider account.Provider
 	if credentialRevision > r.credentialRevision || r.credentialFingerprints == nil {
 		publishesSnapshot = true
 		r.credentialRevision = credentialRevision
-		r.credentialFingerprints = make(map[string]string, len(accounts))
-		for _, candidate := range accounts {
-			r.credentialFingerprints[ScoreKey(candidate.Provider, candidate.ID)] = credentialFingerprint(candidate.CredentialIdentity())
-		}
+		r.setCredentialFingerprintsLocked(accounts)
 	}
 	if publishesSnapshot {
 		r.pruneExhaustedMarksForAccountsLocked(accounts)
@@ -1298,6 +1289,19 @@ func (r *SchedulerRef) currentCredentialSnapshotLocked(provider account.Provider
 		return "", false
 	}
 	return scoreKey + "\x00" + fingerprint, true
+}
+
+func (r *SchedulerRef) setCredentialFingerprintsLocked(accounts []account.Account) {
+	r.credentialFingerprints = make(map[string]string, len(accounts))
+	for _, candidate := range accounts {
+		r.credentialFingerprints[ScoreKey(candidate.Provider, candidate.ID)] = credentialFingerprint(candidate.CredentialIdentity())
+	}
+	for key, hold := range r.monthlyQuotaHolds {
+		scoreKey, _, _, _ := exhaustionKeyParts(key)
+		if hold.fingerprint != "" && hold.fingerprint != r.credentialFingerprints[scoreKey] {
+			delete(r.monthlyQuotaHolds, key)
+		}
+	}
 }
 
 func credentialFingerprint(token string) string {

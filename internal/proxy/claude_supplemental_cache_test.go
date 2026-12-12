@@ -376,6 +376,48 @@ func TestClaudeMessagesProbeKeepsCadenceAfterQuotaRejection(t *testing.T) {
 	}
 }
 
+func TestClaudeUsageRefreshKeepsSupplementalMessagesCadence(t *testing.T) {
+	account := probeAccount()
+	ref := claudeCollectionTestRef(t)
+	transport := &supplementalProbeCounter{primaryUsed: 10}
+	header := passiveClaudeHeader("7d_oi", "1")
+	header.Set("Anthropic-Ratelimit-Unified-7d_oi-Status", "rejected")
+	header.Set("Retry-After", "600")
+	probeCalls := 0
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == "/v1/messages" {
+			probeCalls++
+			return &http.Response{
+				Status:     "429 Too Many Requests",
+				StatusCode: http.StatusTooManyRequests,
+				Header:     header,
+				Body:       io.NopCloser(strings.NewReader("{}")),
+			}, nil
+		}
+		return transport.RoundTrip(req)
+	})}
+	windows, fresh, err := ref.FetchUsageWindowsCached(t.Context(), client, account)
+	fable, ok := fableUsageWindow(windows)
+	if err != nil || !fresh || !ok || fable.UsedPercent != 100 || probeCalls != 1 {
+		t.Fatalf("initial exhaustion: usage=%+v fresh=%t probe calls=%d err=%v", fable, fresh, probeCalls, err)
+	}
+
+	advanceUsageCollectionTestClock(ref, 90*time.Second)
+	expirePrimaryClaudeUsageForTest(t, ref, account)
+	key := claudeSupplementalCacheKey(account)
+	ref.usageWindowsMu.Lock()
+	cached := ref.claudeSupplemental[key]
+	cached.at = cached.at.Add(-90 * time.Second)
+	ref.claudeSupplemental[key] = cached
+	ref.usageWindowsMu.Unlock()
+	transport.primaryUsed = 15
+	windows, fresh, err = ref.FetchUsageWindowsCached(t.Context(), client, account)
+	if err != nil || fresh || len(windows) == 0 || windows[0].UsedPercent != 15 || transport.usageCalls != 2 || probeCalls != 1 {
+		t.Fatalf("early usage refresh: windows=%+v fresh=%t usage calls=%d probe calls=%d err=%v",
+			windows, fresh, transport.usageCalls, probeCalls, err)
+	}
+}
+
 func TestClaudeExhaustedSupplementalRechecksForEarlyReset(t *testing.T) {
 	transport := &supplementalProbeCounter{includeSupplemental: true, primaryUsed: 30}
 	ref := claudeCollectionTestRef(t)

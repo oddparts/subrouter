@@ -61,6 +61,9 @@ func (r *AccountRef) migrateUsageCredentialState(previous, current accounts.Acco
 	_ = v2HistoryFor(r.store, current).migrate(previous, current)
 	for _, resource := range []string{"usage", "messages_probe"} {
 		_ = withUsageCollectionRecord(usageCollectionPath(r.store, current, resource), func(record *usageCollectionRecord) error {
+			if resource == "messages_probe" && record.Meta.Failure != nil && record.Meta.Failure.Kind == "authentication" {
+				return nil
+			}
 			if record.CredentialKey == oldCredentialKey {
 				record.CredentialKey = newCredentialKey
 			}

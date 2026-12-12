@@ -138,7 +138,9 @@ func (r *AccountRef) claimUsageCollection(account accounts.Account, resources ..
 		claim.record = *record
 		// The deadline belongs to the account. Measurements and failures belong
 		// to the exact credential that produced them.
-		if !decideUsageCollection(now, *record) {
+		oldMessagesAuthFailure := resource == "messages_probe" && record.CredentialKey != credentialKey &&
+			record.Meta.Failure != nil && record.Meta.Failure.Kind == "authentication"
+		if !oldMessagesAuthFailure && !decideUsageCollection(now, *record) {
 			meta := record.Meta
 			if record.CredentialKey != credentialKey {
 				meta = accounts.ObservationMeta{State: accounts.ObservationUnknown, Source: meta.Source, NextAttemptAt: meta.NextAttemptAt, RetrySource: meta.RetrySource}
@@ -311,7 +313,7 @@ func (r *AccountRef) fetchClaudeUsageWithBudget(ctx context.Context, client *htt
 		}
 		return nil, false, accounts.ObservationMeta{State: accounts.ObservationUnavailable, Failure: &accounts.ObservationFailure{Kind: "coordination"}}, err
 	}
-	windows, fresh, fetchErr := r.fetchClaudeUsageWindowsReusingSupplementalWithFreshness(context.WithValue(ctx, usageCollectionOwnedKey{}, true), client, account)
+	windows, fresh, fetchErr := r.fetchClaudeUsageWindowsReusingSupplementalWithFreshness(context.WithValue(ctx, usageCollectionOwnedKey{}, resource), client, account)
 	meta = r.completeUsageCollection(claim, account, windows, fetchErr)
 	return windows, fresh, meta, fetchErr
 }

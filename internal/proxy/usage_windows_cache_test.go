@@ -188,7 +188,9 @@ func TestPassiveExhaustionShortensOnlySuccessfulCollectionCadence(t *testing.T) 
 func TestCachedUsageRechecksPassiveClaudeModelExhaustion(t *testing.T) {
 	account := passiveClaudeAccount("fixture", "fixture")
 	ref := usageCollectionTestRef(t)
-	ref.accounts = []accounts.Account{account}
+	peer := account
+	peer.ID = "claude-peer"
+	ref.accounts = []accounts.Account{account, peer}
 	clock := time.Now()
 	ref.collectionNow = func() time.Time { return clock }
 
@@ -209,7 +211,6 @@ func TestCachedUsageRechecksPassiveClaudeModelExhaustion(t *testing.T) {
 		t.Fatalf("cached read did not serve exhausted Fable quota: usage=%+v calls=%d err=%v", fable, transport.usageCalls, err)
 	}
 
-	transport.primaryFableUsed = 30
 	clock = clock.Add(90 * time.Second)
 	ref.usageWindowsMu.Lock()
 	key := account.ID + "\x00" + string(account.Provider)
@@ -222,9 +223,13 @@ func TestCachedUsageRechecksPassiveClaudeModelExhaustion(t *testing.T) {
 	ref.claudeSupplemental[supplementalKey] = supplemental
 	ref.usageWindowsMu.Unlock()
 
+	if _, _, err := ref.FetchUsageWindowsCached(t.Context(), client, peer); err != nil {
+		t.Fatalf("peer refresh: %v", err)
+	}
+	transport.primaryFableUsed = 30
 	windows, fresh, err := ref.FetchUsageWindowsCached(t.Context(), client, account)
 	fable, ok = fableUsageWindow(windows)
-	if err != nil || !fresh || !ok || fable.UsedPercent != 30 || transport.usageCalls != 2 {
+	if err != nil || !fresh || !ok || fable.UsedPercent != 30 || transport.usageCalls != 3 {
 		t.Fatalf("cached read did not verify recovered Fable quota: usage=%+v fresh=%t calls=%d err=%v", fable, fresh, transport.usageCalls, err)
 	}
 }

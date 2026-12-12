@@ -182,8 +182,9 @@ func (r *AccountRef) rememberClaudeSupplemental(account accounts.Account, window
 		r.claudeSupplemental = map[string]claudeSupplementalUsage{}
 	}
 	now := time.Now()
+	// Stale passive exhaustion can still make the next usage poll due.
 	for key, value := range r.claudeSupplemental {
-		if !claudeSupplementalFreshEnough(value, now) {
+		if now.Sub(value.at) >= claudeSupplementalProbeTTL {
 			delete(r.claudeSupplemental, key)
 		}
 	}
@@ -287,9 +288,9 @@ func (r *AccountRef) fetchClaudeUsageWindowsReusingSupplementalWithFreshness(
 		}
 	}
 
-	fableWindows, probeErr := r.claudeFableProbe(ctx, client, account)
+	fableWindows, probed, probeErr := r.claudeFableProbeWithFreshness(ctx, client, account)
 	if probeErr == nil {
-		if err == nil {
+		if err == nil && probed {
 			r.rememberClaudeSupplemental(account, fableWindows)
 		}
 		if err == nil {
@@ -300,8 +301,14 @@ func (r *AccountRef) fetchClaudeUsageWindowsReusingSupplementalWithFreshness(
 		} else if fableProbeHasPrimaryWindows(fableWindows) {
 			windows = mergeUsageWindows(windows, fableWindows)
 		}
-	} else if err != nil {
-		return nil, true, probeErr
+	} else {
+		var deferred *usageCollectionDeferred
+		if err != nil {
+			return nil, true, probeErr
+		}
+		if errors.As(probeErr, &deferred) {
+			return windows, false, nil
+		}
 	}
 	if err != nil && len(windows) == 0 {
 		var scope *agentclaude.UsageScopeError

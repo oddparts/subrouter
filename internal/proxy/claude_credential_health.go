@@ -6,6 +6,7 @@ import (
 	"compress/flate"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -518,21 +519,36 @@ func (s Server) noteClaudeProxySuccess(account accounts.Account) {
 // records credential death or liveness. Inference-only tokens blocked by
 // Fable's credit gate use an ordinary model to discover account-wide quota.
 func (r *AccountRef) claudeFableProbe(ctx context.Context, client *http.Client, account accounts.Account) ([]accounts.UsageWindow, error) {
-	if owned, _ := ctx.Value(usageCollectionOwnedKey{}).(bool); owned {
-		return r.claudeFableProbeLive(ctx, client, account)
+	windows, _, err := r.claudeFableProbeWithFreshness(ctx, client, account)
+	return windows, err
+}
+
+func (r *AccountRef) claudeFableProbeWithFreshness(ctx context.Context, client *http.Client, account accounts.Account) ([]accounts.UsageWindow, bool, error) {
+	ownedResource, _ := ctx.Value(usageCollectionOwnedKey{}).(string)
+	if ownedResource == "messages_probe" {
+		windows, err := r.claudeFableProbeLive(ctx, client, account)
+		return windows, true, err
 	}
-	release, slotErr := r.acquireUsageCollectionSlot(ctx, account.Provider)
-	if slotErr != nil {
-		return nil, slotErr
+	if ownedResource == "" {
+		release, slotErr := r.acquireUsageCollectionSlot(ctx, account.Provider)
+		if slotErr != nil {
+			return nil, false, slotErr
+		}
+		defer release()
 	}
-	defer release()
 	claim, err := r.claimUsageCollection(account, "messages_probe")
 	if err != nil {
-		return nil, err
+		var deferred *usageCollectionDeferred
+		if ownedResource == "usage" && errors.As(err, &deferred) &&
+			claim.record.CredentialKey == usageWindowsCredentialKey(account) && deferred.meta.State == accounts.ObservationFresh &&
+			r.collectionClock().Sub(deferred.meta.ObservedAt) < min(usageWindowsTTL, usageCollectionDelay(account, claim.record.Windows)) {
+			return claim.record.Windows, false, nil
+		}
+		return nil, false, err
 	}
 	windows, fetchErr := r.claudeFableProbeLive(ctx, client, account)
 	r.completeUsageCollection(claim, account, windows, fetchErr)
-	return windows, fetchErr
+	return windows, true, fetchErr
 }
 
 func (r *AccountRef) claudeFableProbeLive(ctx context.Context, client *http.Client, account accounts.Account) ([]accounts.UsageWindow, error) {

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -456,7 +457,12 @@ func TestSessionStatusLineEndToEnd(t *testing.T) {
 	store := accounts.DefaultCodexStore()
 	serving := "acct-a"
 	var sessionQueries []string
+	var outage atomic.Bool
 	serverHTTP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if outage.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		switch req.URL.Path {
 		case "/_subrouter/sessions":
 			sessionQueries = append(sessionQueries, req.URL.RawQuery)
@@ -556,7 +562,7 @@ func TestSessionStatusLineEndToEnd(t *testing.T) {
 
 	// A server outage keeps rendering the last known account, and says how
 	// old it is only once it is genuinely old.
-	serverHTTP.Close()
+	outage.Store(true)
 	clock.now = clock.now.Add(time.Minute)
 	runner.refreshSession(ledger, launch, "sess-9")
 	line, _, _ = runner.sessionStatusLine(ledger, launch.ID, input)

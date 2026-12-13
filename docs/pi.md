@@ -4,8 +4,8 @@ Use your existing pool bearer token and the server URL with `/api/v2`
 appended. The server advertises `api_v2: true` on `/_subrouter/health`.
 Check that first on an older server. Read `GET /api/v2/openapi.json` for
 the supported operations and `GET /api/v2/capabilities` for client interfaces.
-This release supports pool credentials. Broker and lease clients continue
-using their existing routes.
+Use ordinary pool credentials for the full catalog and usage. See the
+[complete v2 reference](api-v2.md) for scoped routes and access limits.
 
 ## Integrating pi-ai
 
@@ -89,6 +89,12 @@ Account IDs are opaque eight-character strings. A local refusal can have
 no account and `no_charge`. An API credit estimate carries its unit and
 source. Subscription debits without an attributable price are `unknown`.
 Do not count unknown as zero or convert token counts to plan percentages.
+
+If capabilities include `GET /requests/{request_id}`, retain the private
+`X-Subrouter-Receipt-Proof` from the response in memory and send it with
+the same authentication to look up a missing final receipt. Never log it.
+If `GET /events` is available, use its notifications to recheck the catalog
+and usage. A `resync` event means refresh both.
 
 Read `GET /api/v2/usage` after discovery. It uses the cached catalog and
 usage sweep. A cold or expired catalog leaves model support unknown.

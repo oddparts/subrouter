@@ -55,3 +55,33 @@ of quota changes aligned with those rows. A calibration needs:
 No quota conversion or new default should be chosen from these hourly averages
 alone. Additional observations can stay local and contain counters and window
 metadata only; request bodies and credentials are unnecessary.
+
+## Opt-in subscription estimates in API v2
+
+On the server, set `SUBROUTER_V2_CALIBRATION_EXCLUSIVE_ACCOUNTS` to a
+comma-separated list of opaque account IDs from the v2 account inventory.
+An ID attests that all use of its provider allowance passes through this one
+Subrouter server. Leave it out if the same plan serves another instance, an
+upstream client, or another key that shares the allowance.
+
+Subrouter can calibrate the Qwen Token Plan monthly percentage window.
+Calibration uses the existing live quota collector and complete HTTP token
+observations. Both Token Plan protocols share the same quota account.
+Responses must explicitly report prompt, output, cache-read and cache-write
+counts, including zero. It discards intervals with overlapping calls or quota
+reads, missing token counts, mixed models, or a reset change. Unexpected spend
+when idle, replenishment or a debit well outside the expected range retires
+the affected rates.
+
+The fit needs at least 16 usable intervals for a model and plan. It learns
+separate rates for uncached input, cached input, cache writes and output where
+the sampled token mix allows it. The newest quarter of intervals must agree
+within a one-percentage-point allowance for rounding and beat a per-call baseline.
+The result stays unknown until the fit passes, and goes back to unknown if the
+evidence becomes too old or the request is outside the validated range.
+Other subscription providers and windows remain unknown.
+
+Each estimate includes its window, unit, number of samples, confidence and
+rate revision. The server retains up to 48 samples per model, plan and window
+in its account store. Samples contain quota deltas, token counts, timestamps
+and model and plan labels. The opt-in changes receipt cost reporting only.

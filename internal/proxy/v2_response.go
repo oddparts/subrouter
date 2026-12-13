@@ -166,12 +166,21 @@ func piUpstreamError(status int, header http.Header, raw []byte) (int, string, s
 
 func piQuotaRetryAfter(header http.Header, raw []byte) string {
 	now := time.Now()
-	reset := retryAfterExpiry(header, now)
+	hold, _ := qwenQuotaExpiry(accounts.ProviderQwenToken, header, raw, now)
+	var reset time.Time
+	switch {
+	case hold.monthly:
+		reset = hold.until
+	case header.Get(subrouterReasonHeader) == "pool_exhausted":
+		reset = parseRetryAfter(strings.TrimSpace(header.Get("Retry-After")), now)
+	default:
+		reset = retryAfterExpiry(header, now)
+	}
 	if reset.IsZero() {
 		var codexQuota bool
 		reset, codexQuota = codexUsageLimitExpiry(raw, now)
 		if !codexQuota {
-			reset, _ = qwenQuotaExpiry(accounts.ProviderQwenToken, raw, now)
+			reset = hold.until
 		}
 	}
 	if reset.After(now) {

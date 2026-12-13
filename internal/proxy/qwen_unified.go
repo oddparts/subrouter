@@ -210,7 +210,8 @@ func qwenQuotaExpiry(provider accounts.Provider, header http.Header, body []byte
 		window = payload.quotaWindow()
 	}
 	hold := qwenQuotaHold{monthly: window == "month"}
-	if payload.Error.Quota.ResetAt <= 0 {
+	until := time.Unix(payload.Error.Quota.ResetAt, 0)
+	if payload.Error.Quota.ResetAt <= 0 || (hold.monthly && !until.After(now)) {
 		if hold.monthly {
 			if until := modelStudioMonthlyRetryAfter(header, now); !until.IsZero() {
 				hold.until, hold.authoritative = until, true
@@ -221,7 +222,6 @@ func qwenQuotaExpiry(provider accounts.Provider, header http.Header, body []byte
 		hold.until = until
 		return hold, ok
 	}
-	until := time.Unix(payload.Error.Quota.ResetAt, 0)
 	if until.Before(now.Add(time.Minute)) {
 		until = now.Add(time.Minute)
 	}

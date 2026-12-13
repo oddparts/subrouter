@@ -9,6 +9,30 @@ import (
 	"testing"
 )
 
+func TestPiV2PreservesMonthlyQuotaRetryAfter(t *testing.T) {
+	const retryAfter = "1728000"
+	for _, test := range []struct {
+		name, body string
+		status     int
+		reason     string
+	}{
+		{"provider refusal", `{"error":{"code":"insufficient_quota","message":"Your token-plan 1-month quota has been exhausted.","quota":{"reset_at":1}}}`, http.StatusTooManyRequests, ""},
+		{"held pool", "no non-exhausted qwen-token accounts available", http.StatusServiceUnavailable, "pool_exhausted"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			piReply(w, claudeCodeAPIMessages, &ccInnerResponse{
+				status: test.status,
+				header: http.Header{"Retry-After": {retryAfter}, subrouterReasonHeader: {test.reason}},
+				body:   io.NopCloser(strings.NewReader(test.body)),
+			})
+			if got := w.Header().Get("Retry-After"); w.Code != http.StatusTooManyRequests || got != retryAfter {
+				t.Fatalf("status = %d, Retry-After = %q, want 429 and %q", w.Code, got, retryAfter)
+			}
+		})
+	}
+}
+
 func TestPiV2JSONAccounting(t *testing.T) {
 	const message = `{"type":"message","model":"claude-sonnet-4-6","content":[{"type":"text","text":"hi"}],"usage":{"input_tokens":1000000,"output_tokens":100000}}`
 	for _, tt := range []struct {

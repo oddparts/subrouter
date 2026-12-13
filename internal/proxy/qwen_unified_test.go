@@ -408,3 +408,23 @@ func TestModelStudioPlanWindowHoldsUntilItsReset(t *testing.T) {
 		t.Error("a per-minute throttle got a plan-window hold")
 	}
 }
+
+func TestModelStudioIgnoresExpiredMonthlyReset(t *testing.T) {
+	now := time.Unix(2000000000, 0)
+	body := []byte(`{"error":{"code":"insufficient_quota","message":"Your token-plan 1-month quota has been exhausted.","quota":{"reset_at":1999999999}}}`)
+	for _, test := range []struct {
+		name, retryAfter string
+		delay            time.Duration
+		authoritative    bool
+	}{
+		{"provider hint", "345600", 96 * time.Hour, true},
+		{"estimate", "", 24 * time.Hour, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			hold, ok := qwenQuotaExpiry(accounts.ProviderQwenToken, http.Header{"Retry-After": {test.retryAfter}}, body, now)
+			if !ok || !hold.monthly || hold.until.Sub(now) != test.delay || hold.authoritative != test.authoritative {
+				t.Fatalf("monthly hold = %v, confirmed = %t, want %v and %t", hold.until.Sub(now), hold.authoritative, test.delay, test.authoritative)
+			}
+		})
+	}
+}

@@ -550,6 +550,7 @@ func (r srRunner) observeSession(ctx context.Context, ledger sessionLedger, laun
 		stale = true
 		observation.LookupError = sessionLookupUnreachable
 	} else {
+		observation.LookupScope = serverSessionPublicScope(server)
 		if observation.Server == "" {
 			// Record the resolved server so a local render finds the usage
 			// cache this lookup writes, which is keyed by the server's name.
@@ -568,7 +569,7 @@ func (r srRunner) observeSession(ctx context.Context, ledger sessionLedger, laun
 			if assignment, ok := assignmentForSession(assignments, agent, sessionID); ok {
 				observation.AccountID = assignment.AccountID
 				if client != nil {
-					observation.PublicScope = serverSessionPublicScope(server)
+					observation.PublicScope = observation.LookupScope
 				}
 			}
 		}
@@ -577,7 +578,7 @@ func (r srRunner) observeSession(ctx context.Context, ledger sessionLedger, laun
 			statuses, fetchedAt, fresh = r.cachedSessionServerUsage(ctx, ledger, server, client)
 		} else if record, ok, _ := ledger.loadSession(agent, sessionID); ok {
 			if previous, ok := record.lastAccount(); ok &&
-				(previous.PublicScope == "" || previous.PublicScope == serverSessionPublicScope(server)) {
+				(previous.PublicScope == "" || previous.PublicScope == observation.LookupScope) {
 				var cache sessionUsageCache
 				path := sessionUsageCachePathFor(ledger, server.Name, previous.PublicScope)
 				if ok, _ := readLedgerJSON(path, &cache); ok {
@@ -650,6 +651,7 @@ func localSessionView(ledger sessionLedger, launch sessionLaunchRecord, agent, s
 	now := ledger.clock()
 	view := viewFromRecord(record)
 	view.Pinned = launch.Pinned
+	view.Denied = record.LookupError == sessionLookupDenied
 	view.Unreachable = record.LookupError == sessionLookupUnreachable
 	if view.AccountID == "" && launch.Pinned && launch.AccountID != "" {
 		// A pinned launch has exactly one possible account.
@@ -683,10 +685,8 @@ func localSessionView(ledger sessionLedger, launch sessionLaunchRecord, agent, s
 		checkedAt = record.FirstSeen
 	}
 	switch {
-	case view.AccountID == "":
-		// Nothing to show yet: say why, from the last lookup's outcome.
+	case view.AccountID == "" || view.Denied:
 		view.Stale = record.LookupError != ""
-		view.Denied = record.LookupError == sessionLookupDenied
 	case !launch.Pinned && now.Sub(checkedAt) > sessionStaleAfter:
 		view.Stale = true
 		view.StaleNote = "account " + formatStatusAge(now.Sub(checkedAt)) + " old"
@@ -1175,6 +1175,7 @@ func (r srRunner) sessions(ctx context.Context, args []string) error {
 	}
 	if *jsonOutput {
 		for i := range rows {
+			rows[i].Record.LookupScope = ""
 			for j := range rows[i].Record.Accounts {
 				rows[i].Record.Accounts[j].PublicScope = ""
 			}

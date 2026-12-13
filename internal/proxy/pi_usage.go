@@ -66,6 +66,7 @@ type piAccountInfo struct {
 }
 
 type piAccount struct {
+	PrepaidBalanceCents *float64 `json:"prepaid_balance_cents,omitempty"`
 	piAccountInfo
 	Windows []piWindow `json:"windows"`
 
@@ -227,6 +228,10 @@ func (r *AccountRef) piLoginRequired(a accounts.Account) bool {
 
 func (s Server) piUsage(items []accounts.AccountWithPolicy, models []piModel, asOf time.Time) ([]piAccount, error) {
 	out := make([]piAccount, 0, len(items))
+	var balances map[string]claudeWebBalanceRecord
+	if s.claudeWebBalances != nil {
+		balances = s.claudeWebBalances.load().Balances
+	}
 	rows := make(map[string]AccountUsageStatus)
 	var history map[piWindowKey][]piReading
 	if ref := s.AccountRef; ref != nil {
@@ -250,6 +255,15 @@ func (s Server) piUsage(items []accounts.AccountWithPolicy, models []piModel, as
 			piAccountInfo: piAccountInfo{ID: id, AuthMode: a.AuthMode, Pool: pool, State: s.piAccountState(item, row, asOf)},
 			key:           key,
 			partial:       !row.UsageFresh || row.UsageFetchedAt.IsZero() || asOf.Sub(row.UsageFetchedAt) >= usageWindowsTTL,
+		}
+		if pool == accounts.ProviderClaude && a.AuthMode == accounts.AuthModeOAuth {
+			email := strings.ToLower(strings.TrimSpace(a.Email))
+			if email == "" {
+				email = strings.ToLower(strings.TrimSpace(row.Email))
+			}
+			if balance, ok := balances[email]; ok && email != "" && asOf.Sub(balance.FetchedAt) < claudeWebBalanceTTL {
+				u.PrepaidBalanceCents = piQuantity(&balance.BalanceCents)
+			}
 		}
 		if plan := strings.TrimSpace(row.PlanType); plan != "" && !strings.EqualFold(plan, "unknown") &&
 			!strings.HasSuffix(strings.ToLower(plan), "api key") {

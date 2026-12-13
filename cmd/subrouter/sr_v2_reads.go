@@ -13,13 +13,14 @@ import (
 )
 
 type srV2Account struct {
-	ID       string            `json:"id"`
-	Pool     accounts.Provider `json:"pool"`
-	AuthMode accounts.AuthMode `json:"auth_mode"`
-	Plan     string            `json:"plan"`
-	State    string            `json:"state"`
-	Models   []string          `json:"models"`
-	Windows  []srV2Window      `json:"windows"`
+	PrepaidBalanceCents *float64          `json:"prepaid_balance_cents"`
+	ID                  string            `json:"id"`
+	Pool                accounts.Provider `json:"pool"`
+	AuthMode            accounts.AuthMode `json:"auth_mode"`
+	Plan                string            `json:"plan"`
+	State               string            `json:"state"`
+	Models              []string          `json:"models"`
+	Windows             []srV2Window      `json:"windows"`
 }
 
 type srV2Window struct {
@@ -71,6 +72,12 @@ func (a srV2Account) usageStatus(asOf time.Time) remoteServerUsageStatus {
 			status.Windows = append(status.Windows, window)
 			status.QuotaUsageKnown = true
 		}
+	}
+	if a.Pool == accounts.ProviderClaude && a.PrepaidBalanceCents != nil {
+		if status.ExtraUsage == nil {
+			status.ExtraUsage = &accounts.ExtraUsageInfo{EnablementUnknown: true}
+		}
+		status.ExtraUsage.CreditsBalance = a.PrepaidBalanceCents
 	}
 	observation := accounts.ObservationUnknown
 	if !status.UsageFetchedAt.IsZero() {

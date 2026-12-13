@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"oddparts.dev/subrouter/internal/accounts"
 	"oddparts.dev/subrouter/internal/proxy"
@@ -255,5 +256,14 @@ func TestSRV2CreditGrantRequiresAbsoluteValues(t *testing.T) {
 	}
 	if err := r.setKeyCreditV2(t.Context(), server, flags, srV2AdminTestID, *amount, "2030-01-01", -1); err != nil || writes.Load() != 1 {
 		t.Fatalf("zero grant write returned %v and sent %d requests", err, writes.Load())
+	}
+}
+
+func TestSRV2PrepaidBalanceIsIndependentOfAllowance(t *testing.T) {
+	cents := 365.0
+	a := srV2Account{Pool: "claude", PrepaidBalanceCents: &cents}
+	got := a.usageStatus(time.Now())
+	if got.ExtraUsage == nil || got.ExtraUsage.CreditsBalance == nil || *got.ExtraUsage.CreditsBalance != 365 || got.ExtraUsage.MonthlyLimit != nil || got.ExtraUsage.IsEnabled {
+		t.Fatal("prepaid balance was lost or treated as a grant")
 	}
 }

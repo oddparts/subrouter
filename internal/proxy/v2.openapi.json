@@ -3448,6 +3448,11 @@
               "windows"
             ],
             "properties": {
+              "prepaid_balance_cents": {
+                "type": "number",
+                "minimum": 0,
+                "description": "Optional Claude prepaid display balance independent of the monthly quota."
+              },
               "windows": {
                 "type": "array",
                 "items": {

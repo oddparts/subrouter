@@ -148,19 +148,24 @@ func TestSRV2ListOpaqueIDsUsesExistingScope(t *testing.T) {
 }
 
 func TestSRV2SessionKeepsCachedUsageOnLookupError(t *testing.T) {
-	var lookupDenied atomic.Bool
+	var lookupError atomic.Int32
 	var usageReads atomic.Int32
 	now := time.Now().UTC()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
-		switch request.URL.Path {
+		switch strings.TrimPrefix(request.URL.Path, "/t/"+testTenantKey) {
 		case "/_subrouter/health":
 			fmt.Fprint(w, `{"api_v2":true}`)
 		case "/api/v2/capabilities":
 			fmt.Fprint(w, `{"operations":["GET /sessions/{agent}/{session_id}","GET /usage"]}`)
 		case "/api/v2/sessions/claude/session-1":
-			if lookupDenied.Load() {
+			switch lookupError.Load() {
+			case http.StatusForbidden:
 				w.WriteHeader(http.StatusForbidden)
 				fmt.Fprint(w, `{"error":{"code":"permission_error","message":"Access denied"}}`)
+				return
+			case http.StatusNotFound:
+				w.WriteHeader(http.StatusNotFound)
+				fmt.Fprint(w, `{"error":{"code":"session_not_found","message":"Session assignment not found"}}`)
 				return
 			}
 			fmt.Fprint(w, `{"agent":"claude","session_id":"ses_opaque","account_id":"k7m4xp2n","active":true}`)
@@ -194,10 +199,30 @@ func TestSRV2SessionKeepsCachedUsageOnLookupError(t *testing.T) {
 	if _, ok := preferredAccountForResume(ledger, "claude", "session-1"); ok {
 		t.Fatal("opaque account ID was offered to the legacy launcher")
 	}
-	lookupDenied.Store(true)
+	lookupError.Store(http.StatusForbidden)
 	view, _ = runner.observeSession(t.Context(), ledger, launch, "claude", "session-1", nil)
 	if !view.Stale || !view.Denied || view.Plan != "max" || len(view.Windows) != 1 || usageReads.Load() != 1 {
 		t.Fatalf("view on denied lookup = %+v, usage requests = %d", view, usageReads.Load())
+	}
+
+	config.TenantKey = testTenantKey
+	if err := defaultSRServerStore(store).save(srServerFile{Servers: []srServerConfig{config}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, status := range []int{http.StatusForbidden, http.StatusNotFound} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			lookupError.Store(int32(status))
+			online, _ := runner.observeSession(t.Context(), ledger, launch, "claude", "session-1", nil)
+			local, _ := localSessionView(ledger, launch, "claude", "session-1", nil)
+			for _, view := range []sessionStatusView{online, local} {
+				if view.AccountID != "" || view.Plan != "" || len(view.Windows) != 0 {
+					t.Fatal("session displayed the former scope's assignment")
+				}
+				if view.Denied != (status == http.StatusForbidden) {
+					t.Fatalf("denial flag = %v after lookup returned %d", view.Denied, status)
+				}
+			}
+		})
 	}
 }
 

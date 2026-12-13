@@ -109,6 +109,8 @@ type sessionRecord struct {
 	// The status line renders from this record without asking the server.
 	CheckedAt   time.Time `json:"checked_at,omitzero"`
 	LookupError string    `json:"lookup_error,omitempty"`
+	// A failed lookup can resolve a different scope from the last assignment.
+	LookupScope string `json:"lookup_scope,omitempty"`
 }
 
 type sessionSwitchEvent struct {
@@ -137,6 +139,7 @@ type sessionObservation struct {
 	// failed one. A render from local state sets neither.
 	Checked     bool
 	LookupError string
+	LookupScope string
 }
 
 func (s sessionLedger) clock() time.Time {
@@ -314,6 +317,9 @@ func (s sessionLedger) observe(observation sessionObservation) (sessionRecord, *
 	if observation.Server != "" {
 		record.Server = observation.Server
 	}
+	if observation.LookupScope != "" {
+		record.LookupScope = observation.LookupScope
+	}
 	if observation.Checked {
 		record.CheckedAt = now
 		record.LookupError = ""
@@ -372,7 +378,7 @@ func (s sessionLedger) observe(observation sessionObservation) (sessionRecord, *
 				From:        now,
 				To:          now,
 			}
-			if last < 0 {
+			if _, ok := record.lastAccount(); !ok {
 				// Usage reported before the first account sighting belongs
 				// to the account that then turns out to serve the session.
 				span.InputTokens = record.Unattributed.InputTokens
@@ -383,7 +389,8 @@ func (s sessionLedger) observe(observation sessionObservation) (sessionRecord, *
 			record.Accounts = append(record.Accounts, span)
 		}
 	}
-	if last := len(record.Accounts) - 1; last >= 0 {
+	if _, ok := record.lastAccount(); ok {
+		last := len(record.Accounts) - 1
 		record.Accounts[last].InputTokens += delta.InputTokens
 		record.Accounts[last].OutputTokens += delta.OutputTokens
 		record.Accounts[last].CostUSD += delta.CostUSD
@@ -572,12 +579,16 @@ func (s sessionLedger) lock(path string) func() {
 	}
 }
 
-// lastAccount is the account that most recently served the session.
+// lastAccount is the latest assignment in the current server scope.
 func (r sessionRecord) lastAccount() (sessionAccountSpan, bool) {
 	if len(r.Accounts) == 0 {
 		return sessionAccountSpan{}, false
 	}
-	return r.Accounts[len(r.Accounts)-1], true
+	span := r.Accounts[len(r.Accounts)-1]
+	if r.LookupScope != "" && span.PublicScope != "" && r.LookupScope != span.PublicScope {
+		return sessionAccountSpan{}, false
+	}
+	return span, true
 }
 
 func (r sessionRecord) totals() sessionUsageCounters {

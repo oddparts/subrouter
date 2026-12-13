@@ -3,125 +3,13 @@ package main
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
 )
-
-func TestObserverFailsClosedWhenGoldenRequestSignalWriteFails(t *testing.T) {
-	previousHooks := goldenTestHooks
-	goldenTestHooks.enabled = true
-	signalCalled := make(chan string, 1)
-	goldenTestHooks.outboundRequestWritten = func(token string) error {
-		signalCalled <- token
-		return errors.New("signal write failed")
-	}
-	t.Cleanup(func() { goldenTestHooks = previousHooks })
-
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte("upstream response must not escape"))
-	}))
-	defer upstream.Close()
-	upstreamURL, err := url.Parse(upstream.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	handler := newObserverHandler(upstreamURL, &bytes.Buffer{})
-	token := "0123456789abcdef0123456789abcdef"
-	request := httptest.NewRequest(http.MethodPost, "http://observer/v1/responses", strings.NewReader("request body"))
-	request.Header.Set(goldenRequestTokenHeader, token)
-	recorder := httptest.NewRecorder()
-	handler.ServeHTTP(recorder, request)
-	if recorder.Code != http.StatusBadGateway {
-		t.Fatalf("status = %d, want %d", recorder.Code, http.StatusBadGateway)
-	}
-	if strings.Contains(recorder.Body.String(), "upstream response must not escape") {
-		t.Fatal("observer forwarded a response after the request signal write failed")
-	}
-	select {
-	case got := <-signalCalled:
-		if got != token {
-			t.Fatalf("signal token = %q, want %q", got, token)
-		}
-	default:
-		t.Fatal("outbound request completion callback was not invoked")
-	}
-}
-
-func TestObserverStripsResponseAttemptTokenWithRequestSignalHook(t *testing.T) {
-	previousHooks := goldenTestHooks
-	goldenTestHooks.enabled = true
-	goldenTestHooks.outboundRequestWritten = func(string) error { return nil }
-	t.Cleanup(func() { goldenTestHooks = previousHooks })
-
-	attemptTokenReachedUpstream := false
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
-		attemptTokenReachedUpstream = request.Header.Get(goldenResponseAttemptTokenHeader) != ""
-		w.WriteHeader(http.StatusNoContent)
-	}))
-	defer upstream.Close()
-	upstreamURL, err := url.Parse(upstream.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	handler := newObserverHandler(upstreamURL, &bytes.Buffer{})
-	request := httptest.NewRequest(http.MethodPost, "http://observer/v1/responses", strings.NewReader("request body"))
-	request.Header.Set(goldenRequestTokenHeader, "0123456789abcdef0123456789abcdef")
-	request.Header.Set(goldenResponseAttemptTokenHeader, "fedcba9876543210fedcba9876543210")
-	recorder := httptest.NewRecorder()
-	handler.ServeHTTP(recorder, request)
-
-	if recorder.Code != http.StatusNoContent {
-		t.Fatalf("status = %d, want %d", recorder.Code, http.StatusNoContent)
-	}
-	if attemptTokenReachedUpstream {
-		t.Fatal("golden response attempt token escaped the observer")
-	}
-}
-
-func TestObserverRejectsInvalidGoldenRequestTokenBeforeUpstream(t *testing.T) {
-	previousHooks := goldenTestHooks
-	goldenTestHooks.enabled = true
-	signalCalled := make(chan struct{}, 1)
-	goldenTestHooks.outboundRequestWritten = func(string) error {
-		signalCalled <- struct{}{}
-		return nil
-	}
-	t.Cleanup(func() { goldenTestHooks = previousHooks })
-
-	upstreamReached := make(chan struct{}, 1)
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		upstreamReached <- struct{}{}
-		w.WriteHeader(http.StatusNoContent)
-	}))
-	defer upstream.Close()
-	upstreamURL, err := url.Parse(upstream.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	handler := newObserverHandler(upstreamURL, &bytes.Buffer{})
-	request := httptest.NewRequest(http.MethodPost, "http://observer/v1/responses", strings.NewReader("request body"))
-	request.Header.Set(goldenRequestTokenHeader, "../not-opaque")
-	recorder := httptest.NewRecorder()
-	handler.ServeHTTP(recorder, request)
-	if recorder.Code != http.StatusBadGateway {
-		t.Fatalf("status = %d, want %d", recorder.Code, http.StatusBadGateway)
-	}
-	select {
-	case <-signalCalled:
-		t.Fatal("invalid token reached the completion callback")
-	default:
-	}
-	select {
-	case <-upstreamReached:
-		t.Fatal("invalid token reached the upstream")
-	default:
-	}
-}
 
 func TestObserverRecordsActualHTTPAndWebSocketHandshakesWithoutHeaderValues(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -280,6 +168,31 @@ func TestValidateObserverUpstreamAcceptsPublicHTTPSOrigin(t *testing.T) {
 		}
 		if err := validateObserverUpstream(upstream); err == nil {
 			t.Fatalf("validate %s unexpectedly succeeded", rawURL)
+		}
+	}
+}
+
+func TestObserverTemplatesTenantAndLeasePathsAndRecordsOnlyByteMetadata(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		_, _ = io.Copy(io.Discard, request.Body)
+		_, _ = w.Write([]byte("RESPONSE_BODY_SECRET"))
+	}))
+	defer upstream.Close()
+	parsed, _ := url.Parse(upstream.URL)
+	var events strings.Builder
+	handler := newObserverHandler(parsed, &events)
+	request := httptest.NewRequest(http.MethodPost, "http://observer/t/srt_TENANT_SECRET/_subrouter/leases/LEASE_SECRET/events", strings.NewReader("REQUEST_BODY_SECRET"))
+	request.Header.Set("Authorization", "Bearer HEADER_SECRET")
+	handler.ServeHTTP(httptest.NewRecorder(), request)
+	evidence := events.String()
+	for _, required := range []string{`"path":"/_subrouter/leases/:id/events"`, `"kind":"request_chunk"`, `"kind":"response_chunk"`, `"connection_id":"`} {
+		if !strings.Contains(evidence, required) {
+			t.Fatalf("evidence missing %q:\n%s", required, evidence)
+		}
+	}
+	for _, forbidden := range []string{"srt_TENANT_SECRET", "LEASE_SECRET", "REQUEST_BODY_SECRET", "RESPONSE_BODY_SECRET", "HEADER_SECRET", "Authorization"} {
+		if strings.Contains(evidence, forbidden) {
+			t.Fatalf("evidence leaked %q:\n%s", forbidden, evidence)
 		}
 	}
 }

@@ -10,15 +10,9 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"sync"
 
 	"oddparts.dev/subrouter/internal/accounts"
 )
-
-var antigravityProjectStore struct {
-	sync.Mutex
-	values map[string]string
-}
 
 // antigravityProjectFromBody extracts only the native Cloud Code envelope's
 // top-level project. Nested request fields are intentionally ignored.
@@ -35,12 +29,6 @@ func antigravityProjectFromBody(body []byte) string {
 func (s *Server) antigravityProject(ctx context.Context, account accounts.Account, upstream *url.URL) (string, error) {
 	if s == nil || upstream == nil || account.ID == "" || account.Token == "" {
 		return "", errors.New("AGY project lookup is unavailable")
-	}
-	antigravityProjectStore.Lock()
-	project := antigravityProjectStore.values[upstream.String()+"\x00"+account.ID]
-	antigravityProjectStore.Unlock()
-	if project != "" {
-		return project, nil
 	}
 	endpoint := *upstream
 	endpoint.Path = joinURLPath(upstream.Path, "/v1internal:loadCodeAssist")
@@ -70,7 +58,7 @@ func (s *Server) antigravityProject(ctx context.Context, account accounts.Accoun
 	if json.Unmarshal(body, &response) != nil {
 		return "", errors.New("AGY project lookup returned malformed JSON")
 	}
-	project = antigravityProjectFromBody([]byte(`{"project":` + string(response.Project) + `}`))
+	project := antigravityProjectFromBody([]byte(`{"project":` + string(response.Project) + `}`))
 	if project == "" {
 		var object struct {
 			ID        string `json:"id"`
@@ -88,20 +76,6 @@ func (s *Server) antigravityProject(ctx context.Context, account accounts.Accoun
 		_ = json.Unmarshal(response.Project, &text)
 		project = strings.TrimSpace(text)
 	}
-	if project == "" {
-		// Individual/free AGY accounts may legitimately return a successful
-		// loadCodeAssist response without a companion project. The native CLI
-		// can still provide its project in the generation envelope; preserve
-		// that value rather than turning valid control-plane responses into a
-		// relay 502. Callers rewrite only when a replacement project is known.
-		return "", nil
-	}
-	antigravityProjectStore.Lock()
-	if antigravityProjectStore.values == nil {
-		antigravityProjectStore.values = make(map[string]string)
-	}
-	antigravityProjectStore.values[upstream.String()+"\x00"+account.ID] = project
-	antigravityProjectStore.Unlock()
 	return project, nil
 }
 
@@ -119,7 +93,12 @@ func rewriteAntigravityProject(body []byte, project string) ([]byte, bool, error
 	if json.Unmarshal(raw, &existing) != nil || strings.TrimSpace(existing) == "" {
 		return nil, false, errors.New("AGY request envelope has an invalid project")
 	}
-	if project == "" || existing == project {
+	if project == "" {
+		delete(envelope, "project")
+		rebuilt, err := json.Marshal(envelope)
+		return rebuilt, true, err
+	}
+	if existing == project {
 		return body, false, nil
 	}
 	value, _ := json.Marshal(project)

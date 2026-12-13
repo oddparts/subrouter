@@ -126,14 +126,13 @@ func TestAntigravityProjectDiscoveryIsBoundToAccount(t *testing.T) {
 	}))
 	defer server.Close()
 	base, _ := url.Parse(server.URL)
-	s := &Server{}
-	a := accounts.Account{ID: "agy:a", Token: "token-a"}
-	b := accounts.Account{ID: "agy:b", Token: "token-b"}
-	pa, err := s.antigravityProject(context.Background(), a, base)
+	a := accounts.Account{ID: "agy:label", Token: "token-a"}
+	b := accounts.Account{ID: "agy:label", Token: "token-b"}
+	pa, err := (&Server{}).antigravityProject(context.Background(), a, base)
 	if err != nil || pa != "project-a" {
 		t.Fatalf("a project=%q err=%v", pa, err)
 	}
-	pb, err := s.antigravityProject(context.Background(), b, base)
+	pb, err := (&Server{}).antigravityProject(context.Background(), b, base)
 	if err != nil || pb != "project-b" {
 		t.Fatalf("b project=%q err=%v", pb, err)
 	}
@@ -162,5 +161,17 @@ func TestRewriteAntigravityProjectFailsClosedOnMalformedOrInvalidEnvelope(t *tes
 	}
 	if body, changed, err := rewriteAntigravityProject([]byte(`{"request":{}}`), "project-b"); err != nil || changed || string(body) != `{"request":{}}` {
 		t.Fatalf("missing project = %s changed=%v err=%v", body, changed, err)
+	}
+}
+
+func TestRewriteAntigravityProjectRemovesUndiscoveredProject(t *testing.T) {
+	body, changed, err := rewriteAntigravityProject([]byte(`{"project":"account-a","request":{}}`), "")
+	if err != nil || !changed || string(body) != `{"request":{}}` {
+		t.Fatal("unresolved top-level project was retained")
+	}
+	missing := []byte(`{"request":{}}`)
+	body, changed, err = rewriteAntigravityProject(missing, "")
+	if err != nil || changed || string(body) != string(missing) {
+		t.Fatal("absent project should be left alone")
 	}
 }

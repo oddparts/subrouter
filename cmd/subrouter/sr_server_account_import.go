@@ -67,9 +67,6 @@ func (r srRunner) ensureServerAccountImportProviderAvailable(ctx context.Context
 	if used, err := r.checkServerV2AccountImport(ctx, server, provider); used || err != nil {
 		return err
 	}
-	// Ask the server rather than assuming a stored credential is required. A
-	// self-hosted server can authenticate callers by tailnet identity, in which
-	// case this entry has nothing to carry and the preflight simply succeeds.
 	res, err := r.doServerAccountImportRequest(ctx, server, http.MethodGet, nil)
 	if err != nil {
 		return fmt.Errorf("check HTTP account import on server %s: %w", server.Name, err)
@@ -305,8 +302,8 @@ func securedServerRequestClient(base *http.Client, rawURL string) (*http.Client,
 	host := parsed.Hostname()
 	ip := net.ParseIP(host)
 	loopbackName := strings.EqualFold(strings.TrimSuffix(host, "."), "localhost")
-	if !loopbackName && (ip == nil || !safeAccountImportHTTPIP(ip)) {
-		return nil, errors.New("plain HTTP protected requests require a pinned Tailscale or loopback address")
+	if !loopbackName && (ip == nil || !ip.IsLoopback()) {
+		return nil, errors.New("plain HTTP protected requests require a loopback address")
 	}
 	if loopbackName {
 		transport.DialContext = dialLoopbackAddress
@@ -330,17 +327,6 @@ func dialLoopbackAddress(ctx context.Context, network, address string) (net.Conn
 		lastErr = err
 	}
 	return nil, lastErr
-}
-
-func safeAccountImportHTTPIP(ip net.IP) bool {
-	if ip.IsLoopback() {
-		return true
-	}
-	if v4 := ip.To4(); v4 != nil {
-		return v4[0] == 100 && v4[1]&0xc0 == 0x40 // 100.64.0.0/10
-	}
-	v6 := ip.To16()
-	return v6 != nil && v6[0] == 0xfd && v6[1] == 0x7a && v6[2] == 0x11 && v6[3] == 0x5c && v6[4] == 0xa1 && v6[5] == 0xe0
 }
 
 // serverAccountImportFailureReason turns the server's error body into one

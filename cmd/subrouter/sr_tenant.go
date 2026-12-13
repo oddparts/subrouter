@@ -104,8 +104,7 @@ func (r srRunner) parseTenantArgs(name string, args []string, positional int) ([
 	}
 	if strings.TrimSpace(file.Default) != "" {
 		if server, ok := file.find(file.Default); ok {
-			server, err = r.healRemoteServer(store, server)
-			if err != nil {
+			if err := validateTenantServerConfig(context.Background(), server); err != nil {
 				return nil, srServerConfig{}, false, err
 			}
 			return args, server, true, nil

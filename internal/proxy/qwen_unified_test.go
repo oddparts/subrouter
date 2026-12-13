@@ -139,7 +139,7 @@ func TestQwenUnifiedStreamAndUsageAttribution(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ledger := NewTokenUsageRecorder("", nil)
+	ledger := NewTokenUsageRecorder("")
 	s := Server{Accounts: []accounts.Account{{ID: "qwen-subscription:member", Provider: accounts.ProviderQwenOAuth, AuthMode: accounts.AuthModeOAuth, Token: "oauth-key"}, {ID: "qwen-token:plan", Provider: accounts.ProviderQwenToken, AuthMode: accounts.AuthModeAPIKey, Token: "plan-key"}}, Sessions: sessions, TokenUsage: ledger, SchedulerRef: selectacct.NewSchedulerRef(selectacct.NewScheduler(nil)), QwenOAuthUpstream: mustParseURL(t, oauth.URL+"/v1"), QwenTokenUpstream: mustParseURL(t, token.URL+"/v1"), MaxBodyBytes: 4096}
 	req := httptest.NewRequest("POST", "/qwen/v1/chat/completions", strings.NewReader(`{"model":"qwen3.8-max","stream":true,"messages":[]}`))
 	req.Header.Set("X-Subrouter-Session", "stream")

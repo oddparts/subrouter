@@ -45,7 +45,7 @@ func (c *testTokenUsageClock) Now() time.Time { return c.now }
 
 func newTestTokenUsageRecorder(path string) (*TokenUsageRecorder, *testTokenUsageClock) {
 	clock := &testTokenUsageClock{now: time.Date(2026, 9, 27, 10, 0, 0, 0, time.UTC)}
-	return NewTokenUsageRecorder(path, nil, WithTokenUsageClock(clock.Now)), clock
+	return NewTokenUsageRecorder(path, WithTokenUsageClock(clock.Now)), clock
 }
 
 func tokenUsageSwitchTotals(t *testing.T, recorder *TokenUsageRecorder) (switches, coldInput, inRequest int64) {
@@ -207,7 +207,7 @@ func TestTokenUsageClockOptionAppliesToStartupCompaction(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Date(2020, 1, 1, 10, 0, 0, 0, time.UTC)
-	recorder := NewTokenUsageRecorder(path, nil, WithTokenUsageClock(func() time.Time { return now }))
+	recorder := NewTokenUsageRecorder(path, WithTokenUsageClock(func() time.Time { return now }))
 	rows, err := recorder.Rows(now.Add(-24 * time.Hour))
 	if err != nil {
 		t.Fatal(err)
@@ -222,7 +222,7 @@ func TestTokenUsageLatencyAggregatesAndEstimatesQuantiles(t *testing.T) {
 	path := filepath.Join(dir, "token-usage.jsonl")
 	now := time.Date(2026, 9, 27, 10, 0, 0, 0, time.UTC)
 	clock := WithTokenUsageClock(func() time.Time { return now })
-	first := NewTokenUsageRecorder(path, nil, clock)
+	first := NewTokenUsageRecorder(path, clock)
 	record := func(recorder *TokenUsageRecorder, ttfb, duration time.Duration) {
 		recorder.recordTurn("codex", "acct-a", "gpt-5", "c", tokenUsage{InputTokens: 1}, true,
 			tokenUsageTurn{ttfb: ttfb, ttfbOK: true, duration: duration, durationOK: true})
@@ -236,12 +236,12 @@ func TestTokenUsageLatencyAggregatesAndEstimatesQuantiles(t *testing.T) {
 	}
 	// A second worker's delta row for the same key sums on load, and the
 	// max is the larger of the two.
-	second := NewTokenUsageRecorder(path, nil, clock)
+	second := NewTokenUsageRecorder(path, clock)
 	record(second, 9*time.Second, 70*time.Second)
 	if err := second.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	row := singleTokenUsageRow(t, NewTokenUsageRecorder(path, nil, clock), nil)
+	row := singleTokenUsageRow(t, NewTokenUsageRecorder(path, clock), nil)
 	if row.TTFBCount != 20 || row.TTFBMsSum != 18*300+3000+9000 || row.TTFBMsMax != 9000 {
 		t.Fatalf("ttfb = count %d sum %d max %d", row.TTFBCount, row.TTFBMsSum, row.TTFBMsMax)
 	}

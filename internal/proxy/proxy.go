@@ -147,13 +147,6 @@ type Server struct {
 	// It is intentionally distinct from AdminToken, which can read operational
 	// state and transcripts.
 	AccountImportToken string
-	// TailnetAuth authenticates callers with the tailnet itself instead of a
-	// token, for self-hosted servers whose port is already restricted to a
-	// tailnet by ACL. Identity comes from this machine's tailscaled, so it is
-	// an assertion about a WireGuard-authenticated peer rather than a claim
-	// carried in the request. Nil disables the mode, which is the default and
-	// the only supported configuration for shared cloud deployments.
-	TailnetAuth TailnetAuthorizer
 	// LocalProxyToken protects provider proxy routes in cloud mode. Health and
 	// readiness stay unauthenticated so supervisors can probe the daemon.
 	LocalProxyToken string
@@ -3281,6 +3274,19 @@ func (s Server) handleStoreHandshake(w http.ResponseWriter, request *http.Reques
 	writeJSON(w, map[string]string{"account_store_id": storeID, "account_store_proof": proof})
 }
 
+// AuthMode describes how this server authenticates non-loopback callers, for
+// health output and startup logging.
+func (s Server) AuthMode() string {
+	switch {
+	case s.tenantAccountImportAuthorized:
+		return "tenant"
+	case s.AdminToken != "" || s.AccountImportToken != "":
+		return "token"
+	default:
+		return "open"
+	}
+}
+
 // AccountImportState reports whether this server can accept `sr add` uploads.
 // Account import denies every request when no credential is configured, and
 // nothing else on the server reflects that, so a host whose binary updated past
@@ -3288,7 +3294,6 @@ func (s Server) handleStoreHandshake(w http.ResponseWriter, request *http.Reques
 // healthy right up until someone tries to add an account.
 func (s Server) AccountImportState() string {
 	if s.tenantAccountImportAuthorized ||
-		s.TailnetAuth != nil ||
 		strings.TrimSpace(s.AccountImportToken) != "" ||
 		strings.TrimSpace(s.AdminToken) != "" {
 		return AccountImportEnabled
@@ -5892,12 +5897,7 @@ func isLoopbackRemote(remoteAddr string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// clientRemoteIP returns the authoritative source IP for request attribution:
-// the socket peer (RemoteAddr) host with the port stripped. subrouter is reached
-// directly on the tailnet with no trusted proxy in front, so X-Forwarded-For is
-// deliberately ignored (a caller could spoof it to frame another device); the
-// socket peer cannot be forged. On the tailnet this maps to a device via
-// `tailscale status`.
+// clientRemoteIP reads the source IP from the socket peer.
 func clientRemoteIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
@@ -6040,15 +6040,7 @@ func (s Server) requireAccountImportAuth(next func(http.ResponseWriter, *http.Re
 			next(w, r)
 			return
 		}
-		if identity, ok := s.authorizeTailnet(r); ok {
-			// Name who onboarded an account. A tailnet identity is the one
-			// thing a shared token could never tell us.
-			if s.Logger != nil {
-				s.Logger.Info("account import authorized by tailnet identity", "peer", identity.String())
-			}
-			next(w, r)
-			return
-		}
+
 		http.Error(w, "protected account import credential required", http.StatusUnauthorized)
 	}
 }
@@ -6087,16 +6079,6 @@ func (s Server) authorizeAdmin(r *http.Request) bool {
 		// adminRequestRejection already refused a non-loopback Host that lacks
 		// the admin token, so a loopback peer reaching here is trusted.
 		return true
-	}
-	if _, ok := s.authorizeTailnet(r); ok {
-		return true
-	}
-	if s.TailnetAuth != nil {
-		// Tailnet identity is this server's configured mechanism, so a caller it
-		// does not recognize gets only the token path. Falling through to the
-		// unsecured legacy default would make enabling authentication widen
-		// access to anything that can route to the port.
-		return s.matchesConfiguredAdminToken(r)
 	}
 	if strings.TrimSpace(s.AdminToken) == "" {
 		// Preserve explicitly unsecured legacy/local configurations, but never let
@@ -6759,7 +6741,7 @@ func (s Server) dispatchProvider(w http.ResponseWriter, r *http.Request, request
 		}
 	}
 	if s.Logger != nil {
-		// remote_addr + user_agent attribute each request to a source (tailnet
+		// remote_addr + user_agent attribute each request to a source (remote
 		// device / client type). Without them a concurrency spike is an
 		// anonymous wall of user="" sessions that cannot be traced to whatever
 		// fired it (a load-test loader, an agent fleet, etc.).
@@ -7077,7 +7059,7 @@ func (s Server) proxyWebSocket(w http.ResponseWriter, r *http.Request, account a
 		}
 	}
 	if s.TokenUsage != nil {
-		modelState.usageClient, modelState.usageClientBlocking = s.TokenUsage.tokenUsageClient(r, userEmail)
+		modelState.usageClient = tokenUsageClient(r, userEmail)
 		if tokenUsageTrackedSession(r, sessionID) {
 			modelState.usageSessionKey = tokenUsageSessionKey(account.Provider, agentType, sessionID)
 		}
@@ -7213,8 +7195,7 @@ type webSocketModelState struct {
 	pendingBodyBytes []int64
 	// usageClient labels this connection's token usage rows; it is resolved
 	// once per connection at the upgrade.
-	usageClient         func() string
-	usageClientBlocking bool
+	usageClient string
 	// usageSessionKey names the session for token usage switch accounting,
 	// "" when the session id is one-shot.
 	usageSessionKey string

@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"errors"
 	"net"
 	"path/filepath"
 	"strings"
@@ -131,9 +130,9 @@ func TestTenantScopedHTTPAllowsAndPinsSafeAddresses(t *testing.T) {
 	loopbackLookup := func(context.Context, string) ([]net.IPAddr, error) {
 		return []net.IPAddr{{IP: net.ParseIP("127.0.0.1")}}, nil
 	}
-	got, err := secureTenantServerURLWithResolvers(
+	got, err := secureTenantServerURLWithLookup(
 		t.Context(), "http://rebinding.example:31415/t/"+testTenantKey,
-		srServerConfig{TenantKey: testTenantKey}, loopbackLookup, nil,
+		srServerConfig{TenantKey: testTenantKey}, loopbackLookup,
 	)
 	if err != nil || got != "http://127.0.0.1:31415/t/"+testTenantKey {
 		t.Fatalf("loopback DNS URL was not pinned: %q, %v", got, err)
@@ -141,9 +140,9 @@ func TestTenantScopedHTTPAllowsAndPinsSafeAddresses(t *testing.T) {
 	ipv6Lookup := func(context.Context, string) ([]net.IPAddr, error) {
 		return []net.IPAddr{{IP: net.ParseIP("::1")}}, nil
 	}
-	got, err = secureTenantServerURLWithResolvers(
+	got, err = secureTenantServerURLWithLookup(
 		t.Context(), "http://localhost:31415/t/"+testTenantKey,
-		srServerConfig{TenantKey: testTenantKey}, ipv6Lookup, nil,
+		srServerConfig{TenantKey: testTenantKey}, ipv6Lookup,
 	)
 	if err != nil || got != "http://[::1]:31415/t/"+testTenantKey {
 		t.Fatalf("IPv6-only localhost URL was not pinned: %q, %v", got, err)
@@ -160,46 +159,14 @@ func TestTenantScopedHTTPAllowsAndPinsSafeAddresses(t *testing.T) {
 	dualLookup := func(context.Context, string) ([]net.IPAddr, error) {
 		return []net.IPAddr{{IP: net.ParseIP("::1")}, {IP: net.ParseIP("127.0.0.1")}}, nil
 	}
-	got, err = secureTenantServerURLWithResolvers(
+	got, err = secureTenantServerURLWithLookup(
 		t.Context(), "http://localhost:"+port+"/t/"+testTenantKey,
-		srServerConfig{TenantKey: testTenantKey}, dualLookup, nil,
+		srServerConfig{TenantKey: testTenantKey}, dualLookup,
 	)
 	if err != nil || got != "http://127.0.0.1:"+port+"/t/"+testTenantKey {
 		t.Fatalf("dual-stack localhost did not select reachable IPv4: %q, %v", got, err)
 	}
 
-	lookup := func(_ context.Context, host string) ([]net.IPAddr, error) {
-		if host != "M3.Example.TS.Net." {
-			t.Fatalf("lookup host = %q", host)
-		}
-		return []net.IPAddr{{IP: net.ParseIP("100.88.0.9")}}, nil
-	}
-	status := `{
-		"Self":{"ID":"self","Online":true},
-		"Peer":{"node-m3":{"ID":"node-m3","DNSName":"m3.example.ts.net.","TailscaleIPs":["100.88.0.9","fd7a:115c:a1e0::1"],"Online":true}}
-	}`
-	load := func(context.Context) ([]byte, error) { return []byte(status), nil }
-	got, err = secureTenantServerURLWithResolvers(
-		t.Context(),
-		"http://M3.Example.TS.Net.:31415/t/"+testTenantKey,
-		srServerConfig{TenantKey: testTenantKey},
-		lookup,
-		load,
-	)
-	if err != nil || got != "http://100.88.0.9:31415/t/"+testTenantKey {
-		t.Fatalf("pinned MagicDNS URL = %q, %v", got, err)
-	}
-	for _, rawURL := range []string{
-		"http://100.88.0.9:31415/t/" + testTenantKey,
-		"http://[fd7a:115c:a1e0::1]:31415/t/" + testTenantKey,
-	} {
-		got, err := secureTenantServerURLWithResolvers(
-			t.Context(), rawURL, srServerConfig{TenantKey: testTenantKey}, lookup, load,
-		)
-		if err != nil || got != rawURL {
-			t.Fatalf("verified literal URL = %q, %v", got, err)
-		}
-	}
 }
 
 func TestTenantScopedHTTPRejectsHostileOrMixedDNS(t *testing.T) {
@@ -207,136 +174,22 @@ func TestTenantScopedHTTPRejectsHostileOrMixedDNS(t *testing.T) {
 		name      string
 		addresses []net.IPAddr
 	}{
-		{name: "public Funnel address", addresses: []net.IPAddr{{IP: net.ParseIP("203.0.113.10")}}},
-		{name: "mixed tailnet and public", addresses: []net.IPAddr{{IP: net.ParseIP("100.88.0.9")}, {IP: net.ParseIP("203.0.113.10")}}},
+		{name: "public address", addresses: []net.IPAddr{{IP: net.ParseIP("203.0.113.10")}}},
+		{name: "mixed loopback and public", addresses: []net.IPAddr{{IP: net.ParseIP("127.0.0.1")}, {IP: net.ParseIP("203.0.113.10")}}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			lookup := func(context.Context, string) ([]net.IPAddr, error) { return tc.addresses, nil }
-			_, err := secureTenantServerURLWithResolvers(
+			_, err := secureTenantServerURLWithLookup(
 				t.Context(),
-				"http://funnel.ts.net/t/"+testTenantKey,
+				"http://router.example.com/t/"+testTenantKey,
 				srServerConfig{TenantKey: testTenantKey},
 				lookup,
-				nil,
 			)
 			if err == nil {
 				t.Fatal("hostile DNS result was accepted")
 			}
 		})
-	}
-	lookup := func(context.Context, string) ([]net.IPAddr, error) {
-		return []net.IPAddr{{IP: net.ParseIP("100.88.0.9")}}, nil
-	}
-	load := func(context.Context) ([]byte, error) {
-		return []byte(`{
-			"Self":{"ID":"self","Online":true},
-			"Peer":{"node-m3":{"ID":"node-m3","DNSName":"m3.example.ts.net.","TailscaleIPs":["100.88.0.9"],"Online":true}}
-		}`), nil
-	}
-	if _, err := secureTenantServerURLWithResolvers(
-		t.Context(), "http://evil.example/t/"+testTenantKey,
-		srServerConfig{TenantKey: testTenantKey}, lookup, load,
-	); err == nil {
-		t.Fatal("a safe-range DNS answer without Tailscale name ownership was accepted")
-	}
-}
-
-func TestTenantScopedHTTPUsesAuthenticatedTailscaleNode(t *testing.T) {
-	server := srServerConfig{
-		URL:             "http://M3.Example.TS.Net.:31415",
-		TenantKey:       testTenantKey,
-		TailscaleNodeID: "node-m3",
-	}
-	status := `{
-		"Self":{"ID":"self","Online":true},
-		"Peer":{"node-m3":{"ID":"node-m3","DNSName":"m3.example.ts.net.","TailscaleIPs":["100.88.0.9"],"Online":true}}
-	}`
-	load := func(context.Context) ([]byte, error) { return []byte(status), nil }
-	lookup := func(context.Context, string) ([]net.IPAddr, error) {
-		return nil, errors.New("DNS must not be used for a node-pinned request")
-	}
-	got, err := secureTenantServerURLWithResolvers(
-		t.Context(),
-		server.URL+"/t/"+testTenantKey,
-		server,
-		lookup,
-		load,
-	)
-	if err != nil || got != "http://100.88.0.9:31415/t/"+testTenantKey {
-		t.Fatalf("node-pinned URL = %q, %v", got, err)
-	}
-	wrongNodeURL := server
-	wrongNodeURL.URL = "http://funnel.ts.net:31415"
-	if _, err := secureTenantServerURLWithResolvers(
-		t.Context(), wrongNodeURL.URL+"/t/"+testTenantKey, wrongNodeURL, lookup, load,
-	); err == nil {
-		t.Fatal("a ts.net suffix without node ownership was accepted")
-	}
-
-	offline := strings.Replace(status, `"Online":true`, `"Online":false`, 1)
-	_, err = secureTenantServerURLWithResolvers(
-		t.Context(), server.URL+"/t/"+testTenantKey, server, lookup,
-		func(context.Context) ([]byte, error) { return []byte(offline), nil },
-	)
-	if err == nil || !strings.Contains(err.Error(), "offline") {
-		t.Fatalf("offline Tailscale error = %v", err)
-	}
-}
-
-func TestTokenlessControlHTTPWithNodeIdentityIsPinned(t *testing.T) {
-	server := srServerConfig{URL: "http://m3.example.ts.net.:31415", TailscaleNodeID: "node-m3"}
-	lookup := func(context.Context, string) ([]net.IPAddr, error) {
-		return nil, errors.New("node identity must avoid DNS")
-	}
-	load := func(context.Context) ([]byte, error) {
-		return []byte(`{"Self":{"ID":"self","Online":true},"Peer":{"node-m3":{"ID":"node-m3","DNSName":"m3.example.ts.net.","TailscaleIPs":["100.88.0.9"],"Online":true}}}`), nil
-	}
-	got, err := serverControlBaseURLForResolvers(server, false, lookup, load)
-	if err != nil || got != "http://100.88.0.9:31415" {
-		t.Fatalf("tokenless node control URL = %q, %v", got, err)
-	}
-
-	legacy := srServerConfig{URL: "http://legacy.lan:31415"}
-	got, err = serverControlBaseURLForResolvers(legacy, false, lookup, nil)
-	if err != nil || got != legacy.URL {
-		t.Fatalf("legacy tokenless LAN URL = %q, %v", got, err)
-	}
-
-	loopback := srServerConfig{URL: "http://127.0.0.1:31415", TailscaleNodeID: "stale-node"}
-	got, err = serverControlBaseURLForResolvers(
-		loopback, true, lookup,
-		func(context.Context) ([]byte, error) {
-			t.Fatal("loopback control must not consult a stale Tailscale identity")
-			return nil, nil
-		},
-	)
-	if err != nil || got != loopback.URL {
-		t.Fatalf("loopback control URL = %q, %v", got, err)
-	}
-	got, err = secureTenantServerURLWithResolvers(
-		t.Context(), loopback.URL+"/t/"+testTenantKey,
-		srServerConfig{URL: loopback.URL, TenantKey: testTenantKey, TailscaleNodeID: "stale-node"},
-		lookup,
-		func(context.Context) ([]byte, error) {
-			t.Fatal("loopback data-plane URL must not consult a stale Tailscale identity")
-			return nil, nil
-		},
-	)
-	if err != nil || got != loopback.URL+"/t/"+testTenantKey {
-		t.Fatalf("loopback data-plane URL = %q, %v", got, err)
-	}
-}
-
-func TestTenantTransportNilTailscaleLoaderFailsClosed(t *testing.T) {
-	lookup := func(context.Context, string) ([]net.IPAddr, error) {
-		return []net.IPAddr{{IP: net.ParseIP("100.88.0.9")}}, nil
-	}
-	if _, err := secureTenantServerURLWithResolvers(
-		t.Context(), "http://m3.example.ts.net.:31415/t/"+testTenantKey,
-		srServerConfig{TenantKey: testTenantKey}, lookup, nil,
-	); err == nil || !strings.Contains(err.Error(), "verify Tailscale") {
-		t.Fatalf("nil loader error = %v", err)
 	}
 }
 

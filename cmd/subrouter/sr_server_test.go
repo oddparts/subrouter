@@ -79,22 +79,28 @@ func TestSRServerAddRejectsRemoteHTTPWhenPreservingTenantKey(t *testing.T) {
 	}
 }
 
-func TestSRServerAddAllowsOfflineTailscaleIdentityForTenantHTTP(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	store := accounts.DefaultCodexStore()
-	runner := srRunner{store: store, out: io.Discard, errOut: io.Discard}
-	if err := runner.run(context.Background(), []string{
-		"server", "add", "m3",
-		"--url", "http://m3.unresolved.invalid:31415",
-		"--tenant-key", testTenantKey,
-		"--tailscale-node-id", "node-m3",
-	}); err != nil {
-		t.Fatalf("store offline node identity: %v", err)
+func TestLegacyTailscaleServerRequiresSecureTransport(t *testing.T) {
+	var server srServerConfig
+	if err := json.Unmarshal([]byte(`{"name":"remote","url":"http://100.64.1.2:31415","tailscaleNodeID":"retired"}`), &server); err != nil {
+		t.Fatal(err)
 	}
-	server, ok, err := defaultSRServerStore(store).find("m3")
-	if err != nil || !ok || server.TailscaleNodeID != "node-m3" {
-		t.Fatalf("stored server = %+v, ok=%v err=%v", server, ok, err)
+	if _, err := serverControlBaseURL(server); err == nil {
+		t.Fatal("legacy node identity allowed plaintext control traffic")
+	}
+	if _, err := codexBaseURLForServer(server); err == nil {
+		t.Fatal("legacy node identity allowed plaintext data traffic")
+	}
+	server.URL = "https://router.example.com"
+	if _, err := serverControlBaseURL(server); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRedactedServerURLOmitsCredentials(t *testing.T) {
+	got := redactedServerURL("http://user:private@example.invalid:31415/t/private?key=private#private")
+	if strings.Contains(got, "private") || strings.Contains(got, "?") ||
+		strings.Contains(got, "#") || !strings.Contains(got, "/t/[redacted]") {
+		t.Fatal("server URL did not redact credential details")
 	}
 }
 

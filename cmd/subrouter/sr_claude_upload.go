@@ -4,10 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"oddparts.dev/subrouter/internal/agents/claude"
 )
@@ -61,9 +59,6 @@ func (r srRunner) pushStagedClaudeProfileAfterAdd(ctx context.Context, name stri
 }
 
 func (r srRunner) uploadStagedClaudeToServer(ctx context.Context, server srServerConfig, name string, credential claude.CredentialInfo) (bool, error) {
-	if err := requireManagedClaudeServerIdentity(server); err != nil {
-		return false, err
-	}
 	err := r.uploadServerClaudeAccount(ctx, server, name, credential)
 	return err == nil, err
 }
@@ -93,9 +88,6 @@ func (r srRunner) claudeUploadServer(requireServer bool) (srServerConfig, bool, 
 func (r srRunner) pushClaudeProfile(ctx context.Context, name string, requireServer bool) error {
 	server, ok, err := r.claudeUploadServer(requireServer)
 	if err != nil || !ok {
-		return err
-	}
-	if err := requireManagedClaudeServerIdentity(server); err != nil {
 		return err
 	}
 	store := claude.DefaultStore()
@@ -180,12 +172,4 @@ func publishRemoteClaudeProfile(ctx context.Context, store claude.Store, name, d
 		err = errors.Join(err, store.ClearCredential(ctx, configDir))
 	}
 	return true, err
-}
-
-func requireManagedClaudeServerIdentity(server srServerConfig) error {
-	parsed, _ := url.Parse(canonicalServerProxyRootURL(server))
-	if parsed != nil && strings.EqualFold(parsed.Scheme, "http") && !isLoopbackServerHost(parsed.Hostname()) && strings.TrimSpace(server.TailscaleNodeID) == "" {
-		return fmt.Errorf("plaintext remote Claude server %q has no exact Tailscale node identity; re-add the server before uploading credentials", server.Name)
-	}
-	return nil
 }

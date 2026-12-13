@@ -10,9 +10,7 @@ import (
 	"hash/maphash"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
-	"net/netip"
 	"os"
 	"path/filepath"
 	"sort"
@@ -22,7 +20,6 @@ import (
 	"time"
 
 	"oddparts.dev/subrouter/internal/accounts"
-	"oddparts.dev/subrouter/internal/tailnet"
 	"oddparts.dev/subrouter/session"
 )
 
@@ -56,9 +53,6 @@ const (
 	// its usage sits relative to the end. Past this bound the event falls
 	// back to its head and tail.
 	tokenUsageWholeLineBytes = 4 << 20
-	tokenUsageClientTTL      = 10 * time.Minute
-	tokenUsageClientCacheN   = 1024
-	tokenUsageWhoIsTimeout   = 3 * time.Second
 	// tokenUsageMaxLabelKeys bounds the distinct stop reasons and error
 	// statuses one row keeps.
 	tokenUsageMaxLabelKeys = 16
@@ -1081,11 +1075,6 @@ func tokenUsageKeyForRow(row TokenUsageRow) (tokenUsageKey, tokenUsageCounts, bo
 		}, true
 }
 
-// TokenUsageWhoIs resolves a tailnet peer; *tailnet.Resolver satisfies it.
-type TokenUsageWhoIs interface {
-	Lookup(ctx context.Context, remoteAddr string) (tailnet.Identity, bool)
-}
-
 // TokenUsageRecorder aggregates usage per hour and persists it.
 //
 // The file holds delta rows: each flush appends what changed since the last
@@ -1094,17 +1083,14 @@ type TokenUsageWhoIs interface {
 // from overwriting each other. The file is compacted to one row per key, and
 // pruned to 30 days, at startup and on every hour rollover.
 type TokenUsageRecorder struct {
-	path  string
-	now   func() time.Time
-	whois TokenUsageWhoIs
+	path string
+	now  func() time.Time
 
 	mu    sync.Mutex
 	hours map[int64]*tokenUsageHour
 
 	fileMu           sync.Mutex
 	lastCompactedHr  int64
-	clientCacheMu    sync.Mutex
-	clientCache      map[string]tokenUsageClientEntry
 	flushLoopStarted sync.Once
 
 	// sessions remembers, under mu, the accounts that recently served each
@@ -1183,20 +1169,13 @@ type tokenUsageHour struct {
 	pending map[tokenUsageKey]tokenUsageCounts
 }
 
-type tokenUsageClientEntry struct {
-	name    string
-	expires time.Time
-}
-
 // NewTokenUsageRecorder loads (and compacts) the usage log at path. An empty
 // path keeps usage in memory only.
-func NewTokenUsageRecorder(path string, whois TokenUsageWhoIs, options ...TokenUsageRecorderOption) *TokenUsageRecorder {
+func NewTokenUsageRecorder(path string, options ...TokenUsageRecorderOption) *TokenUsageRecorder {
 	recorder := &TokenUsageRecorder{
 		path:         strings.TrimSpace(path),
 		now:          time.Now,
-		whois:        whois,
 		hours:        map[int64]*tokenUsageHour{},
-		clientCache:  map[string]tokenUsageClientEntry{},
 		sessionSeed:  maphash.MakeSeed(),
 		sessions:     map[uint64]*list.Element{},
 		sessionOrder: list.New(),
@@ -1695,114 +1674,16 @@ func NormalizeClientName(value string) string {
 	return value
 }
 
-var tailnetPrefixes = []netip.Prefix{
-	netip.MustParsePrefix("100.64.0.0/10"),
-	netip.MustParsePrefix("fd7a:115c:a1e0::/48"),
-}
-
-func tailnetRemoteAddr(remoteAddr string) bool {
-	host := clientRemoteIPFromAddr(remoteAddr)
-	addr, err := netip.ParseAddr(host)
-	if err != nil {
-		return false
-	}
-	addr = addr.Unmap()
-	for _, prefix := range tailnetPrefixes {
-		if prefix.Contains(addr) {
-			return true
-		}
-	}
-	return false
-}
-
-func clientRemoteIPFromAddr(remoteAddr string) string {
-	remoteAddr = strings.TrimSpace(remoteAddr)
-	if host, _, err := net.SplitHostPort(remoteAddr); err == nil {
-		return host
-	}
-	return strings.Trim(remoteAddr, "[]")
-}
-
-// tokenUsageClient resolves who sent a request, in order: the X-Subrouter-Client
-// header, a hash of the user email header, the tailnet node name behind the
-// connection, then "unknown". The returned function may block on a tailnet
-// lookup, so callers run it off the response path.
-func (t *TokenUsageRecorder) tokenUsageClient(r *http.Request, userEmail string) (resolve func() string, blocking bool) {
+func tokenUsageClient(r *http.Request, userEmail string) string {
 	if r != nil {
 		if name := NormalizeClientName(r.Header.Get(ClientNameHeader)); name != "" {
-			return func() string { return name }, false
+			return name
 		}
 	}
 	if hash := userEmailHash(userEmail); hash != "" {
-		return func() string { return "user:" + hash }, false
+		return "user:" + hash
 	}
-	if t == nil || t.whois == nil || r == nil || !tailnetRemoteAddr(r.RemoteAddr) {
-		return func() string { return tokenUsageUnknownClient }, false
-	}
-	host := clientRemoteIPFromAddr(r.RemoteAddr)
-	if name, found := t.cachedClient(host); found {
-		return func() string { return name }, false
-	}
-	remoteAddr := r.RemoteAddr
-	return func() string {
-		// A long-lived connection may resolve more than once; the first
-		// answer is cached for the rest.
-		if name, found := t.cachedClient(host); found {
-			return name
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), tokenUsageWhoIsTimeout)
-		defer cancel()
-		name := tokenUsageUnknownClient
-		if identity, ok := t.whois.Lookup(ctx, remoteAddr); ok {
-			if node := tailnetNodeLabel(identity.NodeName); node != "" {
-				name = node
-			}
-		}
-		t.storeClient(host, name)
-		return name
-	}, true
-}
-
-// tailnetNodeLabel reduces a MagicDNS name to its first label, which is the
-// machine name and matches what `sr` reports by default.
-func tailnetNodeLabel(nodeName string) string {
-	nodeName = strings.TrimSuffix(strings.TrimSpace(nodeName), ".")
-	if index := strings.IndexByte(nodeName, '.'); index > 0 {
-		nodeName = nodeName[:index]
-	}
-	return NormalizeClientName(nodeName)
-}
-
-func (t *TokenUsageRecorder) cachedClient(host string) (string, bool) {
-	t.clientCacheMu.Lock()
-	defer t.clientCacheMu.Unlock()
-	entry, found := t.clientCache[host]
-	if !found || t.clock().After(entry.expires) {
-		return "", false
-	}
-	return entry.name, true
-}
-
-func (t *TokenUsageRecorder) storeClient(host, name string) {
-	t.clientCacheMu.Lock()
-	defer t.clientCacheMu.Unlock()
-	if len(t.clientCache) >= tokenUsageClientCacheN {
-		t.clientCache = map[string]tokenUsageClientEntry{}
-	}
-	t.clientCache[host] = tokenUsageClientEntry{name: name, expires: t.clock().Add(tokenUsageClientTTL)}
-}
-
-// recordWithClient records once the client is known, off the caller's
-// goroutine when that needs a tailnet lookup.
-func (t *TokenUsageRecorder) recordWithClient(provider, accountID, model string, resolve func() string, blocking bool, usage tokenUsage, ok bool, turn tokenUsageTurn) {
-	if t == nil {
-		return
-	}
-	if !blocking {
-		t.recordTurn(provider, accountID, model, resolve(), usage, ok, turn)
-		return
-	}
-	go t.recordTurn(provider, accountID, model, resolve(), usage, ok, turn)
+	return tokenUsageUnknownClient
 }
 
 // tokenUsageRequest is what the proxy knows about a model request before its
@@ -1851,11 +1732,11 @@ func (s Server) wrapTokenUsageBody(response *http.Response, r *http.Request, req
 	if provider == "" {
 		provider = accounts.ProviderCodex
 	}
-	resolve, blocking := s.TokenUsage.tokenUsageClient(r, request.userEmail)
+	client := tokenUsageClient(r, request.userEmail)
 	recorder := s.TokenUsage
 	accountID := account.ID
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		recorder.recordWithClient(string(provider), accountID, request.requestModel, resolve, blocking, tokenUsage{}, false,
+		recorder.recordTurn(string(provider), accountID, request.requestModel, client, tokenUsage{}, false,
 			tokenUsageTurn{errorStatus: response.StatusCode})
 		return
 	}
@@ -1879,7 +1760,7 @@ func (s Server) wrapTokenUsageBody(response *http.Response, r *http.Request, req
 			}
 			turn.duration, turn.durationOK = result.finished.Sub(request.started), true
 		}
-		recorder.recordWithClient(string(provider), accountID, model, resolve, blocking, result.usage, result.ok, turn)
+		recorder.recordTurn(string(provider), accountID, model, client, result.usage, result.ok, turn)
 	})
 }
 
@@ -2093,7 +1974,7 @@ func (s Server) recordWebSocketTokenUsage(provider accounts.Provider, accountID,
 	if modelState == nil {
 		return
 	}
-	record := s.TokenUsage != nil && modelState.usageClient != nil
+	record := s.TokenUsage != nil && modelState.usageClient != ""
 	// The failover's size cap reads the turn's input tokens too.
 	track := s.CodexOverloadFailover.enabled() && s.CodexOverloadFailover.failoverMaxInput() > 0
 	if !record && (!track || !codexWebSocketUsageCandidate(body)) {
@@ -2115,6 +1996,5 @@ func (s Server) recordWebSocketTokenUsage(provider accounts.Provider, accountID,
 	}
 	turn := tokenUsageTurn{sessionKey: sessionKey, sessionModel: webSocketTurnModel(modelState, poolModel), placedAccountID: accountID, stopReason: stop}
 	turn.ttfb, turn.ttfbOK, turn.duration, turn.durationOK = modelState.turnTiming(time.Now())
-	resolve, blocking := modelState.usageClient, modelState.usageClientBlocking
-	s.TokenUsage.recordWithClient(string(provider), accountID, model, resolve, blocking, usage, ok, turn)
+	s.TokenUsage.recordTurn(string(provider), accountID, model, modelState.usageClient, usage, ok, turn)
 }

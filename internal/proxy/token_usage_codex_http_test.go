@@ -172,7 +172,7 @@ func testRealisticCodexHTTPTurn(t *testing.T, usageFirst bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	recorder := NewTokenUsageRecorder("", nil)
+	recorder := NewTokenUsageRecorder("")
 	subrouter := httptest.NewServer(Server{
 		Upstream: upstreamURL,
 		Accounts: []accounts.Account{{

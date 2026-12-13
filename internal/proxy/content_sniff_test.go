@@ -159,7 +159,7 @@ func TestProxyRecordsTokenUsageForCodexStreamWithoutContentType(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	recorder := NewTokenUsageRecorder("", nil)
+	recorder := NewTokenUsageRecorder("")
 	subrouter := httptest.NewServer(Server{
 		Upstream: upstreamURL,
 		Accounts: []accounts.Account{{

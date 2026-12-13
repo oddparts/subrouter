@@ -27,7 +27,6 @@ import (
 	"oddparts.dev/subrouter/internal/agents/qwensubscription"
 	"oddparts.dev/subrouter/internal/proxy"
 	"oddparts.dev/subrouter/internal/storepath"
-	"oddparts.dev/subrouter/internal/tailnet"
 	"oddparts.dev/subrouter/internal/tenant"
 	"oddparts.dev/subrouter/internal/transcript"
 	"oddparts.dev/subrouter/selectacct"
@@ -312,10 +311,6 @@ func serve(args []string) error {
 	shutdownTimeout := flags.Duration("shutdown-timeout", 10*time.Minute, "maximum time to drain in-flight proxy requests after SIGTERM/SIGINT")
 	adminToken := flags.String("admin-token", "", "admin token required for non-loopback _subrouter endpoints; defaults to SUBROUTER_ADMIN_TOKEN")
 	accountImportToken := flags.String("account-import-token", "", "token limited to protected account import; defaults to SUBROUTER_ACCOUNT_IMPORT_TOKEN")
-	tailscaleAuth := flags.Bool("tailscale-auth", false, "authenticate non-loopback callers with their tailnet identity instead of a token; defaults to SUBROUTER_TAILSCALE_AUTH")
-	tailscaleAuthUsers := flags.String("tailscale-auth-users", "", "comma-separated tailnet logins allowed by --tailscale-auth; empty allows every tailnet peer")
-	tailscaleAuthTags := flags.String("tailscale-auth-tags", "", "comma-separated tailnet tags allowed by --tailscale-auth; empty allows every tailnet peer")
-	tailscaleCLI := flags.String("tailscale-cli", "", "path to the tailscale CLI used for peer identity")
 	retiredLeaseRequirement := flags.Bool("require-session-leases", false, "retired; configure a pool key")
 	maxBodyBytes := flags.Int64("max-body-bytes", 1<<20, "max JSON request body bytes to inspect for session IDs")
 	fetchUsage := flags.Bool("fetch-usage", true, "fetch Codex usage on startup for account selection")
@@ -329,6 +324,9 @@ func serve(args []string) error {
 	}
 	if *retiredLeaseRequirement || envTrue("SUBROUTER_REQUIRE_SESSION_LEASES") {
 		return errors.New("session leases have been retired; configure pool keys before starting Subrouter")
+	}
+	if envTrue("SUBROUTER_TAILSCALE_AUTH") {
+		return errors.New("Tailscale peer authentication has been removed; configure an admin token and remove SUBROUTER_TAILSCALE_AUTH")
 	}
 	admissionLimits, err := proxy.ParseAdmissionLimits(admissionLimitRaw)
 	if err != nil {
@@ -591,43 +589,7 @@ func serve(args []string) error {
 			}
 		}()
 	}
-	// Tailnet authentication is for self-hosted servers whose port is already
-	// restricted to a tailnet by ACL. It is deliberately incompatible with
-	// multi-tenant mode: a shared cloud deployment authenticates tenants, not
-	// network peers, and must never fall back to trusting a network boundary.
-	var tailnetAuthorizer proxy.TailnetAuthorizer
-	var tokenUsageWhoIs proxy.TokenUsageWhoIs
-	if *tailscaleAuth || envTrue("SUBROUTER_TAILSCALE_AUTH") {
-		if *multiTenant {
-			return errors.New("--tailscale-auth cannot be combined with --multi-tenant")
-		}
-		resolver, err := tailnet.NewResolver(*tailscaleCLI)
-		if err != nil {
-			return fmt.Errorf("tailscale auth: %w", err)
-		}
-		authorizer := &tailnet.Authorizer{
-			Resolver: resolver,
-			Users:    splitAndTrim(*tailscaleAuthUsers),
-			Tags:     splitAndTrim(*tailscaleAuthTags),
-		}
-		tailnetAuthorizer = authorizer
-		tokenUsageWhoIs = resolver
-		slog.Info(
-			"tailnet authentication enabled",
-			"cli", resolver.CLIPath,
-			"users", strings.Join(authorizer.Users, ","),
-			"tags", strings.Join(authorizer.Tags, ","),
-		)
-	}
-
-	if tokenUsageWhoIs == nil && !*multiTenant {
-		// Token usage labels tailnet peers that send no client header by
-		// their node name. Without a tailscale CLI they are "unknown".
-		if resolver, err := tailnet.NewResolver(*tailscaleCLI); err == nil {
-			tokenUsageWhoIs = resolver
-		}
-	}
-	tokenUsage := proxy.NewTokenUsageRecorder(filepath.Join(filepath.Dir(*sessionPath), "token-usage.jsonl"), tokenUsageWhoIs)
+	tokenUsage := proxy.NewTokenUsageRecorder(filepath.Join(filepath.Dir(*sessionPath), "token-usage.jsonl"))
 	// Not activeGenerationCtx: a retiring worker still finishes its streams,
 	// and their usage must keep flushing until the process exits.
 	tokenUsageCtx, stopTokenUsage := context.WithCancel(context.Background())
@@ -676,7 +638,6 @@ func serve(args []string) error {
 		AdminToken:               *adminToken,
 		PublicURL:                *publicURL,
 		AccountImportToken:       *accountImportToken,
-		TailnetAuth:              tailnetAuthorizer,
 		ForwardSessionHeaders:    envTrue("SUBROUTER_FORWARD_SESSION_HEADERS"),
 		LocalProxyToken:          localProxyToken,
 		MaxBodyBytes:             *maxBodyBytes,
@@ -1354,21 +1315,6 @@ Session stickiness:
   Subrouter refreshes routing scores every 10m by default; set --sr-switch-interval=0 to disable.
   The proxy also checks common session headers, query params, and small JSON bodies.
 `, program)
-}
-
-// splitAndTrim parses a comma-separated flag value into non-empty entries.
-func splitAndTrim(value string) []string {
-	parts := strings.Split(value, ",")
-	result := make([]string, 0, len(parts))
-	for _, part := range parts {
-		if trimmed := strings.TrimSpace(part); trimmed != "" {
-			result = append(result, trimmed)
-		}
-	}
-	if len(result) == 0 {
-		return nil
-	}
-	return result
 }
 
 // stringList collects a repeatable string flag.

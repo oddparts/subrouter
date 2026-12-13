@@ -29,7 +29,7 @@ const (
 
 // newLocalDataClient returns an HTTP client whose connections use the private
 // Unix data socket published with the selected serving store. Credential-
-// bearing traffic never crosses the public loopback/Tailscale listener.
+// bearing traffic never crosses the public HTTP listener.
 func newLocalDataClient(base *http.Client, rawURL string, store accounts.CodexStore) (*http.Client, error) {
 	return newLocalDataClientWithResolver(base, rawURL, func() (accounts.CodexStore, error) {
 		return store, nil

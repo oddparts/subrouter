@@ -385,7 +385,7 @@ func (r srRunner) run(ctx context.Context, args []string) error {
 			if localOnboardingCommand(args) {
 				if serverHasAccountImportCredential(server) || localAuthority.accountImportEnabled {
 					// The daemon owns a protected import path (for example through
-					// a scoped token or tailnet identity). Keep
+					// a scoped token). Keep
 					// the mutation on HTTP so authorization succeeds or fails there.
 				} else {
 					routeToServingAPI = false

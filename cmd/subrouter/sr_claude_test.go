@@ -495,9 +495,9 @@ func TestTenantProxyTransportRequiresHTTPSOffLoopback(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var err error
 			if tc.name == "loopback localhost HTTP" {
-				_, err = secureTenantServerURLWithResolvers(
+				_, err = secureTenantServerURLWithLookup(
 					t.Context(), tc.baseURL,
-					srServerConfig{TenantKey: tc.tenantKey}, localhostLookup, nil,
+					srServerConfig{TenantKey: tc.tenantKey}, localhostLookup,
 				)
 			} else {
 				_, err = secureTenantProxyURL(t.Context(), tc.baseURL, tc.tenantKey)

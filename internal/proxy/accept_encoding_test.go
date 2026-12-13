@@ -238,7 +238,7 @@ func TestProxyRecordsTokenUsageWithClaudeCodeAcceptEncoding(t *testing.T) {
 		sse.close()
 	}))
 	defer upstream.Close()
-	recorder := NewTokenUsageRecorder("", nil)
+	recorder := NewTokenUsageRecorder("")
 	subrouter := claudeAcceptEncodingServer(t, upstream, recorder)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

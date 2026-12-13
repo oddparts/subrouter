@@ -1,7 +1,6 @@
 package proxy
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -11,13 +10,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/gorilla/websocket"
 	"oddparts.dev/subrouter/internal/accounts"
-	"oddparts.dev/subrouter/internal/tailnet"
 	"oddparts.dev/subrouter/selectacct"
 	"oddparts.dev/subrouter/session"
 )
@@ -151,7 +148,7 @@ func fixedClock(at time.Time) func() time.Time {
 }
 
 func TestTokenUsageRecorderBucketsAndCountsMissingUsage(t *testing.T) {
-	recorder := NewTokenUsageRecorder("", nil)
+	recorder := NewTokenUsageRecorder("")
 	now := time.Date(2026, 9, 26, 10, 15, 0, 0, time.UTC)
 	recorder.now = fixedClock(now)
 	recorder.Record("codex", "acct-1", "GPT-5-Codex", "leos-mbp", tokenUsage{InputTokens: 100, CachedInputTokens: 60, OutputTokens: 10, ReasoningOutputTokens: 4}, true)
@@ -178,7 +175,7 @@ func TestTokenUsageRecorderBucketsAndCountsMissingUsage(t *testing.T) {
 }
 
 func TestTokenUsageRecorderCapsKeysPerHour(t *testing.T) {
-	recorder := NewTokenUsageRecorder("", nil)
+	recorder := NewTokenUsageRecorder("")
 	recorder.now = fixedClock(time.Date(2026, 9, 26, 10, 0, 0, 0, time.UTC))
 	for i := 0; i < tokenUsageMaxKeysPerHour+50; i++ {
 		recorder.Record("codex", "acct-1", "gpt-5", fmt.Sprintf("client-%d", i), tokenUsage{OutputTokens: 1}, true)
@@ -219,7 +216,7 @@ func TestTokenUsageRecorderPersistsAndPrunes(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	first := NewTokenUsageRecorder("", nil)
+	first := NewTokenUsageRecorder("")
 	first.path = path
 	first.now = fixedClock(now)
 	if err := first.compact(); err != nil {
@@ -242,7 +239,7 @@ func TestTokenUsageRecorderPersistsAndPrunes(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	second := NewTokenUsageRecorder("", nil)
+	second := NewTokenUsageRecorder("")
 	second.path = path
 	second.now = fixedClock(now.Add(time.Minute))
 	rows, err = second.Rows(now.Add(-40 * 24 * time.Hour))
@@ -273,12 +270,12 @@ func TestTokenUsageRecorderPersistsAndPrunes(t *testing.T) {
 
 func TestTokenUsageRecorderLoadsOnStartup(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "token-usage.jsonl")
-	recorder := NewTokenUsageRecorder(path, nil)
+	recorder := NewTokenUsageRecorder(path)
 	recorder.Record("codex", "acct-1", "gpt-5", "a", tokenUsage{InputTokens: 3}, true)
 	if err := recorder.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	reloaded := NewTokenUsageRecorder(path, nil)
+	reloaded := NewTokenUsageRecorder(path)
 	rows, err := reloaded.Rows(time.Now().Add(-time.Hour))
 	if err != nil {
 		t.Fatal(err)
@@ -288,66 +285,19 @@ func TestTokenUsageRecorderLoadsOnStartup(t *testing.T) {
 	}
 }
 
-type fakeTokenUsageWhoIs struct {
-	calls atomic.Int32
-	name  string
-}
-
-func (f *fakeTokenUsageWhoIs) Lookup(_ context.Context, _ string) (tailnet.Identity, bool) {
-	f.calls.Add(1)
-	if f.name == "" {
-		return tailnet.Identity{}, false
-	}
-	return tailnet.Identity{NodeName: f.name, LoginName: "someone@example.com"}, true
-}
-
 func TestTokenUsageClientPrecedence(t *testing.T) {
-	whois := &fakeTokenUsageWhoIs{name: "leos-mbp.tail1234.ts.net."}
-	recorder := NewTokenUsageRecorder("", whois)
-	request := func(remote, client, email string) *http.Request {
-		r := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
-		r.RemoteAddr = remote
-		if client != "" {
-			r.Header.Set(ClientNameHeader, client)
-		}
-		return r
+	request := httptest.NewRequest(http.MethodGet, "/", nil)
+	request.RemoteAddr = "100.100.1.2:5555"
+	if got := tokenUsageClient(request, ""); got != tokenUsageUnknownClient {
+		t.Fatal("request without attribution did not use the unknown label")
 	}
-	tests := []struct {
-		name         string
-		remote       string
-		client       string
-		email        string
-		want         string
-		wantBlocking bool
-	}{
-		{name: "header wins", remote: "100.100.1.2:5555", client: "ci-runner_1.2", email: "a@example.com", want: "ci-runner_1.2"},
-		{name: "invalid header falls to email hash", remote: "127.0.0.1:5555", client: "bad name!", email: "Alice@Example.com", want: "user:" + userEmailHash("alice@example.com")},
-		{name: "overlong header ignored", remote: "127.0.0.1:5555", client: strings.Repeat("a", 65), want: "unknown"},
-		{name: "tailnet peer", remote: "100.100.1.2:5555", want: "leos-mbp", wantBlocking: true},
-		{name: "tailnet ipv6 peer", remote: "[fd7a:115c:a1e0::1]:5555", want: "leos-mbp", wantBlocking: true},
-		{name: "loopback without identity", remote: "127.0.0.1:5555", want: "unknown"},
-		{name: "public address is not looked up", remote: "203.0.113.9:5555", want: "unknown"},
+	const email = "person@example.com"
+	if got := tokenUsageClient(request, email); got != "user:"+userEmailHash(email) {
+		t.Fatal("request did not use the hashed email")
 	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			recorder.clientCache = map[string]tokenUsageClientEntry{}
-			resolve, blocking := recorder.tokenUsageClient(request(test.remote, test.client, test.email), test.email)
-			if blocking != test.wantBlocking {
-				t.Fatalf("blocking = %v, want %v", blocking, test.wantBlocking)
-			}
-			if got := resolve(); got != test.want {
-				t.Fatalf("client = %q, want %q", got, test.want)
-			}
-		})
-	}
-	// A resolved tailnet peer is cached, so the next request neither blocks
-	// nor spawns another lookup.
-	first, _ := recorder.tokenUsageClient(request("[fd7a:115c:a1e0::1]:6000", "", ""), "")
-	_ = first()
-	calls := whois.calls.Load()
-	resolve, blocking := recorder.tokenUsageClient(request("[fd7a:115c:a1e0::1]:6001", "", ""), "")
-	if blocking || resolve() != "leos-mbp" || whois.calls.Load() != calls {
-		t.Fatalf("cached tailnet lookup: blocking=%v calls=%d->%d", blocking, calls, whois.calls.Load())
+	request.Header.Set(ClientNameHeader, "runner")
+	if got := tokenUsageClient(request, email); got != "runner" {
+		t.Fatal("reported client name did not take precedence")
 	}
 }
 
@@ -396,7 +346,7 @@ func TestParseTokenUsageSince(t *testing.T) {
 }
 
 func TestTokenUsageEndpointRequiresAdminAndKeepsShape(t *testing.T) {
-	recorder := NewTokenUsageRecorder("", nil)
+	recorder := NewTokenUsageRecorder("")
 	recorder.Record("codex", "acct-1", "gpt-5", "leos-mbp", tokenUsage{InputTokens: 10, CachedInputTokens: 4, OutputTokens: 2, ReasoningOutputTokens: 1}, true)
 	handler := Server{AdminToken: "admin-secret", TokenUsage: recorder}.Handler()
 
@@ -457,7 +407,7 @@ func TestTokenUsageEndpointRequiresAdminAndKeepsShape(t *testing.T) {
 }
 
 func TestDeviceUsageEndpointAggregatesByClientAndAccount(t *testing.T) {
-	recorder := NewTokenUsageRecorder("", nil)
+	recorder := NewTokenUsageRecorder("")
 	now := time.Date(2026, 9, 26, 10, 15, 0, 0, time.UTC)
 	recorder.now = fixedClock(now)
 	recorder.Record("claude", "user@example.com", "claude-opus-5-5", "client-a", tokenUsage{InputTokens: 10, CachedInputTokens: 4, OutputTokens: 2}, true)
@@ -508,7 +458,7 @@ func TestProxyRecordsTokenUsageForStreamedResponse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	recorder := NewTokenUsageRecorder("", nil)
+	recorder := NewTokenUsageRecorder("")
 	handler := Server{
 		Upstream: upstreamURL,
 		Accounts: []accounts.Account{{
@@ -577,7 +527,7 @@ func TestProxyRecordsTokenUsageForWebSocketTurns(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	recorder := NewTokenUsageRecorder("", nil)
+	recorder := NewTokenUsageRecorder("")
 	handler := Server{
 		Upstream: upstreamURL,
 		Accounts: []accounts.Account{{

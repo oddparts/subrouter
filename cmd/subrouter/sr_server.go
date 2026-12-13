@@ -9,7 +9,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -42,28 +41,12 @@ func protectedServerControlBaseURL(server srServerConfig) (string, error) {
 }
 
 func serverControlBaseURLFor(server srServerConfig, forceProtected bool) (string, error) {
-	return serverControlBaseURLForResolvers(server, forceProtected, net.DefaultResolver.LookupIPAddr, defaultTailscaleStatusLoader)
-}
-
-func serverControlBaseURLForResolvers(server srServerConfig, forceProtected bool, lookup serverIPLookup, load tailscaleStatusLoader) (string, error) {
-	base := codexProxyRootURL(server.URL)
-	if key := strings.TrimSpace(server.TenantKey); key != "" {
-		base += "/t/" + key
+	base := canonicalServerProxyRootURL(server)
+	if strings.TrimSpace(server.TenantKey) == "" &&
+		(forceProtected || strings.TrimSpace(server.AdminToken) != "" || strings.TrimSpace(server.AccountImportToken) != "") {
+		server.TenantKey = "protected-control-request"
 	}
-	protectedServer := server
-	parsedBase, _ := url.Parse(base)
-	loopbackHTTP := parsedBase != nil && strings.EqualFold(parsedBase.Scheme, "http") && isLoopbackServerHost(parsedBase.Hostname())
-	if loopbackHTTP {
-		protectedServer.TailscaleNodeID = ""
-	}
-	plainHTTPWithNodeIdentity := parsedBase != nil && strings.EqualFold(parsedBase.Scheme, "http") && !loopbackHTTP && strings.TrimSpace(server.TailscaleNodeID) != ""
-	if strings.TrimSpace(protectedServer.TenantKey) == "" && (forceProtected || plainHTTPWithNodeIdentity || strings.TrimSpace(server.AdminToken) != "" || strings.TrimSpace(server.AccountImportToken) != "") {
-		// Control requests may carry admin or account-import credentials even
-		// when the server itself is not tenant scoped. Apply the same transport
-		// policy without adding a tenant path.
-		protectedServer.TenantKey = "protected-control-request"
-	}
-	return secureTenantServerURLWithResolvers(context.Background(), base, protectedServer, lookup, load)
+	return secureTenantServerURL(context.Background(), base, server)
 }
 
 func (r srRunner) serverCommand() string {
@@ -88,7 +71,7 @@ func srServerHelp(command string) string {
 
 Named servers:
   %[1]s list
-  %[1]s add <name> --url <url> [--default] [--tailscale-node-id <id>] [--admin-token <token>] [--account-import-token <token>] [--tenant-key srt_<hex>]
+  %[1]s add <name> --url <url> [--default] [--admin-token <token>] [--account-import-token <token>] [--tenant-key srt_<hex>]
   %[1]s use <name|local>
   %[1]s current
   %[1]s clear-default
@@ -121,11 +104,9 @@ type srServerStore struct {
 type srServerConfig struct {
 	Name string `json:"name"`
 	URL  string `json:"url"`
-	// TailscaleNodeID identifies the exact tailnet node hosting this server.
-	// When URL becomes stale after a MagicDNS rename, clients may use this
-	// stable identity to discover and health-check the node's current address.
-	TailscaleNodeID string `json:"tailscaleNodeID,omitempty"`
-	AdminToken      string `json:"adminToken,omitempty"`
+	// Require protected transport for entries that previously depended on node identity.
+	RetiredTailscaleNodeID string `json:"tailscaleNodeID,omitempty"`
+	AdminToken             string `json:"adminToken,omitempty"`
 	// AccountImportToken grants only protected HTTP account import. Keeping it
 	// separate prevents a self-service login from gaining administrator access.
 	AccountImportToken string `json:"accountImportToken,omitempty"`
@@ -392,25 +373,20 @@ func (r srRunner) serverList(store srServerStore) error {
 		if server.Name == file.Default {
 			suffix = "\t(default)"
 		}
-		tailscaleIdentity := ""
-		if server.TailscaleNodeID != "" {
-			tailscaleIdentity = "tailscale:" + server.TailscaleNodeID
-		}
-		fmt.Fprintf(r.out, "%s\t%s\t%s%s\n", server.Name, redactedServerURL(server.URL), tailscaleIdentity, suffix)
+		fmt.Fprintf(r.out, "%s\t%s%s\n", server.Name, redactedServerURL(server.URL), suffix)
 	}
 	return nil
 }
 
 func (r srRunner) serverAdd(store srServerStore, args []string) error {
 	command := r.serverCommand()
-	usage := fmt.Errorf("usage: %s add <name> --url <url> [--default] [--tailscale-node-id <id>] [--admin-token <token>] [--account-import-token <token>]", command)
+	usage := fmt.Errorf("usage: %s add <name> --url <url> [--default] [--admin-token <token>] [--account-import-token <token>]", command)
 	if len(args) == 0 {
 		return usage
 	}
 	flags := flag.NewFlagSet(command+" add", flag.ContinueOnError)
 	flags.SetOutput(r.errOut)
-	serverURL := flags.String("url", "", "subrouter base URL, such as http://100.64.0.1:31415")
-	tailscaleNodeID := flags.String("tailscale-node-id", "", "stable Tailscale node ID used to repair renamed MagicDNS hosts")
+	serverURL := flags.String("url", "", "subrouter base URL, such as https://router.example.com")
 	adminToken := flags.String("admin-token", "", "admin token for non-loopback _subrouter endpoints")
 	accountImportToken := flags.String("account-import-token", "", "token limited to protected HTTP account import")
 	tenantKey := flags.String("tenant-key", "", "tenant key (srt_...) scoping this entry to one tenant on a multi-tenant server")
@@ -426,7 +402,6 @@ func (r srRunner) serverAdd(store srServerStore, args []string) error {
 	adminTokenSet := false
 	accountImportTokenSet := false
 	tenantKeySet := false
-	tailscaleNodeIDSet := false
 	flags.Visit(func(flag *flag.Flag) {
 		if flag.Name == "admin-token" {
 			adminTokenSet = true
@@ -437,16 +412,12 @@ func (r srRunner) serverAdd(store srServerStore, args []string) error {
 		if flag.Name == "tenant-key" {
 			tenantKeySet = true
 		}
-		if flag.Name == "tailscale-node-id" {
-			tailscaleNodeIDSet = true
-		}
+
 	})
 	if strings.TrimSpace(*tenantKey) != "" && !tenant.ValidKeyFormat(strings.TrimSpace(*tenantKey)) {
 		return fmt.Errorf("--tenant-key must look like srt_<32 hex>")
 	}
-	if strings.TrimSpace(*tailscaleNodeID) != "" && !validTailscaleNodeID(*tailscaleNodeID) {
-		return fmt.Errorf("--tailscale-node-id must be a stable Tailscale node ID")
-	}
+
 	if strings.TrimSpace(name) == "" {
 		return fmt.Errorf("server name is required")
 	}
@@ -456,7 +427,6 @@ func (r srRunner) serverAdd(store srServerStore, args []string) error {
 	next := srServerConfig{
 		Name:               name,
 		URL:                strings.TrimRight(*serverURL, "/"),
-		TailscaleNodeID:    strings.TrimSpace(*tailscaleNodeID),
 		AdminToken:         *adminToken,
 		AccountImportToken: strings.TrimSpace(*accountImportToken),
 		TenantKey:          strings.TrimSpace(*tenantKey),
@@ -470,7 +440,6 @@ func (r srRunner) serverAdd(store srServerStore, args []string) error {
 	if err := store.update(func(file *srServerFile) error {
 		for i := range file.Servers {
 			if file.Servers[i].Name == name {
-				previousURL := strings.TrimRight(strings.TrimSpace(file.Servers[i].URL), "/")
 				if !adminTokenSet {
 					next.AdminToken = file.Servers[i].AdminToken
 				}
@@ -480,12 +449,11 @@ func (r srRunner) serverAdd(store srServerStore, args []string) error {
 				if !tenantKeySet {
 					next.TenantKey = file.Servers[i].TenantKey
 				}
-				if !tailscaleNodeIDSet && next.URL == previousURL {
-					next.TailscaleNodeID = file.Servers[i].TailscaleNodeID
-				}
+				next.RetiredTailscaleNodeID = file.Servers[i].RetiredTailscaleNodeID
 				if err := validateTenantServerConfig(context.Background(), next); err != nil {
 					return err
 				}
+				next.RetiredTailscaleNodeID = ""
 				file.Servers[i] = next
 				replaced = true
 				break
@@ -548,7 +516,7 @@ func (r srRunner) serverUse(store srServerStore, args []string) error {
 	rollbackSelection := func(cause error) error {
 		return rollbackSRServerDefault(store, name, previousDefault, cause)
 	}
-	if _, err := r.healRemoteServer(store, server); err != nil {
+	if err := validateTenantServerConfig(context.Background(), server); err != nil {
 		return rollbackSelection(err)
 	}
 	if err := r.storage([]string{"legacy"}); err != nil {
@@ -678,8 +646,7 @@ func (r srRunner) selectedRemoteServer() (srServerConfig, bool, error) {
 	if !ok {
 		return srServerConfig{}, false, fmt.Errorf("default server %q not found; run %s server use local or %s server clear-default", file.Default, r.programOrSubrouter(), r.programOrSubrouter())
 	}
-	server, err = r.healRemoteServer(store, server)
-	if err != nil {
+	if err := validateTenantServerConfig(context.Background(), server); err != nil {
 		return srServerConfig{}, false, err
 	}
 	return server, true, nil
@@ -708,8 +675,7 @@ func (r srRunner) selectedAccountAdminServer() (srServerConfig, bool, error) {
 	if !ok {
 		return srServerConfig{}, false, fmt.Errorf("default server %q not found; run %s server use local or %s server clear-default", file.Default, r.programOrSubrouter(), r.programOrSubrouter())
 	}
-	server, err = r.healRemoteServer(store, server)
-	if err != nil {
+	if err := validateTenantServerConfig(context.Background(), server); err != nil {
 		return srServerConfig{}, false, err
 	}
 	return server, true, nil
@@ -857,7 +823,10 @@ func (r srRunner) namedRemoteServer(ctx context.Context, store srServerStore, na
 	if !ok {
 		return srServerConfig{}, fmt.Errorf("Subrouter server %q not found", name)
 	}
-	return r.healRemoteServerContext(ctx, store, server)
+	if err := validateTenantServerConfig(ctx, server); err != nil {
+		return srServerConfig{}, err
+	}
+	return server, nil
 }
 
 func (r srRunner) programOrSubrouter() string {
@@ -2321,4 +2290,23 @@ func writerIsTerminal(w io.Writer) bool {
 
 func shellQuote(value string) string {
 	return "'" + strings.ReplaceAll(value, "'", "'\"'\"'") + "'"
+}
+
+func redactedServerURL(raw string) string {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return "<invalid URL>"
+	}
+	parsed.RawQuery = ""
+	parsed.Fragment = ""
+	parsed.RawFragment = ""
+	parts := strings.Split(parsed.Path, "/")
+	for i := 0; i+1 < len(parts); i++ {
+		if parts[i] == "t" && parts[i+1] != "" {
+			parts[i+1] = "[redacted]"
+		}
+	}
+	parsed.Path = strings.Join(parts, "/")
+	parsed.RawPath = ""
+	return strings.ReplaceAll(parsed.Redacted(), "%5Bredacted%5D", "[redacted]")
 }

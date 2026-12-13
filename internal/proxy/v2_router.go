@@ -205,7 +205,7 @@ func (s *Server) initV2() {
 }
 
 func (s Server) v2Admin(r *http.Request) bool {
-	if s.AdminToken == "" && s.TailnetAuth == nil && !localDataConnectionAuthorized(r) && !s.trustedLoopbackAdminRequest(r) {
+	if s.AdminToken == "" && !localDataConnectionAuthorized(r) && !s.trustedLoopbackAdminRequest(r) {
 		return false
 	}
 	return s.authorizeAdmin(r)
@@ -232,8 +232,7 @@ func (s Server) v2Allowed(r *http.Request, op v2Route) bool {
 		if s.matchesConfiguredAccountImportToken(r) || s.matchesConfiguredAdminToken(r) || localDataConnectionAuthorized(r) {
 			return true
 		}
-		_, ok := s.authorizeTailnet(r)
-		return ok
+		return false
 	}
 	return false
 }
@@ -285,10 +284,7 @@ func (s Server) v2MutationCaller(r *http.Request) *http.Request {
 		who = "admin"
 	case s.matchesConfiguredAccountImportToken(r):
 		who = "import"
-	case s.TailnetAuth != nil:
-		if identity, ok := s.authorizeTailnet(r); ok {
-			who = "tailnet/" + identity.String()
-		}
+
 	}
 	return withV2MutationCaller(r, who)
 }

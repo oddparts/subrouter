@@ -12,8 +12,6 @@ import (
 	"oddparts.dev/subrouter/internal/accounts"
 )
 
-// A server that authenticates by tailnet identity has no credential for the
-// client to carry, so the preflight must ask it rather than refusing locally.
 func TestAccountImportPreflightSucceedsWithoutAStoredCredential(t *testing.T) {
 	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "" {

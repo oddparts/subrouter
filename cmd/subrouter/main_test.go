@@ -259,6 +259,14 @@ func resetOpenAICompatibleProviders(t *testing.T) {
 	t.Cleanup(proxy.ResetOpenAICompatibleProvidersForTest)
 }
 
+func TestServeRejectsRetiredTailscaleAuth(t *testing.T) {
+	t.Setenv("SUBROUTER_TAILSCALE_AUTH", "true")
+	err := serve(nil)
+	if err == nil || !strings.Contains(err.Error(), "Tailscale peer authentication has been removed") {
+		t.Fatalf("serve error = %v", err)
+	}
+}
+
 func TestServeRejectsRetiredStackLoginFlag(t *testing.T) {
 	resetOpenAICompatibleProviders(t)
 	t.Setenv("HOME", t.TempDir())

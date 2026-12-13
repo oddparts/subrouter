@@ -151,8 +151,8 @@ unsupported provider suffixes. No fallthrough to the upstream proxy.
 
 Global exact-session and credit lookups retain their administrative
 requirement. In a tenant, pool credentials may read those resources. Account
-imports need a dedicated import or admin credential, authorized tailnet
-identity or local data connection. Ordinary loopback access alone cannot
+imports need a dedicated import or admin credential or a private local data
+connection. Ordinary loopback access alone cannot
 import credentials. A pool client cannot turn a session ID into broader authority.
 Scope cache keys and storage by immutable tenant ID and authorized view.
 

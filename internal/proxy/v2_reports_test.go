@@ -16,7 +16,7 @@ import (
 
 func TestV2UsageReportsFilterAndHideLedgerLabels(t *testing.T) {
 	hour := time.Now().UTC().Truncate(time.Hour).Add(-time.Hour)
-	recorder := NewTokenUsageRecorder("", nil)
+	recorder := NewTokenUsageRecorder("")
 	now := hour
 	recorder.now = func() time.Time { return now }
 	account := accounts.Account{ID: "private@example.test", Provider: accounts.ProviderCodex}

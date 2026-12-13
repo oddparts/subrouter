@@ -147,7 +147,7 @@ func (s Server) googleAttempt(r *http.Request, m piModel, api string, raw []byte
 		if len(keys) > 0 && s.GeminiPaidFallback && recoveryMaySwitchRoute(r) && recoveryBudgetAvailable(r.Context()) {
 			decision, ok := recoveryOutcome(r.Context())
 			if resp.status >= 400 && ok && decision.Kind == recoveryQuota && decision.allowsAlternate() {
-				resp.close()
+				resp.readAll()
 				resp = nil
 			}
 		}

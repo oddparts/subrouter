@@ -3079,55 +3079,66 @@ func waitForTenantDeleteTransaction(t *testing.T, ref *AccountRef) {
 }
 
 func TestTenantClaudeDeleteReloadsCommittedRemovalWhenCleanupFails(t *testing.T) {
-	if runtime.GOOS != "darwin" {
-		t.Skip("macOS Keychain is only available on Darwin")
-	}
 	root := t.TempDir()
 	accountStore := accounts.CodexStore{Dir: filepath.Join(root, "accounts")}
 	claudeStore := agentclaude.Store{Dir: filepath.Join(root, "claude")}
-	instancePath, err := claudeStore.CreateProfile("work")
-	if err != nil {
-		t.Fatal(err)
-	}
 	if err := claudeStore.ImportProfileCredential("work", agentclaude.CredentialInfo{
 		AccessToken: "access", RefreshToken: "refresh",
 	}); err != nil {
 		t.Fatal(err)
 	}
+	instancePath := claudeStore.InstancePath("work")
 	ref, err := OpenAccountRef(accountStore, claudeStore, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if accounts := ref.All(); len(accounts) != 1 || accounts[0].ID != "work" {
-		t.Fatalf("initial accounts = %+v, want Claude work profile", accounts)
+	if got := ref.All(); len(got) != 1 || got[0].ID != "work" {
+		t.Fatal("Claude profile missing before deletion")
 	}
 
-	fakeBin := t.TempDir()
-	securityPath := filepath.Join(fakeBin, "security")
-	if err := os.WriteFile(
-		securityPath,
-		[]byte("#!/bin/sh\nrm -rf \"$SUBROUTER_TEST_INSTANCE_PARENT\"/.work.remove-*\necho 'forced cleanup and rollback failure' >&2\nexit 1\n"),
-		0o700,
-	); err != nil {
+	sessions, err := session.NewStore(filepath.Join(root, "sessions.json"))
+	if err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("SUBROUTER_TEST_INSTANCE_PARENT", filepath.Dir(instancePath))
-	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
-
+	// The cleanup will reopen this path after the credential removal commits.
+	if err := os.Mkdir(sessions.Path(), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	response := httptest.NewRecorder()
 	handleTenantAccountDelete(
-		&Server{AccountRef: ref},
+		&Server{AccountRef: ref, Sessions: sessions},
 		response,
 		httptest.NewRequest(http.MethodDelete, "/_subrouter/accounts/work", nil),
 	)
 	if response.Code != http.StatusInternalServerError {
-		t.Fatalf("response = %d: %s", response.Code, response.Body.String())
+		t.Fatalf("response status = %d, want %d", response.Code, http.StatusInternalServerError)
+	}
+	if _, found := claudeStore.FindProfile("work"); found {
+		t.Fatal("Claude profile remained in the registry")
+	}
+	if _, err := os.Stat(instancePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Claude instance still exists after cleanup failure: %v", err)
 	}
 	if got := ref.All(); len(got) != 0 {
-		t.Fatalf("live accounts retained durably removed Claude profile: %+v", got)
+		t.Fatal("live accounts retained the removed Claude profile")
 	}
-	if active, err := accountRollbackActive(accountStore.StoreDir()); err != nil || !active {
-		t.Fatalf("failed cleanup journal = active %v, err %v", active, err)
+	journal, active, err := readAccountRollbackJournal(accountStore.StoreDir())
+	if err != nil || !active || journal.Progress != accountRollbackRemoved {
+		t.Fatalf("cleanup failure journal = active %v, progress %q, err %v", active, journal.Progress, err)
+	}
+
+	if err := os.Remove(sessions.Path()); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := OpenAccountRef(accountStore, claudeStore, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if active, err := accountRollbackActive(accountStore.StoreDir()); err != nil || active {
+		t.Fatalf("cleanup journal after restart = active %v, err %v", active, err)
+	}
+	if got := reopened.All(); len(got) != 0 {
+		t.Fatal("restart restored the deleted Claude profile")
 	}
 }
 

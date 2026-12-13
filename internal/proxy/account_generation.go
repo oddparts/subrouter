@@ -795,8 +795,7 @@ func removeJournaledClaudeProfileLocked(
 			}
 			return false, errors.Join(cleanupErr, publish())
 		}
-		// The registry may already be removed even though path or Keychain
-		// cleanup failed. Keep the fail-closed exact-target journal for replay.
+		// Retain the journal if credential cleanup failed after the registry commit.
 		_, stillFound, snapshotErr := claudeStore.SnapshotProfileRemovalContext(ctx, profileName)
 		return !stillFound && snapshotErr == nil, errors.Join(cleanupErr, snapshotErr)
 	}

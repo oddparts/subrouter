@@ -2,8 +2,6 @@ package proxy
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -477,7 +475,6 @@ func TestPreparedClaudeRollbackJournalRejectsCaseOnlySurvivorInstanceDir(t *test
 		t.Fatalf("prepare rollback = found %v, err %v", found, err)
 	}
 
-	recordPath := installFakeClaudeSecurityForRollbackTest(t)
 	_, err := OpenAccountRef(store, claudeStore, http.DefaultClient)
 	if err == nil || !strings.Contains(err.Error(), "already owned by profile \"work\"") {
 		t.Fatalf("restart error = %v, want shared-instance diagnostic", err)
@@ -487,11 +484,6 @@ func TestPreparedClaudeRollbackJournalRejectsCaseOnlySurvivorInstanceDir(t *test
 	}
 	if body, readErr := os.ReadFile(credentialPath); readErr != nil || !strings.Contains(string(body), "survivor-secret") {
 		t.Fatalf("shared survivor credential was touched: body %q, err %v", body, readErr)
-	}
-	if runtime.GOOS == "darwin" {
-		if _, readErr := os.ReadFile(recordPath); !errors.Is(readErr, os.ErrNotExist) {
-			t.Fatalf("case-alias refusal touched Keychain: %v", readErr)
-		}
 	}
 	for _, name := range []string{"Work", "work"} {
 		if _, ok := claudeStore.FindProfile(name); !ok {
@@ -525,7 +517,6 @@ func TestPreparedClaudeRollbackJournalRejectsSymlinkedSurvivorInstanceDir(t *tes
 	if _, found, err := prepareClaudeProfileRollback(context.Background(), root, "target"); err != nil || !found {
 		t.Fatalf("prepare rollback = found %v, err %v", found, err)
 	}
-	recordPath := installFakeClaudeSecurityForRollbackTest(t)
 
 	_, err = OpenAccountRef(store, claudeStore, http.DefaultClient)
 	if err == nil || !strings.Contains(err.Error(), "already owned by profile \"survivor\"") {
@@ -536,11 +527,6 @@ func TestPreparedClaudeRollbackJournalRejectsSymlinkedSurvivorInstanceDir(t *tes
 	}
 	if matches, globErr := filepath.Glob(filepath.Join(filepath.Dir(instancePath), ".target.remove-*")); globErr != nil || len(matches) != 0 {
 		t.Fatalf("symlink survivor path was staged: %v, err %v", matches, globErr)
-	}
-	if runtime.GOOS == "darwin" {
-		if _, readErr := os.ReadFile(recordPath); !errors.Is(readErr, os.ErrNotExist) {
-			t.Fatalf("symlink-alias refusal touched Keychain: %v", readErr)
-		}
 	}
 	if _, statErr := os.Stat(accountRollbackActivePath(root)); statErr != nil {
 		t.Fatalf("symlink-alias refusal did not retain fail-closed marker: %v", statErr)
@@ -581,8 +567,6 @@ func TestPreparedClaudeRollbackJournalCompletesCredentialCleanupAfterCrash(t *te
 					delete(profiles, "unpublished")
 				})
 			}
-			recordPath := installFakeClaudeSecurityForRollbackTest(t)
-
 			if _, err := OpenAccountRef(store, claudeStore, http.DefaultClient); err != nil {
 				t.Fatal(err)
 			}
@@ -598,17 +582,6 @@ func TestPreparedClaudeRollbackJournalCompletesCredentialCleanupAfterCrash(t *te
 			}
 			if active, activeErr := accountRollbackActive(root); activeErr != nil || active {
 				t.Fatalf("completed cleanup marker = active %v, err %v", active, activeErr)
-			}
-			if runtime.GOOS == "darwin" {
-				record, err := os.ReadFile(recordPath)
-				if err != nil {
-					t.Fatal(err)
-				}
-				digest := sha256.Sum256([]byte(instancePath))
-				wantService := "Claude Code-credentials-" + hex.EncodeToString(digest[:])[:8]
-				if got := string(record); !strings.Contains(got, "delete-generic-password") || !strings.Contains(got, wantService) {
-					t.Fatalf("restart Keychain cleanup = %q, want exact service %q", got, wantService)
-				}
 			}
 		})
 	}
@@ -652,8 +625,6 @@ func TestPreparedTenantClaudeDeleteJournalCompletesAcrossCrash(t *testing.T) {
 					delete(profiles, "work")
 				})
 			}
-			installFakeClaudeSecurityForRollbackTest(t)
-
 			reconciled, err := reconcileCompletedAccountRollback(t.Context(), conventionalAccountStore(journalDir), advanceAccountDiskGeneration)
 			if err != nil || !reconciled {
 				t.Fatalf("restart reconciliation = reconciled %v, err %v", reconciled, err)
@@ -789,22 +760,6 @@ func mutateClaudeRegistryForRollbackTest(t *testing.T, store agentclaude.Store, 
 	if err := os.WriteFile(store.ProfilesPath(), body, 0o600); err != nil {
 		t.Fatal(err)
 	}
-}
-
-func installFakeClaudeSecurityForRollbackTest(t *testing.T) string {
-	t.Helper()
-	if runtime.GOOS != "darwin" {
-		return ""
-	}
-	fakeBin := t.TempDir()
-	recordPath := filepath.Join(fakeBin, "security-record")
-	script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$SUBROUTER_ROLLBACK_KEYCHAIN_RECORD\"\nexit 0\n"
-	if err := os.WriteFile(filepath.Join(fakeBin, "security"), []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("SUBROUTER_ROLLBACK_KEYCHAIN_RECORD", recordPath)
-	return recordPath
 }
 
 func stageClaudeRemovalForTest(t *testing.T, originalPath, stagingRoot, credentialSetVersion string) {

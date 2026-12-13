@@ -13642,11 +13642,8 @@ func (s Server) oauthRetryCandidateInternal(ctx context.Context, provider accoun
 				// without poisoning the account's routing score.
 				return accounts.Account{}, nil, err
 			}
-			// Skip this account for the rest of THIS failover and try the next
-			// untried candidate. Only poison the routing score for a terminal
-			// credential failure (a dead/expired refresh token, invalid_grant); a
-			// transient refresh failure (network blip, token-service hiccup,
-			// keychain error) must not mark an otherwise-healthy account exhausted.
+			// Skip this account for this failover. Only terminal credential
+			// failures change its routing score.
 			tried[account.ID] = struct{}{}
 			lastErr = err
 			terminal := isTerminalCredentialError(err)

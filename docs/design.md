@@ -129,7 +129,8 @@ Claude Code:
 
 - Read profile metadata from `~/.subrouter/codex/claude.json`.
 - Read file-backed credentials from Subrouter's Claude profile store.
-- Profile enrollment and removal are native Go commands under `sr claude`. `sr add claude` stores a one-year `claude setup-token` credential (access token, recorded expiry, `user:inference` scope, no refresh token); `sr claude login` keeps the refreshable browser OAuth credential. Every refresh path no-ops without a refresh token, so a setup token is used until its expiry and then fails closed with a terminal `no usable credential` error naming the re-add command.
+- `sr add claude <label>` enrolls a setup token for inference. It can serve until its recorded expiry. Re-enroll it when it expires.
+- `sr add claude <label> --oauth` imports a refreshable grant from the credential file written by Claude Code. Use the setup-token path when Claude Code stores the login only in Keychain.
 - `sr claude` manages enrollment and profiles. Configure Claude Code with the server URL and pool key.
 
 ## Proxy behavior

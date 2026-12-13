@@ -695,7 +695,7 @@ func claudeRefreshRequest(t *testing.T) *http.Request {
 // transient would retry the same unparseable blob forever instead of failing
 // over to an account that still works.
 func TestIsTerminalCredentialErrorClassifiesUnreadableCredential(t *testing.T) {
-	unreadable := errors.New(`unreadable credential from keychain (bytes=132 offset=125 trailing_bytes=8 trailing_kind=binary-plist): invalid character 'b' after top-level value`)
+	unreadable := errors.New(`unreadable credential from file (bytes=132 offset=125 trailing_bytes=8 trailing_kind=binary-plist): invalid character 'b' after top-level value`)
 	if !isTerminalCredentialError(unreadable) {
 		t.Fatal("an unreadable stored credential must be terminal so selection fails over")
 	}

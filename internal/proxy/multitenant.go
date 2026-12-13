@@ -80,9 +80,9 @@ type MultiTenant struct {
 func (m *MultiTenant) Handler(fallback http.Handler) http.Handler {
 	m.resumeDelete.Do(m.resumeTenantDeletions)
 	registry := m.v2RegistryHandler()
-	return guardV2(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if v2Path(r.URL.Path) {
-			if _, pattern := registry.Handler(r); pattern != "" {
+			if v2Lookup(r).global() {
 				registry.ServeHTTP(w, r)
 				return
 			}
@@ -130,7 +130,7 @@ func (m *MultiTenant) Handler(fallback http.Handler) http.Handler {
 			m.reloadTenantAccounts(r.Context())
 		}
 		fallback.ServeHTTP(w, r)
-	}))
+	})
 }
 
 func splitTenantPath(path string) (key, rest string, ok bool) {

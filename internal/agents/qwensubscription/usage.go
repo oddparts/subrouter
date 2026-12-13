@@ -24,7 +24,7 @@ import (
 const webProfileURL = "https://auth.qwen.ai/api/v2/auths/"
 const quotaURL = "https://sg-entitlement.qwen.com/api/entitlement/agent/usage"
 
-var ErrQuotaLoginRequired = errors.New("Qwen quota login required; run sr qwen subscription quota-login <label>")
+var ErrQuotaLoginRequired = errors.New("Qwen subscription quota authorization required")
 
 func (s Store) quotaPath(label string) (string, error) {
 	path, err := s.path(label)

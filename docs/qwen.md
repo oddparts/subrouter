@@ -24,16 +24,15 @@ clients that support it.
 
 ## Read quota
 
-`sr status` reports usage and reset windows each plan exposes. Supply optional
-quota authorization to see more detail.
+`sr status` reports usage and reset windows when the plan supplies them.
 
 ### Qwen.ai subscription
 
-`sr qwen subscription quota-login <label>` opens an isolated Firefox profile.
-Complete sign-in and close that browser. The command uses `sqlite3` to read
-the session and validates it against the enrolled account. The quota session
-has broader account privileges than inference, so keep it with the selected
-server. Use `quota-logout <label>` to remove the quota authorization.
+Servers continue to renew existing quota authorizations and report available
+usage. Device authorization enrolls new subscriptions for inference. Live usage
+and reset windows require a separate quota authorization, which the CLI no
+longer enrolls. Run `sr qwen subscription quota-logout <label>` to remove an
+existing quota authorization.
 
 ### Token Plan
 

@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -158,36 +157,6 @@ func TestQwenSubscriptionQuotaLogoutUsesVersion2ProtectedImport(t *testing.T) {
 	}
 	if calls.Load() != 1 {
 		t.Fatal("quota logout was not published")
-	}
-}
-
-func TestQwenSubscriptionQuotaPreflightsBeforeIdentityAndExplainsPrivileges(t *testing.T) {
-	for _, version := range []int{0, 1, 2} {
-		t.Run(fmt.Sprint(version), func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path == "/_subrouter/accounts" && version == 2 {
-					_ = json.NewEncoder(w).Encode([]remoteServerAccount{})
-					return
-				}
-				if r.URL.Path != serverAccountImportPath || r.Method != http.MethodGet {
-					t.Fatal("quota login did work before consent")
-				}
-				_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "qwen_subscription_quota": true, "qwen_subscription_quota_version": version})
-			}))
-			defer server.Close()
-			var out bytes.Buffer
-			r := srRunner{client: server.Client(), in: strings.NewReader("\n"), out: &out, errOut: &out}
-			err := r.qwenRemote(t.Context(), srServerConfig{Name: "selected", URL: server.URL, AccountImportToken: "import-secret"}, []string{"subscription", "quota-login", "work"})
-			if err == nil {
-				t.Fatal("quota sign-in unexpectedly succeeded")
-			}
-			if version < 2 && out.Len() != 0 {
-				t.Fatal("older server prompted for identity or consent")
-			}
-			if version == 2 && (!strings.Contains(out.String(), "general Qwen web sign-in") || !strings.Contains(out.String(), "access your web account") || !strings.Contains(err.Error(), "verified Qwen subscription email")) {
-				t.Fatal("missing privilege disclosure or enrolled account identity check")
-			}
-		})
 	}
 }
 

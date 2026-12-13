@@ -24,7 +24,6 @@ import (
 	agentgrok "oddparts.dev/subrouter/internal/agents/grok"
 	agentkimi "oddparts.dev/subrouter/internal/agents/kimi"
 	agentqwen "oddparts.dev/subrouter/internal/agents/qwen"
-	"oddparts.dev/subrouter/internal/agents/qwensubscription"
 	"oddparts.dev/subrouter/internal/proxy"
 	"oddparts.dev/subrouter/internal/storepath"
 	"oddparts.dev/subrouter/selectacct"
@@ -167,7 +166,6 @@ type srRunner struct {
 	errOut               io.Writer
 	client               *http.Client
 	qwenConsoleAuthorize func(context.Context, io.Writer) (agentqwen.ConsoleCredential, error)
-	qwenQuotaAuthorize   func(context.Context, io.Writer, string) (qwensubscription.QuotaSession, error)
 	cmd                  srCommandRunner
 	kimi                 srKimiUsageStore
 	grok                 srGrokStore

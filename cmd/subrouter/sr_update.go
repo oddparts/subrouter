@@ -47,8 +47,9 @@ rollback  Restore the newest kept backup or the version named by --to.
           The last three replaced binaries are kept in .subrouter-backups/
           next to the installed binary. --list prints them.
 
-Manage running servers through your deployment. Upgrade package-managed
-installs through their package manager.
+Manage running servers through your deployment. To migrate a legacy npm or
+Python install, remove it with its package manager and install from a release
+or with go install.
 `
 
 type updater struct {
@@ -248,7 +249,7 @@ func (u *updater) wrapperManager(exe string) (string, bool) {
 		return "", false
 	}
 	if u.environ("npm_config_user_agent") != "" || u.environ("npm_execpath") != "" {
-		return "npm", true
+		return "the npm package", true
 	}
 	for _, name := range []string{"sr", "subrouter"} {
 		shim, err := u.lookPath(name)
@@ -265,22 +266,16 @@ func (u *updater) wrapperManager(exe string) (string, bool) {
 		text := string(head[:n])
 		switch {
 		case strings.Contains(text, "node"):
-			return "npm", true
+			return "the npm package", true
 		case strings.Contains(text, "python") || strings.Contains(text, "subrouter_cli"):
-			return "pip", true
+			return "the Python package", true
 		}
 	}
-	return "package manager", true
+	return "a legacy package", true
 }
 
 func wrapperRefusal(manager, exe string) error {
-	switch manager {
-	case "npm":
-		return fmt.Errorf("%s is downloaded by the npm package; upgrade with\n  npm install -g subrouter@latest\n(or subrouter@X.Y.Z for a specific release)", exe)
-	case "pip":
-		return fmt.Errorf("%s is downloaded by the Python package; upgrade with\n  pip install --upgrade subrouter\n(or 'pipx upgrade subrouter', or subrouter==X.Y.Z for a specific release)", exe)
-	}
-	return fmt.Errorf("%s is downloaded by the npm or pip package; upgrade it with 'npm install -g subrouter@latest' or 'pip install --upgrade subrouter'", exe)
+	return fmt.Errorf("%s is managed by %s. Remove the old install with its package manager, then install from a release or with go install", exe, manager)
 }
 
 func resolvePath(path string) string {

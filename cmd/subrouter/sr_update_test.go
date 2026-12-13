@@ -311,8 +311,8 @@ func TestUpdateRefusesPackageManagerWrappers(t *testing.T) {
 		shim string
 		want string
 	}{
-		{"#!/usr/bin/env node\nrequire(\"./runner\").run(\"sr\");\n", "npm install -g subrouter@latest"},
-		{"#!/usr/bin/python3\nfrom subrouter_cli import sr\n", "pip install --upgrade subrouter"},
+		{"#!/usr/bin/env node\nrequire(\"./runner\").run(\"sr\");\n", "managed by the npm package"},
+		{"#!/usr/bin/python3\nfrom subrouter_cli import sr\n", "managed by the Python package"},
 	} {
 		f := newUpdateFixture(t, "v1.0.0")
 		shim := filepath.Join(f.root, "shim-sr")
@@ -330,7 +330,7 @@ func TestUpdateRefusesPackageManagerWrappers(t *testing.T) {
 			}
 			f.u.executable = func() (string, error) { return cached, nil }
 			err := f.u.runUpdateArgs(context.Background(), []string{"--yes"})
-			if err == nil || !strings.Contains(err.Error(), tc.want) {
+			if err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "install from a release or with go install") {
 				t.Fatalf("wrapper install at %s: err=%v, want %q", cache, err, tc.want)
 			}
 			if got := f.u.binaryVersion(context.Background(), cached); got != "v1.0.0" {

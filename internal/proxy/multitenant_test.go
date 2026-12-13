@@ -526,7 +526,7 @@ func TestMultiTenantScopedControlEndpoints(t *testing.T) {
 		t.Fatalf("tenant sessions status = %d", resp.Code)
 	}
 	// Endpoints outside the tenant-visible allowlist stay hidden.
-	for _, path := range []string{"/_subrouter/transcripts", "/_subrouter/dashboard", "/_subrouter/drain-status"} {
+	for _, path := range []string{"/_subrouter/transcripts", "/_subrouter/drain-status"} {
 		if resp := get("/t/" + key + path); resp.Code != http.StatusNotFound {
 			t.Fatalf("%s status = %d, want 404", path, resp.Code)
 		}

@@ -3177,7 +3177,6 @@ func (s Server) registerOperations(mux *http.ServeMux) {
 	mux.HandleFunc("/_subrouter/quiesce", s.requireAdmin(s.handleQuiesce))
 	mux.HandleFunc("/_subrouter/resume", s.requireAdmin(s.handleResume))
 	mux.HandleFunc("/_subrouter/reload-accounts", s.requireAdmin(s.handleReloadAccounts))
-	mux.HandleFunc("/_subrouter/dashboard", s.requireAdmin(s.handleDashboard))
 	mux.HandleFunc("/_subrouter/transcripts", s.requireAdmin(s.handleTranscriptList))
 	mux.HandleFunc("/_subrouter/transcripts/", s.requireAdmin(s.handleTranscriptDetail))
 }
@@ -5953,15 +5952,8 @@ func (s Server) requireAdmin(next func(http.ResponseWriter, *http.Request)) http
 	}
 }
 
-// adminRequestRejection reports why an admin request is refused before any
-// credential is considered, or "" when it may proceed to authorization.
-//
-// Admin endpoints are for command-line and same-origin dashboard use. A
-// request a browser labels as coming from another site is refused on every
-// path. A request trusted because its peer is loopback must also name a
-// loopback host (or the configured public host) unless it carries the admin
-// token, since loopback trust is a statement about this machine rather than
-// about the site that issued the request.
+// Reject cross-site admin requests before checking credentials. Loopback trust
+// also requires a local or configured public Host.
 func (s Server) adminRequestRejection(r *http.Request) string {
 	if !adminBrowserSignalsAllowed(r) {
 		return "cross-site admin request rejected"
@@ -5978,9 +5970,6 @@ func (s Server) adminRequestRejection(r *http.Request) string {
 // user-initiated. Any other Sec-Fetch-Site value, or an Origin that does not
 // match the request's own Host, is refused.
 func adminBrowserSignalsAllowed(r *http.Request) bool {
-	if dashboardNavigation(r) {
-		return true
-	}
 	if site := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); site != "" &&
 		site != "same-origin" && site != "none" {
 		return false
@@ -5998,17 +5987,6 @@ func adminBrowserSignalsAllowed(r *http.Request) bool {
 		}
 	}
 	return true
-}
-
-// dashboardNavigation reports a top-level GET navigation to the read-only
-// dashboard page, such as following a link to it from chat. The linking site
-// cannot read the response of a navigation, so it gains nothing; the page's
-// own follow-up requests are same-origin. Host validation still applies.
-func dashboardNavigation(r *http.Request) bool {
-	return (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
-		r.URL.Path == "/_subrouter/dashboard" &&
-		strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Mode")), "navigate") &&
-		strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Dest")), "document")
 }
 
 // loopbackAdminHostAllowed reports whether a Host header names this machine's

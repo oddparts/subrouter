@@ -149,8 +149,8 @@ func summarizeFile(root, path string) (Summary, error) {
 		}
 		applyEvent(&summary, event)
 		if body, ok := chunks.bodyFromEvent(event); ok {
-			for _, record := range extractUsageRecords(body) {
-				summary.Usage.add(record.Usage)
+			for _, usage := range extractUsage(body) {
+				summary.Usage.add(usage)
 			}
 		}
 	}

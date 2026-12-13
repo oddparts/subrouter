@@ -233,9 +233,6 @@ func TestRecorderReadersSeeFlushedEvents(t *testing.T) {
 	if err != nil || len(sanitized) != 2 {
 		t.Fatalf("ReadSanitizedSession = %d events, %v; want 2", len(sanitized), err)
 	}
-	if _, err := Analyze(dir); err != nil {
-		t.Fatal(err)
-	}
 }
 
 func TestRecorderReopensRemovedFile(t *testing.T) {

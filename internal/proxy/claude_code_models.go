@@ -126,6 +126,7 @@ type claudeCodeState struct {
 	// Session intent follows caller authority, not a provider token revision.
 	sessionOwner     *claudeCodeState
 	sessionAuthority [32]byte
+	pi               piCatalogCache
 	scopes           map[[32]byte]*claudeCodeState
 	flights          map[[32]byte]*claudeCodeCatalogFlight
 	catalogSlots     chan struct{}

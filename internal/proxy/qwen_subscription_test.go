@@ -262,8 +262,12 @@ func TestQwenSubscriptionMembershipRecoversAuthScoreWithoutClearingQuota(t *test
 }
 
 func TestQwenSubscriptionCatalogRepairsRejectedAccessToken(t *testing.T) {
-	for _, secondStatus := range []int{http.StatusOK, http.StatusUnauthorized} {
-		t.Run(http.StatusText(secondStatus), func(t *testing.T) {
+	for _, tc := range []struct {
+		path   string
+		status int
+	}{{"/qwen-oauth/v1/models", 200}, {"/qwen-oauth/v1/models", 401}, {"/api/v2/models", 200}} {
+		secondStatus := tc.status
+		t.Run(tc.path+http.StatusText(secondStatus), func(t *testing.T) {
 			store := qwensubscription.Store{Dir: t.TempDir()}
 			if _, err := store.SaveManagedCredential("work", qwensubscription.CredentialInfo{AccessToken: "subscription-access", RefreshToken: "subscription-refresh", ExpiresAt: time.Now().Add(time.Hour), Subject: "verified-qwen-owner", MemberType: "pro"}); err != nil {
 				t.Fatal(err)
@@ -293,8 +297,8 @@ func TestQwenSubscriptionCatalogRepairsRejectedAccessToken(t *testing.T) {
 			scheduler := selectacct.NewSchedulerRef(selectacct.NewScheduler(nil))
 			server := Server{AccountRef: ref, Sessions: sessions, SchedulerRef: scheduler, QwenOAuthUpstream: mustParseURL(t, upstream.URL+"/v1")}
 			recorder := httptest.NewRecorder()
-			server.Handler().ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/qwen-oauth/v1/models", nil))
-			if calls.Load() != 2 || recorder.Code != secondStatus {
+			server.Handler().ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, tc.path, nil))
+			if calls.Load() != 2 || recorder.Code != secondStatus || secondStatus == 200 && !strings.Contains(recorder.Body.String(), "qwen3.8-max") {
 				t.Fatalf("catalog repair calls=%d HTTP=%d", calls.Load(), recorder.Code)
 			}
 			if _, blocked := scheduler.BlockedUntilFor(accounts.ProviderQwenOAuth, "qwen-subscription:work", "", time.Now()); secondStatus == http.StatusOK && blocked {

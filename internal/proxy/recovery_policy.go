@@ -288,6 +288,17 @@ type recoveryPhysicalTransport struct {
 }
 
 func (t recoveryPhysicalTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if allowed, ok := req.Context().Value(piEligibilityKey{}).(piEligibility); ok {
+		var err error
+		current := t.attempt.current()
+		if repaired, ok := attemptAccount(req.Context()); ok && req.Method == http.MethodGet && repaired.ID == current.ID && repaired.Provider == current.Provider {
+			current = repaired
+		}
+		req, err = allowed.prepare(req, current)
+		if err != nil {
+			return nil, err
+		}
+	}
 	// Discovery can re-enter the handler without spending inference attempts.
 	if req.Method != http.MethodPost {
 		return t.base.RoundTrip(req)

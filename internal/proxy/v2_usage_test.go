@@ -1,0 +1,186 @@
+package proxy
+
+import (
+	"encoding/json"
+	"net/http"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"oddparts.dev/subrouter/internal/accounts"
+	agentclaude "oddparts.dev/subrouter/internal/agents/claude"
+	"oddparts.dev/subrouter/selectacct"
+)
+
+func TestV2UsageInventoryAndQuota(t *testing.T) {
+	now := time.Now().UTC()
+	key := "private@example.com"
+	item := func(provider accounts.Provider) accounts.AccountWithPolicy {
+		return accounts.AccountWithPolicy{
+			Account: accounts.Account{ID: key, Provider: provider, Label: "Private label", Token: "test-key"},
+			Policy:  accounts.AccountPolicy{Enabled: true},
+		}
+	}
+	codex, claude, kimi, qwen := item(accounts.ProviderCodex), item(accounts.ProviderClaude), item(accounts.ProviderKimi), item(accounts.ProviderQwenToken)
+	codex.Policy.EndsAt = now
+	claude.Account.AuthMode = accounts.AuthModeOAuth
+	kimi.Account.AuthMode = accounts.AuthModeAPIKey
+	qwen.Account.AuthMode = accounts.AuthModeAPIKey
+	row := func(item accounts.AccountWithPolicy) AccountUsageStatus {
+		return AccountUsageStatus{AccountStatus: AccountStatus{ID: key, Provider: item.Account.Provider, AuthMode: item.Account.AuthMode}}
+	}
+	codexRow := row(codex)
+	codexRow.Windows = []accounts.UsageWindow{{Name: "weekly", UsedPercent: 100}}
+	claudeRow := row(claude)
+	claudeRow.RevokedKind = "org_oauth_disallowed"
+	claudeRow.RevokedSince = now.Add(-time.Minute)
+	kimiRow := row(kimi)
+	kimiRow.ProviderHealth = "bad key"
+	qwenRow := row(qwen)
+	qwenRow.QuotaStatus = "login needed"
+	qwenRow.UsageFetchedAt, qwenRow.UsageFresh = now.Add(-time.Minute), true
+	quantityUsed, quantityLimit := 14.0, 20.0
+	qwenRow.Windows = []accounts.UsageWindow{
+		{Name: "weekly", UsedPercent: 0, ResetAt: now.Add(time.Hour), LimitWindowSeconds: 604800},
+		{Name: "preview", Feature: "qwen4.0-max-preview", UsedPercent: 70, Used: &quantityUsed, Limit: &quantityLimit},
+		{Name: "other", Feature: "qwen4-max", UsedPercent: 25},
+	}
+	ref := &AccountRef{usageStatusCache: []AccountUsageStatus{codexRow, claudeRow, kimiRow, qwenRow}}
+	ref.credFail = map[string]credFailure{credFailureKey(qwen.Account): {err: "unauthorized_client", at: now}}
+	s := Server{AccountRef: ref, v2IDs: newV2Identities("")}
+	m := piModel{ID: "qwen4-max-preview", Aliases: []string{"qwen4.0-max-preview"}, observedAt: now.Add(-time.Second), allowed: piEligibility{
+		selectacct.ScoreKey(accounts.ProviderQwenToken, key): {},
+	}}
+	got, err := s.piUsage([]accounts.AccountWithPolicy{codex, claude, kimi, qwen}, []piModel{m}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	states := []string{"disabled_by_user", "disabled_by_provider", "login_required", "serving"}
+	seen := make(map[string]bool)
+	for i, account := range got {
+		if account.State != states[i] {
+			t.Errorf("%s state = %q, want %q", account.Pool, account.State, states[i])
+		}
+		if seen[account.ID] || !publicAccountPattern.MatchString(account.ID) {
+			t.Errorf("%s received invalid or reused public ID", account.Pool)
+		}
+		seen[account.ID] = true
+	}
+	qwenUsage := got[3]
+	if qwenUsage.ModelsAsOf == nil || !qwenUsage.ModelsAsOf.Equal(m.observedAt) || len(qwenUsage.Models) != 1 || qwenUsage.Models[0] != m.ID {
+		t.Fatal("model support did not retain its observation time")
+	}
+	w := qwenUsage.Windows[0]
+	if w.Used == nil || *w.Used != 0 || w.Limit == nil || *w.Limit != 100 || w.Unit != "percentage_point" {
+		t.Fatal("measured zero quota utilization was lost")
+	}
+	w = qwenUsage.Windows[1]
+	if w.Unit != "provider_quantity" || w.Used == nil || *w.Used != quantityUsed || w.Remaining != nil || w.Seconds != nil {
+		t.Fatal("provider quantities or unknown fields were changed")
+	}
+	quota := m.quota(got)
+	if len(quota) != 2 || quota[0].AccountID != qwenUsage.ID || quota[0].WindowID != "weekly" || quota[1].Remaining == nil || *quota[1].Remaining != 30 {
+		t.Fatalf("invalid account-wide and model-specific quota: %+v", quota)
+	}
+	ref.credFail[credFailureKey(qwen.Account)] = credFailure{err: "invalid_grant", at: now}
+	if got := s.piAccountState(qwen, qwenRow, now); got != "login_required" {
+		t.Errorf("rejected refresh grant state = %q, want login_required", got)
+	}
+}
+
+func TestV2UsageWireFields(t *testing.T) {
+	var modelLists atomic.Int32
+	up := newCCFakeUpstream(t, map[string]http.HandlerFunc{
+		"/kimi/v1/models": func(w http.ResponseWriter, r *http.Request) {
+			modelLists.Add(1)
+			jsonHandler(`{"data":[{"id":"k3"}]}`)(w, r)
+		},
+	})
+	a := accounts.Account{ID: "private@example.com", Email: "private@example.com", Label: "Private label", Provider: accounts.ProviderKimi, AuthMode: accounts.AuthModeAPIKey, Token: "test-key"}
+	h := Server{Accounts: []accounts.Account{a}, KimiUpstream: up.url(t, "/kimi"), Sessions: newSessionStore(t), MaxBodyBytes: 1 << 20}.Handler()
+	w := piRequest(h, "usage", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("usage status %d: %s", w.Code, w.Body.String())
+	}
+	var doc struct {
+		AsOf     time.Time                    `json:"as_of"`
+		Partial  bool                         `json:"partial"`
+		Accounts []map[string]json.RawMessage `json:"accounts"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &doc); err != nil || doc.AsOf.IsZero() || !doc.Partial || len(doc.Accounts) != 1 {
+		t.Fatalf("invalid usage snapshot: %s", w.Body.String())
+	}
+	got := doc.Accounts[0]
+	for field, want := range map[string]string{"plan": "null", "windows": "[]", "state": `"serving"`} {
+		if string(got[field]) != want {
+			t.Errorf("%s = %s, want %s", field, got[field], want)
+		}
+	}
+	if str := w.Body.String(); strings.Contains(str, a.Email) || strings.Contains(str, a.Label) {
+		t.Error("usage disclosed personal account data")
+	}
+	if modelLists.Load() != 0 {
+		t.Fatal("usage read triggered upstream model discovery")
+	}
+	var catalog struct {
+		Data []piModel `json:"data"`
+	}
+	w = piRequest(h, "models", "")
+	if err := json.Unmarshal(w.Body.Bytes(), &catalog); err != nil || w.Code != http.StatusOK ||
+		modelLists.Load() == 0 || len(catalog.Data) != 1 || catalog.Data[0].ID != "k3" {
+		t.Fatalf("catalog fixture did not observe a model, status %d: %s", w.Code, w.Body.String())
+	}
+	w = piRequest(h, "usage", "")
+	var warm struct {
+		Accounts []piAccount `json:"accounts"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &warm); err != nil || len(warm.Accounts) != 1 ||
+		len(warm.Accounts[0].Models) != 1 || warm.Accounts[0].Models[0] != "k3" || warm.Accounts[0].ModelsAsOf == nil {
+		t.Fatalf("usage did not expose the cached model observation, status %d: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestV2UsageRecentHistorySurvivesRestart(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("CODEX_HOME", filepath.Join(dir, "empty-codex"))
+	a := accounts.Account{ID: "history", Provider: accounts.ProviderCodex, AuthMode: accounts.AuthModeOAuth, Token: "test-key"}
+	first := &AccountRef{accounts: []accounts.Account{a}, store: accounts.CodexStore{Dir: dir}, claudeStore: agentclaude.Store{Dir: dir}}
+	now := time.Now().UTC().Truncate(time.Second)
+	earlierReset, nextReset := now.Add(-30*time.Second), now.Add(time.Hour)
+	row := AccountUsageStatus{AccountStatus: AccountStatus{ID: a.ID, Provider: a.Provider}, PlanType: "pro"}
+	for i, observed := range []time.Time{now.Add(-61 * time.Minute), now.Add(-time.Minute), now} {
+		used, reset := []float64{70, 95, 2}[i], earlierReset
+		if i == 2 {
+			reset = nextReset
+		}
+		row.UsageFetchedAt = observed
+		row.Windows = []accounts.UsageWindow{{Name: "weekly", UsedPercent: used, ResetAt: reset}}
+		first.recordPiUsage([]AccountUsageStatus{row})
+	}
+	first.recordPiUsage([]AccountUsageStatus{row})
+	first.persistUsageStatusSnapshot([]AccountUsageStatus{row})
+	second := &AccountRef{accounts: first.accounts, store: first.store, claudeStore: first.claudeStore}
+	second.restoreUsageStatusSnapshot()
+	s := Server{AccountRef: second, v2IDs: newV2Identities("")}
+	got, err := s.piUsage(decorateAccountsWithDefaultPolicy([]accounts.Account{a}), nil, now)
+	if err != nil || len(got) != 1 || len(got[0].Windows) != 1 {
+		t.Fatalf("restored usage = %v, error = %v", got, err)
+	}
+	w := got[0].Windows[0]
+	if !piUsagePartial(got) || !w.ObservedAt.Equal(now) || len(w.Readings) != 2 ||
+		*w.Readings[0].Used != 95 || !w.Readings[0].ResetAt.Equal(earlierReset) ||
+		*w.Readings[1].Used != 2 || !w.Readings[1].ResetAt.Equal(nextReset) {
+		t.Fatal("restored history lost its sampling or reset boundaries")
+	}
+	oldWindow := piWindowKey{a.Provider, a.ID, "weekly"}
+	siblingWindow := piWindowKey{accounts.ProviderKimi, a.ID, "weekly"}
+	second.piHistory[siblingWindow] = second.piHistory[oldWindow]
+	oldEpoch := second.usageStatusEpoch
+	second.invalidateReplacedAccountUsage([]accounts.Account{a}, nil)
+	second.mergeUsageStatusesLocked([]AccountUsageStatus{row}, oldEpoch)
+	if len(second.piHistory[siblingWindow]) != 2 || len(second.piHistory[oldWindow]) != 0 {
+		t.Fatal("account removal failed to preserve unrelated history or fence a late observation")
+	}
+}

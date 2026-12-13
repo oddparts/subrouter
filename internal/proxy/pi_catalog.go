@@ -1,0 +1,466 @@
+package proxy
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/url"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"oddparts.dev/subrouter/internal/accounts"
+	"oddparts.dev/subrouter/selectacct"
+)
+
+const piCodexVersion = "0.177.3"
+
+type piCatalogCache struct {
+	mu               sync.Mutex
+	expires          time.Time
+	unknownRefreshAt time.Time
+	models           []piModel
+	partial          bool
+}
+
+func piCacheCanServe(cache *piCatalogCache, now time.Time, requestedID string) bool {
+	if !now.Before(cache.expires) {
+		return false
+	}
+	if requestedID == "" || slices.ContainsFunc(cache.models, func(model piModel) bool { return model.ID == piCanonical(requestedID) }) {
+		return true
+	}
+	return now.Sub(cache.unknownRefreshAt) < 3*time.Second
+}
+
+type piEligibilityKey struct{}
+type piEligibility map[string]piBinding
+
+type piBinding struct {
+	owner      *AccountRef
+	generation uint64
+	credential string
+	publicID   string
+	model      string
+}
+
+func (e piEligibility) has(key string) bool { _, ok := e[key]; return ok }
+
+func (e piEligibility) accepts(a accounts.Account) bool {
+	binding, ok := e[piAccountIdentity(a)]
+	if !ok {
+		return false
+	}
+	if binding.owner == nil {
+		return binding.credential == usageStatusCredentialKey(a)
+	}
+	ref := binding.owner
+	ref.mu.RLock()
+	defer ref.mu.RUnlock()
+	if ref.accountGeneration != binding.generation {
+		return false
+	}
+	// In-place OAuth refresh changes the credential revision. Re-enrollment changes the generation.
+	for _, current := range ref.accounts {
+		if current.ID == a.ID && accountProviderOrCodex(current) == accountProviderOrCodex(a) {
+			return current.CredentialIdentity() == a.CredentialIdentity() && (current.AuthMode == accounts.AuthModeOAuth || binding.credential == usageStatusCredentialKey(current))
+		}
+	}
+	return false
+}
+
+type piModel struct {
+	ID         string         `json:"id"`
+	Name       string         `json:"display_name"`
+	API        string         `json:"api"`
+	BasePath   string         `json:"base_path"`
+	Path       string         `json:"path"`
+	Operations []string       `json:"operations"`
+	Context    int            `json:"context_window"`
+	Output     int            `json:"max_output_tokens"`
+	Images     bool           `json:"images"`
+	Thinking   []string       `json:"thinking_levels"`
+	Settings   map[string]any `json:"settings"`
+	Family     string         `json:"family"`
+	Version    []int          `json:"version"`
+	Created    *string        `json:"created_at"`
+	Aliases    []string       `json:"aliases"`
+	Quota      []piQuota      `json:"quota"`
+	observedAt time.Time
+	allowed    piEligibility
+	route      claudeCodeRoute
+	wireModel  string
+}
+
+func (m piModel) MarshalJSON() ([]byte, error) {
+	type plain piModel
+	var contextWindow, output *int
+	if m.Context > 0 {
+		contextWindow = &m.Context
+	}
+	if m.Output > 0 {
+		output = &m.Output
+	}
+	if m.Operations == nil {
+		m.Operations = []string{}
+	}
+	if m.Thinking == nil {
+		m.Thinking = []string{}
+	}
+	if m.Aliases == nil {
+		m.Aliases = []string{}
+	}
+	if m.Version == nil {
+		m.Version = []int{}
+	}
+	if m.Quota == nil {
+		m.Quota = []piQuota{}
+	}
+	return json.Marshal(struct {
+		plain
+		ContextWindow *int `json:"context_window"`
+		OutputTokens  *int `json:"max_output_tokens"`
+	}{plain(m), contextWindow, output})
+}
+
+func piCanonical(id string) string {
+	if id == "qwen4.0-max-preview" {
+		return "qwen4-max-preview"
+	}
+	return id
+}
+
+func piOperationPaths(api string) (base, path string, ok bool) {
+	switch api {
+	case claudeCodeAPIChat:
+		return "/c/openai", "/c/openai/chat/completions", true
+	case claudeCodeAPIResponses:
+		return "/c/openai", "/c/openai/responses", true
+	case claudeCodeAPIMessages:
+		return "/c/anthropic", "/c/anthropic/v1/messages", true
+	default:
+		return "", "", false
+	}
+}
+
+func piKnownLimit(primary, fallback int) int {
+	if primary > 0 {
+		return primary
+	}
+	return max(0, fallback)
+}
+
+func piCreatedAt(row map[string]any) *string {
+	value, ok := row["created_at"].(string)
+	if !ok || value == "" {
+		return nil
+	}
+	parsed, err := time.Parse(time.RFC3339, value)
+	if err != nil {
+		return nil
+	}
+	formatted := parsed.UTC().Format(time.RFC3339)
+	return &formatted
+}
+
+func piMetadata(row map[string]any, route claudeCodeRoute, id string) piModel {
+	facts := claudeCodeCatalogFacts(row)
+	n := func(key string) int { v, _ := row[key].(float64); return max(0, int(v)) }
+	family, version, _, _ := ccFamily(id)
+	base, path, _ := piOperationPaths(route.API)
+	m := piModel{
+		ID: id, Name: cmp.Or(stringField(row, "display_name"), id), API: route.API,
+		BasePath: base, Path: path, Operations: []string{"generate"},
+		Context: piKnownLimit(facts.Window, cmp.Or(n("context_window"), n("max_context_window"), n("max_input_tokens"), n("context_length"))),
+		Output:  piKnownLimit(cmp.Or(n("max_output_tokens"), n("max_tokens")), 0),
+		Family:  cmp.Or(family, id), Version: version, Created: piCreatedAt(row),
+		Thinking: slices.Clone(facts.Efforts), Settings: map[string]any{}, Aliases: []string{}, Quota: []piQuota{},
+		allowed: piEligibility{},
+	}
+	if id == "qwen4-max-preview" {
+		m.Aliases = []string{"qwen4.0-max-preview"}
+	}
+	if m.API == claudeCodeAPIChat {
+		m.Settings["supportsDeveloperRole"] = false
+	}
+	switch route.AccountProvider.Family() {
+	case accounts.ProviderClaude:
+		m.Images = true
+		m.Output = piKnownLimit(m.Output, 64000)
+	case accounts.ProviderCodex:
+		if route.AuthMode == accounts.AuthModeOAuth {
+			m.Images = true
+			m.Output = piKnownLimit(m.Output, 128000)
+			m.Settings["body"] = map[string]any{"store": false}
+		}
+	case accounts.ProviderKimi:
+		m.Output = piKnownLimit(m.Output, 131072)
+		if id == "k3" {
+			m.Context = min(piKnownLimit(m.Context, 262144), 262144)
+		}
+	case accounts.ProviderQwen:
+		if strings.HasPrefix(id, "qwen") {
+			m.Output = piKnownLimit(m.Output, 131072)
+			m.Settings["thinkingFormat"] = "qwen"
+			m.Settings["supportsReasoningEffort"] = false
+			m.Thinking = []string{"off", "on"}
+		}
+	}
+	if facts.Images != nil {
+		m.Images = *facts.Images
+	}
+	return m
+}
+
+func (m *piModel) merge(other piModel) {
+	m.Context = piMinKnown(m.Context, other.Context)
+	m.Output = piMinKnown(m.Output, other.Output)
+	m.Images = m.Images && other.Images
+	m.Thinking = slices.DeleteFunc(m.Thinking, func(level string) bool { return !slices.Contains(other.Thinking, level) })
+}
+
+func piMinKnown(a, b int) int {
+	if a <= 0 || b <= 0 {
+		return 0
+	}
+	return min(a, b)
+}
+
+func piCanShareEligibility(first, next claudeCodeRoute) bool {
+	if first.AccountProvider.Family() != next.AccountProvider.Family() || first.API != next.API {
+		return false
+	}
+	if first.AccountProvider.Family() == accounts.ProviderQwen {
+		return true
+	}
+	return first.AccountProvider == next.AccountProvider && first.AuthMode == next.AuthMode
+}
+
+func piAccountIdentity(a accounts.Account) string {
+	return selectacct.ScoreKey(accountProviderOrCodex(a), a.ID)
+}
+
+func piNextPage(path, afterID string) string {
+	parsed, err := url.Parse(path)
+	if err != nil {
+		return path
+	}
+	query := parsed.Query()
+	query.Set("after_id", afterID)
+	parsed.RawQuery = query.Encode()
+	return parsed.String()
+}
+
+func piCatalogListPath(route claudeCodeRoute) string {
+	if len(route.ListPaths) == 0 {
+		return ""
+	}
+	path := route.ListPaths[0]
+	if !route.Codex || route.AuthMode != accounts.AuthModeOAuth {
+		return path
+	}
+	parsed, err := url.Parse(path)
+	if err != nil {
+		return path
+	}
+	query := parsed.Query()
+	query.Set("client_version", piCodexVersion)
+	parsed.RawQuery = query.Encode()
+	return parsed.String()
+}
+
+// Each catalog belongs to one credential. Never infer entitlement from a sibling account.
+func (s Server) piAccountCatalog(r *http.Request, route claudeCodeRoute, accountID string) ([]map[string]any, bool) {
+	header := claudeCodeInnerHeader(r, route)
+	header.Set("X-Subrouter-Account-ID", accountID)
+	header.Set("Accept", "application/json")
+	if route.Codex {
+		header.Set("User-Agent", "codex_cli_rs/"+piCodexVersion)
+	}
+	if route.API == claudeCodeAPIMessages {
+		header.Set("Anthropic-Version", "2023-06-01")
+	}
+	firstPath := piCatalogListPath(route)
+	if firstPath == "" {
+		return nil, false
+	}
+	path := firstPath
+	var rows []map[string]any
+	for page := 0; page < claudeCodeMaxPages; page++ {
+		resp := s.claudeCodeInner(claudeCodeBackendRequest(r, route), http.MethodGet, path, header.Clone(), nil)
+		raw, ok := readClaudeCodeCatalog(resp)
+		var list struct {
+			Data   []map[string]any
+			Models []map[string]any
+			More   bool   `json:"has_more"`
+			Last   string `json:"last_id"`
+		}
+		if !ok || resp.status != http.StatusOK || json.Unmarshal(raw, &list) != nil || list.Data == nil && list.Models == nil {
+			return nil, false
+		}
+		rows = append(rows, list.Data...)
+		rows = append(rows, list.Models...)
+		if len(rows) > claudeCodeMaxFacts {
+			return nil, false
+		}
+		if !list.More {
+			return rows, true
+		}
+		if list.Last == "" {
+			return nil, false
+		}
+		path = piNextPage(firstPath, list.Last)
+	}
+	return nil, false
+}
+
+func (s Server) piCatalog(r *http.Request) ([]piModel, bool) {
+	return s.piCatalogRequest(r, "")
+}
+
+func (s Server) piCatalogForModel(r *http.Request, requestedID string) ([]piModel, bool) {
+	return s.piCatalogRequest(r, requestedID)
+}
+
+func (s Server) piCachedCatalog(r *http.Request) ([]piModel, bool) {
+	scope := s.claudeCodeScope(r)
+	cache := &scope.pi
+	if !cache.mu.TryLock() {
+		return nil, true
+	}
+	defer cache.mu.Unlock()
+	if !time.Now().Before(cache.expires) {
+		return nil, true
+	}
+	return cache.models, cache.partial
+}
+
+func (s Server) piCatalogRequest(r *http.Request, requestedID string) ([]piModel, bool) {
+	scope := s.claudeCodeScope(r)
+	cache := &scope.pi
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	now := time.Now()
+	if piCacheCanServe(cache, now, requestedID) {
+		return cache.models, cache.partial
+	}
+	if requestedID != "" {
+		cache.unknownRefreshAt = now
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), claudeCodeFetchDeadline)
+	defer cancel()
+	routes := s.claudeCodeRoutes(ctx)
+	routes = append(routes, claudeCodeRoute{Name: "claude", API: claudeCodeAPIMessages, MessagesPath: "/v1/messages", ListPaths: []string{"/v1/models"}, AccountProvider: accounts.ProviderClaude})
+	snapshot, generation, err := s.accountPolicySnapshotContext(ctx)
+	if err != nil {
+		cache.expires = time.Now().Add(3 * time.Second)
+		cache.models, cache.partial = []piModel{}, true
+		return cache.models, true
+	}
+	type source struct {
+		route    claudeCodeRoute
+		account  accounts.Account
+		binding  piBinding
+		rows     []map[string]any
+		ok       bool
+		launched bool
+	}
+	var sources []*source
+	var wg sync.WaitGroup
+	for _, route := range routes {
+		if route.AccountProvider == accounts.ProviderQwenOAuth || route.AccountProvider == accounts.ProviderQwen || route.AccountProvider == accounts.ProviderQwenToken || route.AccountProvider == accounts.ProviderKimi {
+			route.API = claudeCodeAPIChat
+			route.MessagesPath = "/" + route.Name + "/v1/chat/completions"
+			route.ListPaths = []string{"/" + route.Name + "/v1/models"}
+		}
+		if _, _, ok := piOperationPaths(route.API); !ok || len(route.ListPaths) == 0 {
+			continue
+		}
+		for index, entry := range snapshot {
+			a := entry.Account
+			if !entry.Policy.AvailableAt(time.Now()) || accountProviderOrCodex(a) != route.AccountProvider || route.AuthMode != "" && route.AuthMode != a.AuthMode {
+				continue
+			}
+			src := &source{route: route, account: a, binding: piBinding{credential: usageStatusCredentialKey(a)}}
+			if index >= len(s.Accounts) {
+				src.binding.owner = s.AccountRef
+				src.binding.generation = generation
+			}
+			sources = append(sources, src)
+			select {
+			case scope.catalogSlots <- struct{}{}:
+				src.launched = true
+				wg.Go(func() {
+					defer func() { <-scope.catalogSlots }()
+					allowed := piEligibility{piAccountIdentity(src.account): src.binding}
+					probe := r.WithContext(context.WithValue(ctx, piEligibilityKey{}, allowed))
+					src.rows, src.ok = s.piAccountCatalog(probe, src.route, src.account.ID)
+				})
+			case <-ctx.Done():
+			}
+		}
+	}
+	wg.Wait()
+	models := []piModel{}
+	index := map[string]int{}
+	partial := false
+	for _, src := range sources {
+		if !src.launched || !src.ok {
+			partial = true
+			continue
+		}
+		publicID, err := s.v2IDs.id(src.account)
+		if err != nil {
+			partial = true
+			continue
+		}
+		binding := src.binding
+		binding.publicID = publicID
+		for _, row := range src.rows {
+			name := cmp.Or(stringField(row, "id"), stringField(row, "slug"))
+			visibility := stringField(row, "visibility")
+			if name == "" || claudeCodeNotChat.MatchString(name) || visibility != "" && visibility != "list" {
+				continue
+			}
+			id := piCanonical(name)
+			item := piMetadata(row, src.route, id)
+			item.route = src.route
+			item.wireModel = name
+			if src.route.AccountProvider.Family() == accounts.ProviderQwen {
+				item.route.MessagesPath = "/qwen/v1/chat/completions"
+			}
+			i, seen := index[id]
+			if !seen {
+				i = len(models)
+				index[id] = i
+				models = append(models, item)
+			}
+			m := &models[i]
+			if m.API != item.API || m.allowed.has(piAccountIdentity(src.account)) {
+				continue
+			}
+			if seen {
+				if !piCanShareEligibility(m.route, src.route) {
+					continue
+				}
+				m.merge(item)
+			}
+			binding.model = name
+			m.allowed[piAccountIdentity(src.account)] = binding
+		}
+	}
+	slices.SortFunc(models, func(a, b piModel) int { return strings.Compare(a.ID, b.ID) })
+	observedAt := time.Now()
+	for i := range models {
+		models[i].observedAt = observedAt
+		models[i].Quota = []piQuota{}
+	}
+	cache.models, cache.partial = models, partial
+	cache.expires = observedAt.Add(30 * time.Second)
+	if partial {
+		cache.expires = observedAt.Add(3 * time.Second)
+	}
+	return cache.models, cache.partial
+}

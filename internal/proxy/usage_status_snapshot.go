@@ -41,10 +41,11 @@ type durableUsageStatusSnapshot struct {
 }
 
 type durableUsageStatusSnapshotRow struct {
-	ID            string             `json:"id"`
-	Provider      accounts.Provider  `json:"provider"`
-	CredentialKey string             `json:"credential_key"`
-	Status        AccountUsageStatus `json:"status"`
+	ID            string                 `json:"id"`
+	Provider      accounts.Provider      `json:"provider"`
+	CredentialKey string                 `json:"credential_key"`
+	Status        AccountUsageStatus     `json:"status"`
+	UsageHistory  map[string][]piReading `json:"usage_history,omitempty"`
 }
 
 func usageStatusSnapshotPath(store accounts.CodexStore) string {
@@ -112,6 +113,7 @@ func (r *AccountRef) restoreUsageStatusSnapshot() {
 		accountByKey[key] = account
 	}
 	rows := make([]AccountUsageStatus, 0, len(snapshot.Rows))
+	history := make(map[piWindowKey][]piReading)
 	activeCodex, _ := r.store.DetectActiveAccount()
 	activeClaude := r.claudeStore.ActiveProfile()
 	for _, saved := range snapshot.Rows {
@@ -147,6 +149,14 @@ func (r *AccountRef) restoreUsageStatusSnapshot() {
 		status.Active = (status.Provider == accounts.ProviderClaude && status.ID == activeClaude) ||
 			(status.Provider != accounts.ProviderClaude && status.ID == activeCodex)
 		rows = append(rows, status)
+		for _, window := range piUsageWindows(status) {
+			key := piWindowKey{status.Provider, status.ID, window.ID}
+			for _, reading := range saved.UsageHistory[window.ID] {
+				if window.ObservedAt != nil && !reading.At.IsZero() && !reading.At.After(*window.ObservedAt) {
+					history[key] = addPiReading(history[key], reading)
+				}
+			}
+		}
 	}
 	if len(rows) == 0 {
 		return
@@ -155,6 +165,8 @@ func (r *AccountRef) restoreUsageStatusSnapshot() {
 	r.usageStatusMu.Lock()
 	r.usageStatusCache = rows
 	r.usageStatusAt = time.Now()
+	r.piHistory = history
+	r.recordPiUsage(rows)
 	if r.lastGoodUsage == nil {
 		r.lastGoodUsage = make(map[string]usageStatusSnapshot, len(rows))
 	}
@@ -212,6 +224,7 @@ func (r *AccountRef) persistUsageStatusSnapshot(statuses []AccountUsageStatus) {
 		accountByKey[key] = account
 	}
 	rows := make([]durableUsageStatusSnapshotRow, 0, len(statuses))
+	history := r.piUsageHistorySnapshot()
 	for _, status := range statuses {
 		provider := accountProviderOrCodex(accounts.Account{Provider: status.Provider})
 		key := string(provider) + "\x00" + status.ID
@@ -221,11 +234,18 @@ func (r *AccountRef) persistUsageStatusSnapshot(statuses []AccountUsageStatus) {
 		}
 		status.UsageFresh = false
 		status.Error = ""
+		usageHistory := make(map[string][]piReading)
+		for _, window := range piUsageWindows(status) {
+			if readings := history[piWindowKey{status.Provider, status.ID, window.ID}]; len(readings) > 0 {
+				usageHistory[window.ID] = readings
+			}
+		}
 		rows = append(rows, durableUsageStatusSnapshotRow{
 			ID:            status.ID,
 			Provider:      provider,
 			CredentialKey: usageStatusCredentialKey(account),
 			Status:        status,
+			UsageHistory:  usageHistory,
 		})
 	}
 	if len(rows) == 0 {

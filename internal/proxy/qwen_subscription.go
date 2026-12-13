@@ -44,6 +44,7 @@ func (t qwenSubscriptionRepairTransport) RoundTrip(req *http.Request) (*http.Res
 		}
 	} else {
 		setAccountAuthHeaders(replay.Header, repaired, "")
+		replay = replay.WithContext(withAttemptAccount(replay.Context(), repaired))
 	}
 	_ = response.Body.Close()
 	if t.attempt != nil {

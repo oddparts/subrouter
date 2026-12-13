@@ -1,0 +1,1095 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Subrouter native model API",
+    "version": "2.0.0"
+  },
+  "servers": [
+    {
+      "url": "/api/v2"
+    }
+  ],
+  "security": [
+    {
+      "bearer": []
+    }
+  ],
+  "paths": {
+    "/": {
+      "get": {
+        "summary": "Discover the API, also available at the base without a trailing slash",
+        "x-permission": "read",
+        "responses": {
+          "200": {
+            "description": "Authorized service index",
+            "headers": {
+              "Link": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "RFC 8631 service-desc link"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Index"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/openapi.json": {
+      "get": {
+        "summary": "Read the published OpenAPI document",
+        "x-permission": "read",
+        "responses": {
+          "200": {
+            "description": "OpenAPI 3.1 document",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "openapi",
+                    "info",
+                    "paths"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/capabilities": {
+      "get": {
+        "summary": "Enabled operations and transports in this scope, plus supported compatibility clients",
+        "x-permission": "read",
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Capabilities"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/models": {
+      "get": {
+        "summary": "All authorized models, quota, observation time and completeness",
+        "x-permission": "pool",
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Catalog"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          },
+          "304": {
+            "description": "Unchanged snapshot"
+          }
+        }
+      }
+    },
+    "/models/{id}": {
+      "get": {
+        "summary": "Same record by canonical ID or alias. Encode a slash in an ID as %2F.",
+        "x-permission": "pool",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Model"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          },
+          "304": {
+            "description": "Unchanged snapshot"
+          }
+        }
+      }
+    },
+    "/c/anthropic/v1/messages": {
+      "post": {
+        "summary": "Native Anthropic Messages",
+        "x-permission": "pool",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Session"
+          }
+        ],
+        "requestBody": {
+          "$ref": "#/components/requestBodies/Inference"
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Inference"
+          },
+          "default": {
+            "$ref": "#/components/responses/NativeError"
+          }
+        }
+      }
+    },
+    "/c/openai/responses": {
+      "post": {
+        "summary": "Native OpenAI Responses",
+        "x-permission": "pool",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Session"
+          }
+        ],
+        "requestBody": {
+          "$ref": "#/components/requestBodies/Inference"
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Inference"
+          },
+          "default": {
+            "$ref": "#/components/responses/NativeError"
+          }
+        }
+      }
+    },
+    "/c/openai/chat/completions": {
+      "post": {
+        "summary": "Native OpenAI Chat Completions, including Kimi and Qwen",
+        "x-permission": "pool",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Session"
+          }
+        ],
+        "requestBody": {
+          "$ref": "#/components/requestBodies/Inference"
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Inference"
+          },
+          "default": {
+            "$ref": "#/components/responses/NativeError"
+          }
+        }
+      }
+    },
+    "/usage": {
+      "get": {
+        "summary": "All accounts and windows with the most recent hour of readings in one request",
+        "x-permission": "read",
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Usage"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          },
+          "304": {
+            "description": "Unchanged snapshot"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearer": {
+        "type": "http",
+        "scheme": "bearer"
+      }
+    },
+    "parameters": {
+      "Session": {
+        "name": "X-Subrouter-Session",
+        "in": "header",
+        "schema": {
+          "type": "string"
+        }
+      }
+    },
+    "requestBodies": {
+      "Inference": {
+        "required": true,
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Inference"
+            }
+          }
+        }
+      }
+    },
+    "responses": {
+      "Capabilities": {
+        "description": "Capabilities",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Capabilities"
+            }
+          }
+        }
+      },
+      "Catalog": {
+        "description": "Catalog",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Catalog"
+            }
+          }
+        }
+      },
+      "Error": {
+        "description": "Error",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "Inference": {
+        "description": "Inference",
+        "headers": {
+          "X-Subrouter-Request-ID": {
+            "schema": {
+              "type": "string"
+            }
+          },
+          "X-Subrouter-Account-ID": {
+            "schema": {
+              "$ref": "#/components/schemas/AccountID"
+            }
+          },
+          "X-Subrouter-Cost": {
+            "schema": {
+              "enum": [
+                "pending",
+                "measured",
+                "estimated",
+                "unknown",
+                "no_charge"
+              ]
+            }
+          },
+          "Retry-After": {
+            "schema": {
+              "type": "string"
+            }
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/InferenceResult"
+            }
+          },
+          "text/event-stream": {
+            "schema": {
+              "type": "string"
+            },
+            "x-terminal-subrouter": {
+              "$ref": "#/components/schemas/Accounting"
+            }
+          }
+        }
+      },
+      "Model": {
+        "description": "Model",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Model"
+            }
+          }
+        }
+      },
+      "NativeError": {
+        "description": "NativeError",
+        "headers": {
+          "X-Subrouter-Request-ID": {
+            "schema": {
+              "type": "string"
+            }
+          },
+          "X-Subrouter-Account-ID": {
+            "schema": {
+              "$ref": "#/components/schemas/AccountID"
+            }
+          },
+          "X-Subrouter-Cost": {
+            "schema": {
+              "enum": [
+                "pending",
+                "measured",
+                "estimated",
+                "unknown",
+                "no_charge"
+              ]
+            }
+          },
+          "Retry-After": {
+            "schema": {
+              "type": "string"
+            }
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/NativeError"
+            }
+          }
+        }
+      },
+      "Usage": {
+        "description": "Usage",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Usage"
+            }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "Index": {
+        "type": "object",
+        "required": [
+          "api_version",
+          "server_version",
+          "capabilities",
+          "links"
+        ],
+        "properties": {
+          "api_version": {
+            "const": "v2"
+          },
+          "server_version": {
+            "type": "string"
+          },
+          "capabilities": {
+            "$ref": "#/components/schemas/Capabilities"
+          },
+          "links": {
+            "type": "object",
+            "required": [
+              "openapi",
+              "capabilities"
+            ],
+            "properties": {
+              "openapi": {
+                "const": "openapi.json"
+              },
+              "capabilities": {
+                "const": "capabilities"
+              },
+              "models": {
+                "const": "models"
+              },
+              "providers": {
+                "const": "providers"
+              },
+              "usage": {
+                "const": "usage"
+              },
+              "events": {
+                "const": "events"
+              }
+            }
+          }
+        }
+      },
+      "AccountID": {
+        "type": "string",
+        "pattern": "^[0-9abcdefghjkmnpqrstvwxyz]{8}$"
+      },
+      "Accounting": {
+        "type": "object",
+        "required": [
+          "request_id",
+          "account_id",
+          "cost"
+        ],
+        "properties": {
+          "request_id": {
+            "type": "string"
+          },
+          "account_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AccountID"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "cost": {
+            "type": "object",
+            "required": [
+              "kind",
+              "debits"
+            ],
+            "properties": {
+              "kind": {
+                "enum": [
+                  "measured",
+                  "estimated",
+                  "unknown",
+                  "no_charge"
+                ]
+              },
+              "debits": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/Debit"
+                }
+              }
+            },
+            "oneOf": [
+              {
+                "properties": {
+                  "kind": {
+                    "enum": [
+                      "unknown",
+                      "no_charge"
+                    ]
+                  },
+                  "debits": {
+                    "maxItems": 0
+                  }
+                }
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": [
+                      "measured",
+                      "estimated"
+                    ]
+                  },
+                  "debits": {
+                    "minItems": 1
+                  }
+                }
+              }
+            ]
+          }
+        }
+      },
+      "Capabilities": {
+        "type": "object",
+        "required": [
+          "operations",
+          "transports",
+          "interfaces"
+        ],
+        "properties": {
+          "operations": {
+            "description": "Authorized method and relative path templates, for example GET /models",
+            "$ref": "#/components/schemas/Strings"
+          },
+          "transports": {
+            "$ref": "#/components/schemas/Strings"
+          },
+          "interfaces": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "base_path",
+                "protocols",
+                "translates"
+              ],
+              "properties": {
+                "base_path": {
+                  "type": "string",
+                  "pattern": "^/c/[a-z0-9_.-]+$"
+                },
+                "protocols": {
+                  "$ref": "#/components/schemas/Strings"
+                },
+                "translates": {
+                  "type": "boolean"
+                }
+              }
+            }
+          }
+        }
+      },
+      "Catalog": {
+        "type": "object",
+        "required": [
+          "data",
+          "as_of",
+          "partial"
+        ],
+        "properties": {
+          "data": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Model"
+            }
+          },
+          "as_of": {
+            "$ref": "#/components/schemas/Date"
+          },
+          "partial": {
+            "type": "boolean"
+          }
+        }
+      },
+      "Error": {
+        "type": "object",
+        "required": [
+          "error",
+          "request_id"
+        ],
+        "properties": {
+          "error": {
+            "$ref": "#/components/schemas/Problem"
+          },
+          "request_id": {
+            "type": "string"
+          }
+        }
+      },
+      "Inference": {
+        "type": "object",
+        "required": [
+          "model"
+        ],
+        "properties": {
+          "model": {
+            "type": "string",
+            "minLength": 1
+          },
+          "stream": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": true
+      },
+      "InferenceResult": {
+        "type": "object",
+        "required": [
+          "subrouter"
+        ],
+        "properties": {
+          "subrouter": {
+            "$ref": "#/components/schemas/Accounting"
+          }
+        },
+        "additionalProperties": true
+      },
+      "Model": {
+        "type": "object",
+        "required": [
+          "id",
+          "display_name",
+          "aliases",
+          "api",
+          "base_path",
+          "path",
+          "operations",
+          "context_window",
+          "max_output_tokens",
+          "images",
+          "thinking_levels",
+          "settings",
+          "family",
+          "version",
+          "created_at",
+          "quota"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "display_name": {
+            "type": "string"
+          },
+          "aliases": {
+            "$ref": "#/components/schemas/Strings"
+          },
+          "api": {
+            "enum": [
+              "openai-completions",
+              "openai-responses",
+              "anthropic-messages"
+            ]
+          },
+          "base_path": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "operations": {
+            "$ref": "#/components/schemas/Strings"
+          },
+          "context_window": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1
+          },
+          "max_output_tokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1
+          },
+          "images": {
+            "type": "boolean"
+          },
+          "thinking_levels": {
+            "$ref": "#/components/schemas/Strings"
+          },
+          "settings": {
+            "type": "object",
+            "properties": {
+              "supportsDeveloperRole": {
+                "type": "boolean"
+              },
+              "supportsReasoningEffort": {
+                "type": "boolean"
+              },
+              "thinkingFormat": {
+                "type": "string"
+              },
+              "body": {
+                "$ref": "#/components/schemas/Object"
+              }
+            }
+          },
+          "family": {
+            "type": "string"
+          },
+          "version": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "created_at": {
+            "$ref": "#/components/schemas/OptionalDate"
+          },
+          "quota": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Quota"
+            }
+          }
+        },
+        "oneOf": [
+          {
+            "properties": {
+              "api": {
+                "const": "openai-completions"
+              },
+              "base_path": {
+                "const": "/c/openai"
+              },
+              "path": {
+                "const": "/c/openai/chat/completions"
+              }
+            }
+          },
+          {
+            "properties": {
+              "api": {
+                "const": "openai-completions"
+              },
+              "base_path": {
+                "pattern": "^/p/[a-z0-9][a-z0-9_.-]{0,62}$"
+              },
+              "path": {
+                "pattern": "^/p/[a-z0-9][a-z0-9_.-]{0,62}/chat/completions$"
+              }
+            }
+          },
+          {
+            "properties": {
+              "api": {
+                "const": "openai-responses"
+              },
+              "base_path": {
+                "const": "/c/openai"
+              },
+              "path": {
+                "const": "/c/openai/responses"
+              }
+            }
+          },
+          {
+            "properties": {
+              "api": {
+                "const": "openai-responses"
+              },
+              "base_path": {
+                "pattern": "^/p/[a-z0-9][a-z0-9_.-]{0,62}$"
+              },
+              "path": {
+                "pattern": "^/p/[a-z0-9][a-z0-9_.-]{0,62}/responses$"
+              }
+            }
+          },
+          {
+            "properties": {
+              "api": {
+                "const": "anthropic-messages"
+              },
+              "base_path": {
+                "const": "/c/anthropic"
+              },
+              "path": {
+                "const": "/c/anthropic/v1/messages"
+              }
+            }
+          },
+          {
+            "properties": {
+              "api": {
+                "const": "anthropic-messages"
+              },
+              "base_path": {
+                "pattern": "^/p/[a-z0-9][a-z0-9_.-]{0,62}$"
+              },
+              "path": {
+                "pattern": "^/p/[a-z0-9][a-z0-9_.-]{0,62}/v1/messages$"
+              }
+            }
+          }
+        ]
+      },
+      "NativeError": {
+        "type": "object",
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "type": "object"
+          },
+          "subrouter": {
+            "$ref": "#/components/schemas/Accounting"
+          }
+        },
+        "additionalProperties": true
+      },
+      "Usage": {
+        "type": "object",
+        "required": [
+          "as_of",
+          "partial",
+          "accounts"
+        ],
+        "properties": {
+          "as_of": {
+            "$ref": "#/components/schemas/Date"
+          },
+          "partial": {
+            "type": "boolean"
+          },
+          "accounts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AccountUsage"
+            }
+          }
+        }
+      },
+      "AccountUsage": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Account"
+          },
+          {
+            "type": "object",
+            "required": [
+              "windows"
+            ],
+            "properties": {
+              "windows": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/Window"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "Date": {
+        "type": "string",
+        "format": "date-time"
+      },
+      "Debit": {
+        "type": "object",
+        "required": [
+          "window_id",
+          "unit",
+          "amount",
+          "source"
+        ],
+        "properties": {
+          "window_id": {
+            "type": "string"
+          },
+          "unit": {
+            "type": "string"
+          },
+          "amount": {
+            "type": "number",
+            "minimum": 0
+          },
+          "source": {
+            "enum": [
+              "provider",
+              "price_schedule",
+              "calibration"
+            ]
+          },
+          "samples": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "confidence": {
+            "enum": [
+              "low",
+              "medium",
+              "high"
+            ]
+          }
+        },
+        "if": {
+          "properties": {
+            "source": {
+              "const": "calibration"
+            }
+          }
+        },
+        "then": {
+          "required": [
+            "samples",
+            "confidence"
+          ]
+        }
+      },
+      "Object": {
+        "type": "object",
+        "additionalProperties": true
+      },
+      "OptionalDate": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "format": "date-time"
+      },
+      "Problem": {
+        "type": "object",
+        "required": [
+          "code",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        }
+      },
+      "Quota": {
+        "type": "object",
+        "required": [
+          "account_id",
+          "window_id",
+          "remaining_percent",
+          "reset_at"
+        ],
+        "properties": {
+          "account_id": {
+            "$ref": "#/components/schemas/AccountID"
+          },
+          "window_id": {
+            "type": "string"
+          },
+          "remaining_percent": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 100
+          },
+          "reset_at": {
+            "$ref": "#/components/schemas/OptionalDate"
+          }
+        }
+      },
+      "Strings": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "uniqueItems": true
+      },
+      "Account": {
+        "type": "object",
+        "required": [
+          "id",
+          "pool",
+          "plan",
+          "state",
+          "models",
+          "models_as_of"
+        ],
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/AccountID"
+          },
+          "pool": {
+            "type": "string"
+          },
+          "plan": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "enum": [
+              "serving",
+              "disabled_by_user",
+              "disabled_by_provider",
+              "login_required"
+            ]
+          },
+          "models": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "uniqueItems": true
+          },
+          "models_as_of": {
+            "$ref": "#/components/schemas/OptionalDate"
+          }
+        }
+      },
+      "Window": {
+        "type": "object",
+        "required": [
+          "id",
+          "seconds",
+          "models",
+          "unit",
+          "used",
+          "remaining",
+          "limit",
+          "observed_at",
+          "reset_at",
+          "readings"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "seconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1
+          },
+          "models": {
+            "$ref": "#/components/schemas/Strings"
+          },
+          "unit": {
+            "type": "string"
+          },
+          "used": {
+            "$ref": "#/components/schemas/Quantity"
+          },
+          "remaining": {
+            "$ref": "#/components/schemas/Quantity"
+          },
+          "limit": {
+            "$ref": "#/components/schemas/Quantity"
+          },
+          "observed_at": {
+            "$ref": "#/components/schemas/OptionalDate"
+          },
+          "reset_at": {
+            "$ref": "#/components/schemas/OptionalDate"
+          },
+          "readings": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "at",
+                "used",
+                "reset_at"
+              ],
+              "properties": {
+                "at": {
+                  "$ref": "#/components/schemas/Date"
+                },
+                "used": {
+                  "$ref": "#/components/schemas/Quantity"
+                },
+                "reset_at": {
+                  "$ref": "#/components/schemas/OptionalDate"
+                }
+              }
+            }
+          }
+        }
+      },
+      "Quantity": {
+        "type": [
+          "number",
+          "null"
+        ],
+        "minimum": 0
+      }
+    }
+  }
+}

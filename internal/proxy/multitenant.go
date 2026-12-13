@@ -205,7 +205,7 @@ func (m *MultiTenant) serveResolvedTenant(
 		return
 	}
 	ctx := r.Context()
-	if path == claudeCodeMount || strings.HasPrefix(path, claudeCodeMount+"/") {
+	if v2Path(path) || path == claudeCodeMount || strings.HasPrefix(path, claudeCodeMount+"/") {
 		ctx = context.WithValue(ctx, claudeCodeTenantKey{}, freshCredential.Hash)
 	}
 	scoped := r.Clone(ctx)
@@ -257,6 +257,10 @@ func tenantCredentialAllowsRequest(key tenant.Key, path string, r *http.Request)
 }
 
 func tenantCredentialAllows(key tenant.Key, path, method string) bool {
+	if v2Path(path) {
+		read, ok := v2Operation(path, method)
+		return ok && (!key.Restricted || key.Allows(tenant.CapabilityUse) || read && key.Allows(tenant.CapabilityManageAccounts))
+	}
 	if !key.Restricted {
 		return true
 	}

@@ -252,6 +252,7 @@ type Server struct {
 	codexCapacityCounters *codexCapacityCounterStore
 	retryStatuses         *retryStatusRegistry
 	claudeCode            *claudeCodeState
+	v2IDs                 *v2Identities
 	// softMoveState remembers recent capacity-driven session moves. It is
 	// initialized with the request handler so copies of Server share the same
 	// bounded in-process state.
@@ -585,6 +586,7 @@ type AccountRef struct {
 	usageStatusMu        sync.Mutex
 	usageStatusPersistMu sync.Mutex
 	usageStatusCache     []AccountUsageStatus
+	piHistory            map[piWindowKey][]piReading
 	usageStatusAt        time.Time
 	lastGoodUsage        map[string]usageStatusSnapshot
 	// usageStatusSweep is the in-flight live sweep concurrent callers join;
@@ -2143,6 +2145,7 @@ func (r *AccountRef) RefreshUsageStatusSnapshotFromWindows(scores ...selectacct.
 	}
 	if len(rows) > 0 {
 		r.usageStatusCache = rows
+		r.recordPiUsage(rows)
 		r.usageStatusAt = time.Now()
 	}
 	r.usageStatusMu.Unlock()
@@ -2286,6 +2289,7 @@ func (r *AccountRef) mergeUsageStatusesLocked(out []AccountUsageStatus, epoch ui
 	}
 	if epoch == r.usageStatusEpoch {
 		r.usageStatusCache = append([]AccountUsageStatus(nil), out...)
+		r.recordPiUsage(out)
 		r.usageStatusAt = now
 	}
 	return out
@@ -2301,6 +2305,10 @@ func (r *AccountRef) InvalidateUsageStatusCache() {
 	}
 	r.usageStatusMu.Lock()
 	defer r.usageStatusMu.Unlock()
+	r.invalidateUsageStatusCacheLocked()
+}
+
+func (r *AccountRef) invalidateUsageStatusCacheLocked() {
 	r.usageStatusAt = time.Time{}
 	r.usageStatusCache = nil
 	r.usageStatusEpoch++
@@ -3097,6 +3105,13 @@ func (s Server) Handler() http.Handler {
 	if s.softMoveState == nil {
 		s.softMoveState = newSoftMoveState()
 	}
+	if s.v2IDs == nil {
+		dir := ""
+		if s.AccountRef != nil && s.AccountRef.store.Dir != "" {
+			dir = s.AccountRef.store.StoreDir()
+		}
+		s.v2IDs = newV2Identities(dir)
+	}
 	if s.claudeCode == nil {
 		s.claudeCode = newClaudeCodeState()
 	}
@@ -3292,6 +3307,9 @@ func (s Server) handleHealth(w http.ResponseWriter, request *http.Request) {
 		payload[ShadowHealthProofField] = proof
 	}
 	payload["codex_provider_selection"] = true
+	if s.CredentialBroker == nil && !s.RequireSessionLease {
+		payload["api_v2"] = true
+	}
 	payload["qwen_console_renewal"] = true
 	// Whether the Codex Azure fallback is armed is otherwise invisible until a
 	// pool outage, which is exactly when nobody wants to discover it was
@@ -6224,6 +6242,10 @@ func (s Server) proxyHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Token usage latency runs from here, when the request arrived.
 		requestStarted := time.Now()
+		if v2Path(r.URL.Path) {
+			s.serveV2(w, r)
+			return
+		}
 		r, claudeCodeMode := claudeCodeMounted(r)
 		r = withModelMetadataIntent(r)
 		if baseURLProbeRequest(r) {
@@ -6258,6 +6280,7 @@ func (s Server) proxyHandler() http.Handler {
 			s.handleHealth(w, r)
 			return
 		}
+
 		agentType := session.ExtractAgentType(r)
 		if claudeCodeMode {
 			var finish func()
@@ -6430,7 +6453,7 @@ func (s Server) proxyHandler() http.Handler {
 		if requestProvider == accounts.ProviderClaude {
 			requestPoolModel = claudePoolModel(requestModel)
 			retryPoolModel = requestPoolModel
-			fableFallbackConfigured = !noRetry && !autonomousRetry && !forcedAccountSelection && boundLease == nil && s.CredentialBroker == nil &&
+			fableFallbackConfigured = r.Context().Value(piEligibilityKey{}) == nil && !noRetry && !autonomousRetry && !forcedAccountSelection && boundLease == nil && s.CredentialBroker == nil &&
 				s.claudeFableEnabled() && claudeFableModel(requestModel) &&
 				r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/v1/messages")
 		}
@@ -6902,6 +6925,10 @@ func (s Server) proxyHandler() http.Handler {
 		} else if s.CredentialBroker == nil || recoveryState(proxyRequest.Context()) != nil {
 			// Non-replayable requests bypass the retry stack, so give their
 			// single physical attempt the same response-lifetime accounting.
+			addressed := accounts.Account{ID: account.ID, Provider: account.Provider}
+			if r.Context().Value(piEligibilityKey{}) != nil {
+				addressed.CredentialVersion = account.CredentialIdentity()
+			}
 			transport = inflightAttemptTransport{
 				base: transport,
 				attempt: &upstreamAttempt{
@@ -6911,7 +6938,7 @@ func (s Server) proxyHandler() http.Handler {
 					session:   sessionID,
 					path:      r.URL.Path,
 					poolModel: requestPoolModel,
-					account:   accounts.Account{ID: account.ID, Provider: account.Provider},
+					account:   addressed,
 				},
 			}
 		}
@@ -6946,6 +6973,17 @@ func (s Server) proxyHandler() http.Handler {
 			responseAccount := account
 			if routed, ok := routedResponseAccount(response); ok {
 				responseAccount = routed
+			}
+			if allowed, ok := r.Context().Value(piEligibilityKey{}).(piEligibility); ok && !modelMetadataIntent(r.Context()) {
+				id := allowed[piAccountIdentity(responseAccount)].publicID
+				if id == "" {
+					return errors.New("resolve public account ID")
+				}
+				response.Header.Set("X-Subrouter-Account-ID", id)
+				response.Header.Del("X-Subrouter-Meter-Claude")
+				if responseAccount.Provider == accounts.ProviderClaude && s.claudeAuthMode(responseAccount) == accounts.AuthModeAPIKey {
+					response.Header.Set("X-Subrouter-Meter-Claude", "1")
+				}
 			}
 			if responseAccount.Provider == accounts.ProviderQwenToken && r.Method == http.MethodGet &&
 				(proxyRequest.URL.Path == "/models" || proxyRequest.URL.Path == "/v1/models") {
@@ -10059,6 +10097,9 @@ func (s Server) accountForSessionProviderWithOptions(provider accounts.Provider,
 		if provider == accounts.ProviderCodex && codexOAuthRequiredPath(r.URL.Path) && account.AuthMode != accounts.AuthModeOAuth {
 			return accounts.Account{}, sessionID, userEmail, fmt.Errorf("requested account %q cannot be used for ChatGPT backend paths", forcedAccountID)
 		}
+		if metadata && r.Context().Value(piEligibilityKey{}) != nil {
+			return account, sessionID, userEmail, nil
+		}
 		s.logAccountMove(agentType, sessionID, model, previousAccountID, account.ID, provider, accountMoveForced, nil, false)
 		assignment, err := s.Sessions.Put(agentType, sessionID, account.ID, userEmail)
 		if err != nil {
@@ -11312,6 +11353,9 @@ func (s Server) accountList() []accounts.Account {
 
 func (s Server) accountListContext(ctx context.Context) []accounts.Account {
 	items, _ := s.accountListSnapshotContext(ctx)
+	if allowed, ok := ctx.Value(piEligibilityKey{}).(piEligibility); ok {
+		items = slices.DeleteFunc(items, func(a accounts.Account) bool { return !allowed.accepts(a) })
+	}
 	if mode := claudeCodeBackendMode(ctx); mode != "" {
 		filtered := make([]accounts.Account, 0, len(items))
 		for _, account := range items {
@@ -11373,6 +11417,9 @@ func (s Server) accountPolicyCandidatesForProvider(ctx context.Context, provider
 		return nil, err
 	}
 	candidates := filterAccountPoliciesForProvider(decorated, provider)
+	if allowed, ok := ctx.Value(piEligibilityKey{}).(piEligibility); ok {
+		candidates = slices.DeleteFunc(candidates, func(a accounts.AccountWithPolicy) bool { return !allowed.accepts(a.Account) })
+	}
 	mode := claudeCodeBackendMode(ctx)
 	if provider == accounts.ProviderCodex && ctx.Value(codexPlatformChatContextKey{}) == true {
 		mode = accounts.AuthModeAPIKey
@@ -13015,7 +13062,7 @@ func (t usageLimitRetryTransport) RoundTrip(req *http.Request) (*http.Response, 
 		// route already performs in the other direction. It is not an account
 		// problem, so it retries the same account without spending a failover
 		// slot. It still spends the request-wide retry budget.
-		if t.provider == accounts.ProviderCodex && !sealedStripped &&
+		if t.provider == accounts.ProviderCodex && req.Context().Value(piEligibilityKey{}) == nil && !sealedStripped &&
 			response.StatusCode == http.StatusBadRequest && a.replayable() {
 			stripped, retryReq, handled := t.retryWithoutSealedReasoning(req, attemptReq, response)
 			if handled {

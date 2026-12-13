@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"maps"
 	"strings"
 
 	"oddparts.dev/subrouter/internal/accounts"
@@ -66,6 +67,16 @@ func (r *AccountRef) invalidateReplacedAccountUsage(previous, current []accounts
 	r.usageStatusMu.Lock()
 	for _, account := range replaced {
 		delete(r.lastGoodUsage, account.ID+"\x00"+string(account.Provider))
+	}
+	if len(r.piHistory) > 0 {
+		history := maps.Clone(r.piHistory)
+		for _, account := range replaced {
+			maps.DeleteFunc(history, func(key piWindowKey, _ []piReading) bool {
+				return key.id == account.ID && key.provider == accountProviderOrCodex(account)
+			})
+		}
+		r.piHistory = history
+		r.invalidateUsageStatusCacheLocked()
 	}
 	r.usageStatusMu.Unlock()
 }

@@ -1,0 +1,74 @@
+# Native model routing for pi
+
+Use your existing pool bearer token and the server URL with `/api/v2`
+appended. The server advertises `api_v2: true` on `/_subrouter/health`.
+Check that first on an older server. Read `GET /api/v2/openapi.json` for
+the supported operations and `GET /api/v2/capabilities` for client interfaces.
+This release supports pool credentials. Broker and lease clients continue
+using their existing routes.
+
+## Choose a model
+
+Read `GET /api/v2/models` and select a row by ID or alias. Store the canonical
+ID. Append the row's `base_path` to the v2 base for the SDK. For direct HTTP
+use its `path` instead. Send the ID as `model` in the native request, set
+`stream` to true and send `X-Subrouter-Session` on each turn.
+
+| pi API | SDK base suffix | SDK appends |
+| --- | --- | --- |
+| openai-completions | /c/openai | /chat/completions |
+| openai-responses | /c/openai | /responses |
+| anthropic-messages | /c/anthropic | /v1/messages |
+
+For example, `k3` and `qwen4-max` use `POST /api/v2/c/openai/chat/completions`.
+Use the catalog's compatibility settings on each model. Set the system role
+when developer messages are unsupported. Qwen uses `enable_thinking`. Apply
+`settings.body` to native requests. Null limits mean unknown.
+
+Subrouter checks each credential's catalog, caches complete results for 30
+seconds and retries partial discovery after three seconds. A missing model
+can trigger an earlier refresh. Keep saved selections when `partial` is true.
+Recheck with `If-None-Match` using the previous ETag. Legacy provider and
+Claude Code paths keep their existing behaviour.
+
+## Read accounting
+
+Use pi-ai's `onResponse` hook for `X-Subrouter-Account-ID` and
+`X-Subrouter-Request-ID`. Capture the final `subrouter` object with
+`onProviderStreamEvent` before normalization. Chat sends it on the final
+empty-choices chunk before `[DONE]`. Messages and Responses carry it in
+the terminal event. A broken stream ends in an error. Treat an EOF without
+a terminal event as a failure.
+
+Account IDs are opaque eight-character strings. A local refusal can have
+no account and `no_charge`. An API credit estimate carries its unit and
+source. Subscription debits without an attributable price are `unknown`.
+Do not count unknown as zero or convert token counts to plan percentages.
+
+Read `GET /api/v2/usage` after discovery. It uses the cached catalog and
+usage sweep. A cold or expired catalog leaves model support unknown.
+Each account has one state, its pool, plan, models and measured windows.
+Recent history contains up to 60 observations per window from the last
+hour, retained with the credential-bound usage snapshot. Compare rates only
+within one reset period. Quota exhaustion leaves account state unchanged.
+
+Use `error.code` to distinguish `insufficient_quota` with Retry-After,
+`rate_limit_exceeded` for temporary throttling, `context_length_exceeded`
+for compaction, and `model_not_found` for an unknown model.
+
+## Acceptance
+
+Run the controlled tests from the checkout with Go 1.26.11.
+
+```sh
+go test ./internal/proxy -run '^(TestPi|TestV2)' -count=1
+```
+
+The live test requires a Loreland client environment that already supplies
+`SUBROUTER_TOKEN`. It sends small paid or quota-consuming requests to the
+fixed Loreland endpoint. The account-switch and interrupted-stream tests
+use controlled upstreams so they can force those conditions safely.
+
+```sh
+SUBROUTER_V2_LIVE_ACCEPTANCE=1 go test ./internal/proxy -run '^TestV2AcceptanceLiveLoreland$' -count=1
+```

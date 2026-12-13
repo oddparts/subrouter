@@ -24,15 +24,13 @@ if [ -e "${state_dir}" ] && [ ! -d "${state_dir}" ]; then
 fi
 mkdir -p "${state_dir}"
 chmod 0700 "${state_dir}"
-for profile in local team; do
-  profile_state="${state_dir}/${profile}"
-  [ ! -L "${profile_state}" ] || die "profile state directory must not be a symlink: ${profile_state}"
-  if [ -e "${profile_state}" ] && [ ! -d "${profile_state}" ]; then
-    die "profile state path is not a directory: ${profile_state}"
-  fi
-  mkdir -p "${profile_state}"
-  chmod 0700 "${profile_state}"
-done
+local_state="${state_dir}/local"
+[ ! -L "${local_state}" ] || die "local state directory must not be a symlink: ${local_state}"
+if [ -e "${local_state}" ] && [ ! -d "${local_state}" ]; then
+  die "local state path is not a directory: ${local_state}"
+fi
+mkdir -p "${local_state}"
+chmod 0700 "${local_state}"
 
 temporary_secret=""
 cleanup() {
@@ -68,4 +66,3 @@ generate_secret "${secret_dir}/account-import-token"
 
 echo "Docker control secrets are ready in ${secret_dir}."
 echo "Docker state directories are ready in ${state_dir}."
-echo "For team mode, copy an authenticated cloud.json to ${secret_dir}/team-cloud.json with mode 0600."

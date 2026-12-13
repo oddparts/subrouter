@@ -3,8 +3,6 @@ deploy/docker/secrets/
 deploy/docker/state/
 /subrouter
 bin/
-!npm/bin/
-!npm/bin/*.js
 *.test
 coverage.out
 .venv/

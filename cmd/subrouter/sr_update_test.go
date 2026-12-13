@@ -7,7 +7,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -19,59 +18,19 @@ import (
 	"time"
 )
 
-// The update tests never touch a real release, launchctl or systemctl: the
-// release server, daemon health and service controller are all fakes, and the
-// "binaries" are shell scripts that answer `version`.
-
 type updateFixture struct {
-	t          *testing.T
-	root       string
-	binary     string
-	server     *httptest.Server
-	u          *updater
-	out        *bytes.Buffer
-	controller *fakeUpdateController
-
-	mu         sync.Mutex
-	latest     string
-	corruptSum bool
-	broken     map[string]bool // versions whose daemon never becomes healthy
-	healthy    bool
-	running    string
-	restarts   int
-	upgrades   []string
-	// active is what the fake daemon's drain-status reports in flight.
-	active int
-	// busyAfterProbes, when set, makes every drain-status probe after that
-	// many report a request in flight.
-	busyAfterProbes int
-	probes          int
-}
-
-type fakeUpdateController struct{ f *updateFixture }
-
-func (c *fakeUpdateController) start() error     { return nil }
-func (c *fakeUpdateController) stop() error      { return nil }
-func (c *fakeUpdateController) installed() bool  { return true }
-func (c *fakeUpdateController) remove() error    { return nil }
-func (c *fakeUpdateController) describe() string { return "fake.service" }
-func (c *fakeUpdateController) restart() error {
-	c.f.restartFromDisk()
-	return nil
+	root           string
+	binary         string
+	u              *updater
+	out            *bytes.Buffer
+	mu             sync.Mutex
+	latest         string
+	corruptSum     bool
+	releaseVersion string
 }
 
 func fakeBinaryScript(version string) []byte {
-	return []byte(fmt.Sprintf("#!/bin/sh\nif [ \"$1\" = version ]; then echo \"subrouter %s (commit test, built now, go)\"; fi\nexit 0\n", version))
-}
-
-// restartFromDisk plays the daemon: it starts whatever binary is installed.
-func (f *updateFixture) restartFromDisk() {
-	version := f.u.binaryVersion(context.Background(), f.binary)
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.restarts++
-	f.running = version
-	f.healthy = !f.broken[version]
+	return []byte(fmt.Sprintf("#!/bin/sh\nif [ \"$1\" = version ]; then echo \"${0##*/} %s (commit test, built now, go)\"; fi\nexit 0\n", version))
 }
 
 // newUpdateFixture builds an isolated release server and binary install.
@@ -92,14 +51,10 @@ func newUpdateFixture(t *testing.T, installed string) *updateFixture {
 		}
 	}
 	f := &updateFixture{
-		t:       t,
-		root:    root,
-		binary:  binary,
-		out:     &bytes.Buffer{},
-		latest:  "v1.1.0",
-		broken:  map[string]bool{},
-		healthy: true,
-		running: installed,
+		root:   root,
+		binary: binary,
+		out:    &bytes.Buffer{},
+		latest: "v1.1.0",
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/releases/latest", func(w http.ResponseWriter, r *http.Request) {
@@ -116,7 +71,13 @@ func newUpdateFixture(t *testing.T, installed string) *updateFixture {
 			return
 		}
 		tag, name := parts[0], parts[1]
-		body := fakeBinaryScript(tag)
+		f.mu.Lock()
+		reported := f.releaseVersion
+		f.mu.Unlock()
+		if reported == "" {
+			reported = tag
+		}
+		body := fakeBinaryScript(reported)
 		switch name {
 		case "SHA256SUMS":
 			sum := sha256.Sum256(body)
@@ -133,79 +94,26 @@ func newUpdateFixture(t *testing.T, installed string) *updateFixture {
 			http.NotFound(w, r)
 		}
 	})
-	mux.HandleFunc("/_subrouter/health", func(w http.ResponseWriter, _ *http.Request) {
-		f.mu.Lock()
-		healthy, running := f.healthy, f.running
-		f.mu.Unlock()
-		if !healthy {
-			http.Error(w, "down", http.StatusServiceUnavailable)
-			return
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "version": running})
-	})
-	mux.HandleFunc("/_subrouter/drain-status", func(w http.ResponseWriter, _ *http.Request) {
-		f.mu.Lock()
-		f.probes++
-		active := f.active
-		if f.busyAfterProbes > 0 && f.probes > f.busyAfterProbes {
-			active = 1
-		}
-		f.mu.Unlock()
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "active_proxy_requests": active})
-	})
-	f.server = httptest.NewServer(mux)
-	t.Cleanup(f.server.Close)
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
 
-	home := filepath.Join(root, "home")
-	f.controller = &fakeUpdateController{f: f}
 	f.u = &updater{
 		goos:           "linux",
 		goarch:         "amd64",
-		home:           home,
 		executable:     func() (string, error) { return binary, nil },
 		lookPath:       func(string) (string, error) { return "", os.ErrNotExist },
 		environ:        func(string) string { return "" },
-		client:         f.server.Client(),
-		latestURL:      f.server.URL + "/releases/latest",
-		apiLatestURL:   f.server.URL + "/api/latest",
-		downloadBase:   func(tag string) string { return f.server.URL + "/download/" + tag },
-		healthBaseURL:  f.server.URL,
-		healthTimeout:  time.Second,
-		pollInterval:   20 * time.Millisecond,
+		client:         server.Client(),
+		latestURL:      server.URL + "/releases/latest",
+		apiLatestURL:   server.URL + "/api/latest",
+		downloadBase:   func(tag string) string { return server.URL + "/download/" + tag },
 		teamPlistGlob:  filepath.Join(root, "LaunchDaemons", "ai.manaflow.subrouter*.plist"),
 		linuxTeamUnits: []string{filepath.Join(root, "etc", "subrouter-autoupdate.timer")},
-		systemUnitPath: filepath.Join(root, "etc", "subrouter.service"),
-		controllerFor:  func(installKind) serviceController { return f.controller },
-		launchdProbe:   func(string) (launchAgentState, error) { return launchAgentLoaded, nil },
 		runBinary:      runBinaryOutput,
-		upgradeWorker: func(_ context.Context, socket string) error {
-			f.mu.Lock()
-			f.upgrades = append(f.upgrades, socket)
-			f.mu.Unlock()
-			f.restartFromDisk()
-			return nil
-		},
-		now:           time.Now,
-		out:           f.out,
-		in:            strings.NewReader(""),
-		programName:   "sr",
-		autoStampPath: filepath.Join(home, ".subrouter", "auto-update.json"),
-		autoLogPath:   filepath.Join(home, ".subrouter", "logs", "auto-update.log"),
-		idleSamples:   2,
-		idleInterval:  time.Millisecond,
-	}
-	return f
-}
-
-// withUserUnit installs a user systemd unit whose ExecStart runs the binary.
-func (f *updateFixture) withUserUnit() *updateFixture {
-	unit := userSystemdUnitPath(f.u.home, defaultSystemdServiceName)
-	if err := os.MkdirAll(filepath.Dir(unit), 0o755); err != nil {
-		f.t.Fatal(err)
-	}
-	body := "[Service]\nExecStart=" + systemdQuote(f.binary) + " serve --addr 127.0.0.1:31415\n"
-	if err := os.WriteFile(unit, []byte(body), 0o600); err != nil {
-		f.t.Fatal(err)
+		now:            time.Now,
+		out:            f.out,
+		in:             strings.NewReader(""),
+		programName:    "sr",
 	}
 	return f
 }
@@ -215,31 +123,28 @@ func (f *updateFixture) installedVersion() string {
 }
 
 func TestUpdateCheckOnlyReports(t *testing.T) {
-	f := newUpdateFixture(t, "v1.0.0").withUserUnit()
+	f := newUpdateFixture(t, "v1.0.0")
 	if err := f.u.runUpdateArgs(context.Background(), []string{"--check"}); err != nil {
 		t.Fatalf("update --check: %v\n%s", err, f.out)
 	}
 	out := f.out.String()
-	for _, want := range []string{"installed  v1.0.0", "running    v1.0.0", "available  v1.1.0", "update available"} {
+	for _, want := range []string{"installed  v1.0.0", "available  v1.1.0", "update available"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("--check output missing %q:\n%s", want, out)
 		}
 	}
-	if got := f.installedVersion(); got != "v1.0.0" || f.restarts != 0 {
-		t.Fatalf("--check changed the install: version=%s restarts=%d", got, f.restarts)
+	if got := f.installedVersion(); got != "v1.0.0" {
+		t.Fatalf("--check changed the install: version=%s", got)
 	}
 }
 
 func TestUpdateInstallsVerifiesAndKeepsBackup(t *testing.T) {
-	f := newUpdateFixture(t, "v1.0.0").withUserUnit()
+	f := newUpdateFixture(t, "v1.0.0")
 	if err := f.u.runUpdateArgs(context.Background(), []string{"--yes"}); err != nil {
 		t.Fatalf("update: %v\n%s", err, f.out)
 	}
 	if got := f.installedVersion(); got != "v1.1.0" {
 		t.Fatalf("installed version = %q, want v1.1.0", got)
-	}
-	if f.restarts != 1 || f.running != "v1.1.0" {
-		t.Fatalf("daemon restarts=%d running=%q", f.restarts, f.running)
 	}
 	backup := filepath.Join(filepath.Dir(f.binary), updateBackupDirName, "subrouter-v1.0.0")
 	if got := f.u.binaryVersion(context.Background(), backup); got != "v1.0.0" {
@@ -255,7 +160,7 @@ func TestUpdateInstallsVerifiesAndKeepsBackup(t *testing.T) {
 }
 
 func TestUpdateInstallsRequestedVersion(t *testing.T) {
-	f := newUpdateFixture(t, "v1.0.0").withUserUnit()
+	f := newUpdateFixture(t, "v1.0.0")
 	if err := f.u.runUpdateArgs(context.Background(), []string{"--version", "0.9.0", "--yes"}); err != nil {
 		t.Fatalf("update --version: %v\n%s", err, f.out)
 	}
@@ -264,48 +169,36 @@ func TestUpdateInstallsRequestedVersion(t *testing.T) {
 	}
 }
 
-func TestUpdateRestoresPreviousBinaryWhenHealthFails(t *testing.T) {
-	f := newUpdateFixture(t, "v1.0.0").withUserUnit()
-	f.broken["v1.1.0"] = true
+func TestUpdateRejectsAssetReportingDifferentVersion(t *testing.T) {
+	f := newUpdateFixture(t, "v1.0.0")
+	f.mu.Lock()
+	f.releaseVersion = "v1.5.0"
+	f.mu.Unlock()
 	err := f.u.runUpdateArgs(context.Background(), []string{"--yes"})
-	if err == nil || !strings.Contains(err.Error(), "restored") {
-		t.Fatalf("update of a broken release: err=%v\n%s", err, f.out)
+	if err == nil || !strings.Contains(err.Error(), "reports version v1.5.0") {
+		t.Fatalf("update accepted a differently versioned release: %v", err)
 	}
 	if got := f.installedVersion(); got != "v1.0.0" {
-		t.Fatalf("installed version after failed update = %q, want v1.0.0", got)
-	}
-	if f.restarts != 2 || !f.healthy || f.running != "v1.0.0" {
-		t.Fatalf("restore did not restart the previous binary: restarts=%d healthy=%v running=%q", f.restarts, f.healthy, f.running)
-	}
-}
-
-func TestUpdateRestoresWhenDaemonReportsOldVersion(t *testing.T) {
-	f := newUpdateFixture(t, "v1.0.0").withUserUnit()
-	// A restart that never picks up the new binary: health stays on v1.0.0.
-	f.u.controllerFor = func(installKind) serviceController { return &fakeController{present: true} }
-	err := f.u.runUpdateArgs(context.Background(), []string{"--yes"})
-	if err == nil || !strings.Contains(err.Error(), "did not report v1.1.0") {
-		t.Fatalf("update with a stale daemon: err=%v\n%s", err, f.out)
-	}
-	if got := f.installedVersion(); got != "v1.0.0" {
-		t.Fatalf("installed version = %q, want the restored v1.0.0", got)
+		t.Fatalf("installed version = %q, want v1.0.0", got)
 	}
 }
 
 func TestUpdateRejectsChecksumMismatch(t *testing.T) {
-	f := newUpdateFixture(t, "v1.0.0").withUserUnit()
+	f := newUpdateFixture(t, "v1.0.0")
+	f.mu.Lock()
 	f.corruptSum = true
+	f.mu.Unlock()
 	err := f.u.runUpdateArgs(context.Background(), []string{"--yes"})
 	if err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
 		t.Fatalf("update with a bad checksum: err=%v", err)
 	}
-	if got := f.installedVersion(); got != "v1.0.0" || f.restarts != 0 {
-		t.Fatalf("bad checksum changed the install: version=%s restarts=%d", got, f.restarts)
+	if got := f.installedVersion(); got != "v1.0.0" {
+		t.Fatalf("bad checksum changed the install: version=%s", got)
 	}
 }
 
 func TestUpdateRequiresYesWithoutTerminal(t *testing.T) {
-	f := newUpdateFixture(t, "v1.0.0").withUserUnit()
+	f := newUpdateFixture(t, "v1.0.0")
 	err := f.u.runUpdateArgs(context.Background(), nil)
 	if err == nil || !strings.Contains(err.Error(), "--yes") {
 		t.Fatalf("non-interactive update without --yes: err=%v", err)
@@ -316,93 +209,43 @@ func TestUpdateRequiresYesWithoutTerminal(t *testing.T) {
 }
 
 func TestUpdateAlreadyCurrentDoesNothing(t *testing.T) {
-	f := newUpdateFixture(t, "v1.1.0").withUserUnit()
+	f := newUpdateFixture(t, "v1.1.0")
 	if err := f.u.runUpdateArgs(context.Background(), []string{"--yes"}); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(f.out.String(), "already at v1.1.0") || f.restarts != 0 {
-		t.Fatalf("current install was touched: restarts=%d\n%s", f.restarts, f.out)
+	if !strings.Contains(f.out.String(), "already at v1.1.0") {
+		t.Fatalf("current version was not reported:\n%s", f.out)
 	}
 }
 
-func TestUpdatePlainBinaryWithoutService(t *testing.T) {
+func TestUpdateUsesInvokedBinaryWithLegacyServiceInstalled(t *testing.T) {
 	f := newUpdateFixture(t, "v1.0.0")
-	if err := f.u.runUpdateArgs(context.Background(), []string{"--yes"}); err != nil {
-		t.Fatalf("update: %v\n%s", err, f.out)
+	daemon := filepath.Join(f.root, "legacy-subrouter")
+	if err := os.WriteFile(daemon, fakeBinaryScript("v1.0.0"), 0o755); err != nil {
+		t.Fatal(err)
 	}
-	if got := f.installedVersion(); got != "v1.1.0" || f.restarts != 0 {
-		t.Fatalf("plain binary update: version=%s restarts=%d", got, f.restarts)
+	unit := filepath.Join(f.root, "home", ".config", "systemd", "user", "subrouter.service")
+	if err := os.MkdirAll(filepath.Dir(unit), 0o755); err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(f.out.String(), string(installKindBinary)) {
-		t.Fatalf("output does not name the install kind:\n%s", f.out)
+	unitBody := fmt.Sprintf("[Service]\nExecStart=%q serve\n", daemon)
+	if err := os.WriteFile(unit, []byte(unitBody), 0o644); err != nil {
+		t.Fatal(err)
 	}
-}
 
-// TestUpdateSupervisedLaunchAgentUsesControlSocket verifies worker handoff via the supervisor socket.
-func TestUpdateSupervisedLaunchAgentUsesControlSocket(t *testing.T) {
-	f := newUpdateFixture(t, "v1.0.0")
-	f.u.goos = "darwin"
-	f.u.goarch = "arm64"
-	plist := launchAgentPath(f.u.home, defaultDaemonLabel)
-	if err := os.MkdirAll(filepath.Dir(plist), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	body := `<?xml version="1.0" encoding="UTF-8"?>
-<plist version="1.0"><dict>
-<key>Label</key><string>ai.manaflow.subrouter</string>
-<key>ProgramArguments</key><array>
-<string>/Users/me/bin/subrouter-supervisor</string><string>supervise</string>
-<string>--control-socket</string><string>/Users/me/.subrouter/supervisor.sock</string>
-<string>--worker-bin</string><string>` + f.binary + `</string><string>--</string>
-</array></dict></plist>`
-	if err := os.WriteFile(plist, []byte(body), 0o644); err != nil {
-		t.Fatal(err)
-	}
 	if err := f.u.runUpdateArgs(context.Background(), []string{"--yes"}); err != nil {
 		t.Fatalf("update: %v\n%s", err, f.out)
-	}
-	if len(f.upgrades) != 1 || f.upgrades[0] != "/Users/me/.subrouter/supervisor.sock" {
-		t.Fatalf("supervisor upgrade calls = %v", f.upgrades)
 	}
 	if got := f.installedVersion(); got != "v1.1.0" {
-		t.Fatalf("worker version = %q", got)
+		t.Errorf("invoked binary reports %q, want v1.1.0", got)
 	}
-}
-
-// TestUpdateSkipsInactiveLaunchAgentService verifies binary-only updates for inactive agents.
-func TestUpdateSkipsInactiveLaunchAgentService(t *testing.T) {
-	for _, state := range []launchAgentState{launchAgentDisabledState, launchAgentNotLoaded} {
-		t.Run(fmt.Sprint(state), func(t *testing.T) {
-			f := newUpdateFixture(t, "v1.0.0")
-			f.u.goos = "darwin"
-			f.u.goarch = "arm64"
-			f.u.launchdProbe = func(string) (launchAgentState, error) { return state, nil }
-			plist := launchAgentPath(f.u.home, defaultDaemonLabel)
-			if err := os.MkdirAll(filepath.Dir(plist), 0o755); err != nil {
-				t.Fatal(err)
-			}
-			body := `<?xml version="1.0"?><plist version="1.0"><dict>
-<key>Label</key><string>ai.manaflow.subrouter</string>
-<key>ProgramArguments</key><array><string>` + f.binary + `</string><string>serve</string></array>
-</dict></plist>`
-			if err := os.WriteFile(plist, []byte(body), 0o644); err != nil {
-				t.Fatal(err)
-			}
-			if err := f.u.runUpdateArgs(context.Background(), []string{"--yes"}); err != nil {
-				t.Fatalf("update: %v\n%s", err, f.out)
-			}
-			if got := f.installedVersion(); got != "v1.1.0" {
-				t.Fatalf("installed version = %q, want v1.1.0", got)
-			}
-			if f.restarts != 0 {
-				t.Fatalf("inactive LaunchAgent was restarted %d times", f.restarts)
-			}
-		})
+	if got := f.u.binaryVersion(context.Background(), daemon); got != "v1.0.0" {
+		t.Errorf("service binary reports %q, want v1.0.0", got)
 	}
 }
 
 func TestUpdateDefersWhileAnotherUpdateHoldsTheLease(t *testing.T) {
-	f := newUpdateFixture(t, "v1.0.0").withUserUnit()
+	f := newUpdateFixture(t, "v1.0.0")
 	dir := backupDir(f.binary)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
@@ -498,15 +341,15 @@ func TestUpdateRefusesPackageManagerWrappers(t *testing.T) {
 }
 
 func TestRollbackRestoresNewestBackupAndRollsForward(t *testing.T) {
-	f := newUpdateFixture(t, "v1.0.0").withUserUnit()
+	f := newUpdateFixture(t, "v1.0.0")
 	if err := f.u.runUpdateArgs(context.Background(), []string{"--yes"}); err != nil {
 		t.Fatalf("update: %v\n%s", err, f.out)
 	}
 	if err := f.u.runRollbackArgs(context.Background(), []string{"--yes"}); err != nil {
 		t.Fatalf("rollback: %v\n%s", err, f.out)
 	}
-	if got := f.installedVersion(); got != "v1.0.0" || f.running != "v1.0.0" {
-		t.Fatalf("after rollback installed=%s running=%s", got, f.running)
+	if got := f.installedVersion(); got != "v1.0.0" {
+		t.Fatalf("after rollback installed=%s", got)
 	}
 	// The binary rolled back from is kept, so rollback --to can go forward.
 	if err := f.u.runRollbackArgs(context.Background(), []string{"--to", "v1.1.0", "--yes"}); err != nil {
@@ -524,22 +367,25 @@ func TestRollbackRestoresNewestBackupAndRollsForward(t *testing.T) {
 	}
 }
 
-func TestRollbackRestoresWhenBackupFailsHealth(t *testing.T) {
-	f := newUpdateFixture(t, "v1.0.0").withUserUnit()
+func TestRollbackRejectsAnUnrunnableBackup(t *testing.T) {
+	f := newUpdateFixture(t, "v1.0.0")
 	if err := f.u.runUpdateArgs(context.Background(), []string{"--yes"}); err != nil {
-		t.Fatalf("update: %v\n%s", err, f.out)
+		t.Fatal(err)
 	}
-	f.broken["v1.0.0"] = true
-	if err := f.u.runRollbackArgs(context.Background(), []string{"--yes"}); err == nil {
-		t.Fatal("rollback to an unhealthy backup succeeded")
+	backup := filepath.Join(backupDir(f.binary), "subrouter-v1.0.0")
+	if err := os.WriteFile(backup, []byte("invalid executable"), 0o755); err != nil {
+		t.Fatal(err)
 	}
-	if got := f.installedVersion(); got != "v1.1.0" || !f.healthy {
-		t.Fatalf("failed rollback left installed=%s healthy=%v", got, f.healthy)
+	if err := f.u.runRollbackArgs(context.Background(), []string{"--yes"}); err == nil || !strings.Contains(err.Error(), "does not run") {
+		t.Fatalf("rollback with a corrupt backup: %v", err)
+	}
+	if got := f.installedVersion(); got != "v1.1.0" {
+		t.Fatalf("installed version after failed rollback = %q, want v1.1.0", got)
 	}
 }
 
 func TestRollbackWithoutBackupsExplains(t *testing.T) {
-	f := newUpdateFixture(t, "v1.0.0").withUserUnit()
+	f := newUpdateFixture(t, "v1.0.0")
 	err := f.u.runRollbackArgs(context.Background(), []string{"--yes"})
 	if err == nil || !strings.Contains(err.Error(), "no backup") {
 		t.Fatalf("rollback with nothing kept: err=%v", err)
@@ -547,9 +393,11 @@ func TestRollbackWithoutBackupsExplains(t *testing.T) {
 }
 
 func TestUpdateKeepsOnlyThreeBackups(t *testing.T) {
-	f := newUpdateFixture(t, "v1.0.0").withUserUnit()
+	f := newUpdateFixture(t, "v1.0.0")
 	for i, tag := range []string{"v1.1.0", "v1.2.0", "v1.3.0", "v1.4.0"} {
+		f.mu.Lock()
 		f.latest = tag
+		f.mu.Unlock()
 		// Distinct modification times order the backups.
 		f.u.now = func() time.Time { return time.Now().Add(time.Duration(i) * time.Minute) }
 		if err := f.u.runUpdateArgs(context.Background(), []string{"--yes"}); err != nil {
@@ -562,19 +410,6 @@ func TestUpdateKeepsOnlyThreeBackups(t *testing.T) {
 	}
 	if backups[0].version != "v1.3.0" || backups[2].version != "v1.1.0" {
 		t.Fatalf("kept the wrong backups: %+v", backups)
-	}
-}
-
-func TestSystemdExecStartBinary(t *testing.T) {
-	for unit, want := range map[string]string{
-		"[Service]\nExecStart=/usr/local/bin/subrouter serve --addr x\n":     `/usr/local/bin/subrouter`,
-		"ExecStart=" + systemdQuote(`/home/a b/100%/subrouter`) + " serve\n": `/home/a b/100%/subrouter`,
-		"ExecStartPre=/bin/true\nExecStart=-/opt/subrouter serve\n":          `/opt/subrouter`,
-		"[Unit]\nDescription=none\n":                                         ``,
-	} {
-		if got := systemdExecStartBinary(unit); got != want {
-			t.Fatalf("systemdExecStartBinary(%q) = %q, want %q", unit, got, want)
-		}
 	}
 }
 
@@ -660,7 +495,7 @@ func TestSameVersionIgnoresBuildMetadata(t *testing.T) {
 // release; `update` without --version must not offer or perform a downgrade.
 func TestUpdateRefusesToDowngradeAPseudoVersionBuild(t *testing.T) {
 	const pseudo = "v1.1.1-0.20260927095747-b5bd50354af3"
-	f := newUpdateFixture(t, pseudo).withUserUnit()
+	f := newUpdateFixture(t, pseudo)
 	if err := f.u.runUpdateArgs(context.Background(), []string{"--check"}); err != nil {
 		t.Fatalf("update --check: %v\n%s", err, f.out)
 	}
@@ -674,8 +509,8 @@ func TestUpdateRefusesToDowngradeAPseudoVersionBuild(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "newer than the latest release v1.1.0") || !strings.Contains(err.Error(), "--version v1.1.0") {
 		t.Fatalf("update err = %v, want a refusal naming --version\n%s", err, f.out)
 	}
-	if got := f.installedVersion(); got != pseudo || f.restarts != 0 {
-		t.Fatalf("refused update changed the install: version=%s restarts=%d", got, f.restarts)
+	if got := f.installedVersion(); got != pseudo {
+		t.Fatalf("refused update changed the install: version=%s", got)
 	}
 
 	// Asking for the release by name is an intentional downgrade.
@@ -689,7 +524,7 @@ func TestUpdateRefusesToDowngradeAPseudoVersionBuild(t *testing.T) {
 
 // A pseudo-version built before the latest release is older and updates.
 func TestUpdateUpgradesAnOlderPseudoVersionBuild(t *testing.T) {
-	f := newUpdateFixture(t, "v1.0.1-0.20260101000000-abcdefabcdef").withUserUnit()
+	f := newUpdateFixture(t, "v1.0.1-0.20260101000000-abcdefabcdef")
 	if err := f.u.runUpdateArgs(context.Background(), []string{"--check"}); err != nil {
 		t.Fatalf("update --check: %v\n%s", err, f.out)
 	}
@@ -707,7 +542,7 @@ func TestUpdateUpgradesAnOlderPseudoVersionBuild(t *testing.T) {
 // A plain `go build` reports "devel", which cannot be ordered against a
 // release, so update names the latest release and leaves the build alone.
 func TestUpdateLeavesADevelopmentBuild(t *testing.T) {
-	f := newUpdateFixture(t, "devel").withUserUnit()
+	f := newUpdateFixture(t, "devel")
 	if err := f.u.runUpdateArgs(context.Background(), []string{"--check"}); err != nil {
 		t.Fatalf("update --check: %v\n%s", err, f.out)
 	}

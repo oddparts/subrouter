@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -34,11 +35,13 @@ func TestExplicitServerTargetPrecedence(t *testing.T) {
 
 // SUBROUTER_SERVER must be an explicit one-command target for sr account
 // commands exactly like SUBROUTER_CODEX_SERVER, even when this machine
-// normally uses the team vault. Before, run() only looked at the Codex name
+// has a retired team configuration. Before, run() only looked at the Codex name
 // while selectedRemoteServer preferred SUBROUTER_SERVER.
-func TestSRCommandHonorsProviderNeutralServerEnvOverTeamVault(t *testing.T) {
+func TestSRCommandHonorsExplicitNamedServerWithRetiredTeamConfig(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-	saveReadyCloudConfig(t)
+	legacy := filepath.Join(t.TempDir(), "cloud.json")
+	t.Setenv("SUBROUTER_CLOUD_CONFIG", legacy)
+	saveLegacyRoutingFixture(t, legacy, `{"credentialSource":"team"}`)
 	var hits atomic.Int32
 	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		hits.Add(1)

@@ -1,7 +1,6 @@
 package proxy
 
 import (
-	"context"
 	"log/slog"
 	"math/rand/v2"
 	"net/http"
@@ -10,37 +9,6 @@ import (
 	"sync"
 	"time"
 )
-
-type codexCapacityPersistAfterFallbackKey struct{}
-
-func withCodexCapacityPersistAfterFallback(ctx context.Context) context.Context {
-	return context.WithValue(ctx, codexCapacityPersistAfterFallbackKey{}, true)
-}
-
-func codexCapacityPersistAfterFallback(ctx context.Context) bool {
-	if ctx == nil {
-		return false
-	}
-	value, _ := ctx.Value(codexCapacityPersistAfterFallbackKey{}).(bool)
-	return value
-}
-
-func (s *Server) codexFallbackRetryRequest(req *http.Request, attempt *upstreamAttempt, response *http.Response) (*http.Request, bool) {
-	if s == nil || req == nil || attempt == nil || codexCapacityPersistAfterFallback(req.Context()) ||
-		req.Context().Err() != nil || attempt.capacityPolicy == nil || !attempt.capacityPolicy.persist {
-		return nil, false
-	}
-	failed, _, _ := codexOverloadFailure(response)
-	if !failed {
-		return nil, false
-	}
-	account := attempt.current()
-	next, err := attempt.replay(req, &account)
-	if err != nil {
-		return nil, false
-	}
-	return next.WithContext(withCodexCapacityPersistAfterFallback(req.Context())), true
-}
 
 // Capacity retry policy.
 //
@@ -61,12 +29,8 @@ func (s *Server) codexFallbackRetryRequest(req *http.Request, attempt *upstreamA
 //     CodexOverloadFailoverConfig.StayInterval, the ramp capped at it), for
 //     up to 4m of wall-clock time from the first attempt (StayMaxWait;
 //     unbounded with SUBROUTER_CODEX_CAPACITY_RETRY_MAX_WAIT=0), inside Codex
-//     CLI's 5-minute stream idle timeout. With an egress or Azure fallback
-//     configured the operator default is capped at ~10s so the fallback takes
-//     over sooner. Pool-wide shedding does not shorten this ladder: its
-//     steady gaps are already slow. The account is not marked, so its sticky
-//     sessions keep it. Then the failure goes back to the client (or on to
-//     the egress and Azure fallbacks when configured).
+//     CLI's 5-minute stream idle timeout. Pool-wide shedding leaves the steady
+//     gaps intact, and sticky sessions keep their account.
 //   - failover (opt-in): one same-account retry after a 250-750ms jittered
 //     gap, then the overload failover to other accounts (100-400ms gaps),
 //     all inside a ~10s budget (~3s while shedding). Failed accounts are
@@ -79,7 +43,7 @@ func (s *Server) codexFallbackRetryRequest(req *http.Request, attempt *upstreamA
 //     first attempt) expires. With the failover off it is a preset of the
 //     same-account ladder (steady 1s gaps, capped at the longer of the
 //     persist budget and the operator's wait, an unbounded operator wait
-//     kept, not shortened by a configured fallback). With the failover on, after
+//     kept). With the failover on, after
 //     the failover ladder, 0.5-2s jittered gaps across accounts. Enabled for
 //     every request by SUBROUTER_CODEX_CAPACITY_RETRY=persist, or per request
 //     by the X-Subrouter-Capacity-Retry: persist header. The headers are a
@@ -102,13 +66,8 @@ const (
 	CodexCapacityRetryBudgetHeader = "X-Subrouter-Capacity-Retry-Budget"
 
 	// codexCapacityDefaultRetryBudget bounds the failover ladder.
-	codexCapacityDefaultRetryBudget = 10 * time.Second
-	// codexCapacityFallbackStayRetryBudget caps the same-account ladder
-	// (codexCapacityDefaultStayMaxWait) when a regional
-	// egress or Azure fallback is configured: the operator set those up to
-	// take over from a shedding pool, so they get their turn sooner.
-	codexCapacityFallbackStayRetryBudget = 10 * time.Second
-	codexCapacityDefaultPersistBudget    = 2 * time.Minute
+	codexCapacityDefaultRetryBudget   = 10 * time.Second
+	codexCapacityDefaultPersistBudget = 2 * time.Minute
 	// codexCapacityMaxPersistBudget caps a caller-chosen budget: a request
 	// holding an upstream slot for longer than this is not a retry any more.
 	codexCapacityMaxPersistBudget = 10 * time.Minute
@@ -170,42 +129,17 @@ type codexCapacityRetryPolicy struct {
 	retry overloadRetryOverride
 }
 
-// stayPolicy is the request's same-account ladder while the failover is off:
-// the operator's StayInterval/StayMaxWait, or the persist preset (1s gaps),
-// with the client's X-Subrouter-Retry override on top. Persist only makes
-// the gaps faster: its cap is the longer of the persist budget and the
-// operator's wait, and an operator's unbounded wait stays unbounded. An
-// explicit wait (persist, or a requested max-wait) is not shortened by a
-// configured fallback.
-func (c *CodexOverloadFailoverConfig) postFallbackRetryBudget(policy codexCapacityRetryPolicy, stay overloadRetryPolicy) (time.Duration, bool) {
-	if policy.retry.maxWaitSet {
-		return stay.maxWait, stay.unbounded
-	}
-	if c != nil && c.StayUnbounded {
-		return 0, true
-	}
-	budget := policy.persistBudget
-	if c == nil || c.CapacityRetryBudget <= 0 {
-		budget = max(budget, codexCapacityDefaultStayMaxWait)
-	}
-	if c != nil && c.StayMaxWait > budget {
-		budget = c.StayMaxWait
-	}
-	return budget, false
-}
-
-func (c *CodexOverloadFailoverConfig) stayPolicy(policy codexCapacityRetryPolicy) (overloadRetryPolicy, bool) {
+// The persist preset keeps longer operator waits before applying client overrides.
+func (c *CodexOverloadFailoverConfig) stayPolicy(policy codexCapacityRetryPolicy) overloadRetryPolicy {
 	var stay overloadRetryPolicy
 	if c != nil {
 		stay = overloadRetryPolicy{interval: c.StayInterval, maxWait: c.StayMaxWait, unbounded: c.StayUnbounded}
 	}
-	explicit := false
 	if policy.persist {
 		stay.interval = codexCapacityPersistStayInterval
 		stay.maxWait = max(policy.persistBudget, stay.maxWaitOr(codexCapacityDefaultStayMaxWait))
-		explicit = true
 	}
-	return policy.retry.apply(stay), explicit || policy.retry.maxWaitSet
+	return policy.retry.apply(stay)
 }
 
 // codexCapacityRetryPolicyFor resolves the request's policy: when the

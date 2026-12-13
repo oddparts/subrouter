@@ -15,6 +15,42 @@ type serverIPLookup func(context.Context, string) ([]net.IPAddr, error)
 
 const secureTenantTransportRequirement = "tenant-scoped server URL must use HTTPS, loopback HTTP, or verified Tailscale HTTP"
 
+func codexBaseURLForServer(server srServerConfig) (string, error) {
+	if isRetiredServerName(server.Name) {
+		return "", errRetiredTeamRouting
+	}
+	root, err := serverProxyRootURL(server)
+	if err != nil {
+		return "", err
+	}
+	return root + "/v1", nil
+}
+
+// serverProxyRootURL is the data-plane root for a server entry: the bare URL,
+// or the tenant-scoped /t/<key> root when the entry carries a tenant key.
+func serverProxyRootURL(server srServerConfig) (string, error) {
+	root := canonicalServerProxyRootURL(server)
+	return secureTenantServerURL(context.Background(), root, server)
+}
+
+func canonicalServerProxyRootURL(server srServerConfig) string {
+	root := codexProxyRootURL(server.URL)
+	if key := strings.TrimSpace(server.TenantKey); key != "" {
+		root += "/t/" + key
+	}
+	return root
+}
+
+func codexProxyRootURL(baseURL string) string {
+	root := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	for _, suffix := range []string{"/v1", "/backend-api"} {
+		if strings.HasSuffix(root, suffix) {
+			return strings.TrimRight(strings.TrimSuffix(root, suffix), "/")
+		}
+	}
+	return root
+}
+
 func secureTenantProxyURL(ctx context.Context, rawURL, tenantKey string) (string, error) {
 	server := srServerConfig{URL: rawURL, TenantKey: tenantKey}
 	return secureTenantServerURL(ctx, rawURL, server)

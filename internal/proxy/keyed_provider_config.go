@@ -100,9 +100,7 @@ func ConfigureOpenAICompatibleProviders(declared []OpenAICompatibleProvider) err
 			// The declared base may or may not end in /v1, and an
 			// OpenAI-compatible client sends /v1/... either way.
 			CollapseVersionSegment: true,
-			LeaseAPI:               "openai-completions",
-			LeasePath:              "/" + name + "/chat/completions",
-			LeaseEnv:               leaseEnvOpenAI,
+			API:                    "openai-completions",
 			Upstream:               func(Server, accounts.AuthMode) *url.URL { return base },
 		})
 	}

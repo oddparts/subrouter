@@ -92,30 +92,41 @@ func TestClaudeCodeRecoverySharesOnePhysicalBudget(t *testing.T) {
 	}
 }
 
-func TestClaudeCodeLeasedChatUsesRegisteredProtocolPath(t *testing.T) {
-	for _, provider := range []accounts.Provider{accounts.ProviderDeepSeek, accounts.ProviderQwenToken} {
-		t.Run(string(provider), func(t *testing.T) {
+func TestClaudeCodeChatUsesRegisteredProtocolPath(t *testing.T) {
+	for _, tc := range []struct {
+		provider accounts.Provider
+		path     string
+		stream   string
+	}{
+		{accounts.ProviderDeepSeek, "/deepseek/v1/chat/completions", `data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}` + "\n\ndata: [DONE]\n\n"},
+		{accounts.ProviderQwenToken, "/qwen-anthropic/v1/messages", `data: {"type":"message_start","message":{"usage":{}}}` + "\n\n" +
+			`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"ok"}}` + "\n\n" +
+			`data: {"type":"content_block_stop","index":0}` + "\n\n" +
+			`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}` + "\n\n" +
+			`data: {"type":"message_stop"}` + "\n\n"},
+	} {
+		t.Run(string(tc.provider), func(t *testing.T) {
 			var gotPath string
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Method == "GET" {
+				if r.Method == http.MethodGet {
 					jsonHandler(`{"data":[{"id":"shared-1"}]}`)(w, r)
 					return
 				}
 				gotPath = r.URL.Path
 				w.Header().Set("Content-Type", "text/event-stream")
-				_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+				_, _ = io.WriteString(w, tc.stream)
 			}))
 			defer upstream.Close()
-			leases := newSessionLeaseStore()
-			lease, err := leases.put(sessionLease{ScopeKey: "scope", Provider: provider, AuthMode: accounts.AuthModeAPIKey, AccountID: "key", Model: "shared-1", Agent: string(provider), SessionKey: "bound"})
-			if err != nil {
-				t.Fatal(err)
+			s := Server{
+				DeepSeekUpstream:      mustParseURL(t, upstream.URL+"/deepseek"),
+				QwenTokenUpstream:     mustParseURL(t, upstream.URL+"/qwen-token"),
+				QwenAnthropicUpstream: mustParseURL(t, upstream.URL+"/qwen-anthropic"),
+				Accounts:              []accounts.Account{{ID: "key", Provider: tc.provider, AuthMode: accounts.AuthModeAPIKey, Token: "fake-key"}},
+				Sessions:              newSessionStore(t),
 			}
-			s := Server{RequireSessionLease: true, sessionLeases: leases, DeepSeekUpstream: mustParseURL(t, upstream.URL+"/deepseek"), QwenTokenUpstream: mustParseURL(t, upstream.URL+"/qwen-token"), QwenAnthropicUpstream: mustParseURL(t, upstream.URL+"/qwen-anthropic"), Accounts: []accounts.Account{{ID: "key", Provider: provider, AuthMode: accounts.AuthModeAPIKey, Token: "fake-key"}}, Sessions: newSessionStore(t)}
-			h := s.Handler()
 			t.Cleanup(claudeCodeBackground.Wait)
-			rec := ccPost(t, h, `{"model":"claude-sr.`+string(provider)+`.shared-1","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, map[string]string{"X-Subrouter-Lease": lease.Token})
-			if rec.Code != 200 || !strings.HasSuffix(gotPath, "/chat/completions") || strings.Contains(gotPath, "/v1/") {
+			rec := ccPost(t, s.Handler(), `{"model":"claude-sr.`+string(tc.provider)+`.shared-1","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, nil)
+			if rec.Code != http.StatusOK || gotPath != tc.path || !strings.Contains(rec.Body.String(), `"text":"ok"`) {
 				t.Fatalf("status=%d path=%s body=%s", rec.Code, gotPath, rec.Body.String())
 			}
 		})

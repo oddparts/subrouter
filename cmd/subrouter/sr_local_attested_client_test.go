@@ -353,7 +353,7 @@ func TestReadyLocalServingServerDoesNotLoadOrSendAdminToken(t *testing.T) {
 	}
 
 	runner := srRunner{store: store, client: server.Client(), out: io.Discard, errOut: io.Discard}
-	local, err := runner.readyLocalServingServer(t.Context(), func() error { return nil })
+	local, err := runner.readyLocalServingServer(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}

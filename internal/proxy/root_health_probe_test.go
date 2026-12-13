@@ -91,8 +91,7 @@ func TestRootHealthProbesAnswerLocally(t *testing.T) {
 }
 
 // TestRootHealthProbesStayBehindProxyAuth keeps the probe answer behind the
-// local proxy token and out of session-lease-only mode: a reorder of the
-// checks in proxyHandler must not turn these paths into an open endpoint.
+// local proxy token, as it does for inference.
 func TestRootHealthProbesStayBehindProxyAuth(t *testing.T) {
 	store, err := session.NewStore(filepath.Join(t.TempDir(), "sessions.json"))
 	if err != nil {
@@ -103,7 +102,6 @@ func TestRootHealthProbesStayBehindProxyAuth(t *testing.T) {
 		server Server
 	}{
 		{"local proxy token", Server{Sessions: store, LocalProxyToken: "proxy-secret", MaxBodyBytes: 1 << 20}},
-		{"session lease required", Server{Sessions: store, RequireSessionLease: true, MaxBodyBytes: 1 << 20}},
 	} {
 		subrouter := httptest.NewServer(tc.server.Handler())
 		response, err := http.Get(subrouter.URL + "/healthz")

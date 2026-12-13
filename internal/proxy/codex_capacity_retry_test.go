@@ -42,10 +42,10 @@ func codexCapacityPool(t *testing.T, fail func(token string, index int) bool) (*
 		seen = append(seen, codexCapacityAttempt{token: token, marker: marker, at: time.Now(), header: r.Header.Clone()})
 		mu.Unlock()
 		if fail(token, index) {
-			codexEgressWriteOverloaded(w)
+			writeCodexOverloaded(w)
 			return
 		}
-		codexEgressWriteCompleted(w, token)
+		writeCodexCompleted(w, token)
 	}))
 	t.Cleanup(server.Close)
 	poolURL, _ := url.Parse(server.URL)

@@ -13,7 +13,6 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"oddparts.dev/subrouter/internal/broker"
 	"oddparts.dev/subrouter/internal/proxy"
 )
 
@@ -124,16 +123,15 @@ func (r srRunner) upstreamErrors(ctx context.Context, args []string) error {
 	return nil
 }
 
-// errorsServer picks the server the way sr status does, and never starts a
-// local daemon only to read an empty error log.
+// errorsServer uses the same selected server as status.
 func (r srRunner) errorsServer(ctx context.Context) (srServerConfig, error) {
-	config, err := cloudModeConfig()
+	config, err := loadRoutingConfig()
 	if err != nil {
 		return srServerConfig{}, err
 	}
 	unavailable := fmt.Errorf("sr errors reads a subrouter server; this machine routes through %s", config.EffectiveCredentialSource())
 	switch config.EffectiveCredentialSource() {
-	case broker.CredentialSourceLegacy:
+	case credentialSourceNamedServer:
 		if explicitLocalStateAuthority() {
 			return srServerConfig{}, unavailable
 		}
@@ -141,11 +139,11 @@ func (r srRunner) errorsServer(ctx context.Context) (srServerConfig, error) {
 			return server, err
 		}
 		if r.useServingAPI {
-			return r.readyLocalServingServer(ctx, defaultDaemonStarter())
+			return r.readyLocalServingServer(ctx)
 		}
-	case broker.CredentialSourceLocal:
+	case credentialSourceLocal:
 		if !explicitLocalStateAuthority() && r.useServingAPI {
-			return r.readyLocalServingServer(ctx, defaultDaemonStarter())
+			return r.readyLocalServingServer(ctx)
 		}
 	}
 	return srServerConfig{}, unavailable

@@ -14,6 +14,13 @@ import (
 // Release downloads can use a different host from the module source.
 var defaultReleaseRepository = "https://github.com/oddparts/subrouter"
 
+func envOrDefault(key string, fallback string) string {
+	if value := os.Getenv(key); value != "" {
+		return value
+	}
+	return fallback
+}
+
 func releaseReadCredential(home, repository string) (string, string) {
 	origin := envOrDefault("SUBROUTER_RELEASE_AUTH_ORIGIN", repository)
 	if configured, ok := os.LookupEnv("SUBROUTER_RELEASE_TOKEN_FILE"); ok {

@@ -194,7 +194,7 @@ func TestCodexOverloadSwitchCountsCapacityFailover(t *testing.T) {
 	}
 	proxy := httptest.NewServer(server.Handler())
 	defer proxy.Close()
-	status, body := codexEgressPost(t, proxy.URL, "session-a")
+	status, body := postCodexResponses(t, proxy.URL, "session-a")
 	if status != http.StatusOK || !strings.Contains(body, "served-from-oauth-token-1") {
 		t.Fatalf("status=%d body=%s seen=%v", status, body, seen())
 	}

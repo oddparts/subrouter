@@ -14,7 +14,7 @@ import (
 // A pre-send account change rebuilds the body through GetBody. The upload
 // gate must follow the physical body, not keep a permit on the discarded one.
 func TestUploadGateReleasesAfterPreSendAccountRetarget(t *testing.T) {
-	server := upstreamStackTestServer(t, &url.URL{Scheme: "https", Host: "pool.invalid"}, nil, 2)
+	server := upstreamStackTestServer(t, &url.URL{Scheme: "https", Host: "pool.invalid"}, 2)
 	server.SchedulerRef.MarkAccountUnavailableUntil(accounts.ProviderCodex, "codex-account-0", time.Now().Add(time.Hour))
 	body := strings.Repeat("x", replayablePostLimiterMinBytes)
 	request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://pool.invalid/responses", strings.NewReader(body))

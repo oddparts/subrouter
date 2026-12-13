@@ -5,6 +5,8 @@ import (
 	"encoding/base64"
 	"errors"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -17,11 +19,13 @@ func testIdentityToken(subject, email string) string {
 	return "header." + body + ".signature"
 }
 
-func TestManagedStoreKeepsMultipleAccountsOutsideCLIKeychain(t *testing.T) {
+func TestManagedStoreListsMultipleAccountsWithRetiredInventoryMarker(t *testing.T) {
 	now := time.Now().UTC()
-	store := &Store{ManagedDir: t.TempDir(), readCredential: func(context.Context, time.Time) (CredentialInfo, bool, error) {
-		return CredentialInfo{AccessToken: "direct", RefreshToken: "direct-refresh", ExpiresAt: now.Add(time.Hour)}, true, nil
-	}}
+	store := &Store{ManagedDir: t.TempDir()}
+	marker := filepath.Join(store.ManagedDir, ".managed-inventory")
+	if err := os.Mkdir(marker, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	for _, entry := range []struct{ label, access, refresh string }{
 		{"Work", "work-access", "work-refresh"},
 		{"Personal", "personal-access", "personal-refresh"},
@@ -30,22 +34,25 @@ func TestManagedStoreKeepsMultipleAccountsOutsideCLIKeychain(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	managed, err := store.ForServing().ListAccounts(t.Context())
+	managed, err := store.ListAccounts(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(managed) != 2 {
-		t.Fatalf("managed accounts = %+v, want two", managed)
+		t.Fatalf("got %d managed accounts, want two", len(managed))
 	}
 	for _, acct := range managed {
-		if acct.ID == accountID || acct.Token == "direct" || acct.Source != "subrouter managed Antigravity credential" {
-			t.Fatalf("serving account crossed CLI boundary: %+v", acct)
+		if !IsManagedAccountID(acct.ID) || acct.Source != "subrouter managed Antigravity credential" {
+			t.Fatalf("unexpected serving account %q from %q", acct.ID, acct.Source)
 		}
+	}
+	if info, err := os.Stat(marker); err != nil || !info.IsDir() {
+		t.Fatalf("retired inventory marker changed, err=%v", err)
 	}
 }
 
 func TestIsManagedAccountIDExcludesLegacyKeychainLogin(t *testing.T) {
-	if IsManagedAccountID(accountID) || IsManagedAccountID("antigravity-subscription:Work") ||
+	if IsManagedAccountID("antigravity") || IsManagedAccountID("antigravity-subscription:Work") ||
 		!IsManagedAccountID("antigravity-subscription:work") {
 		t.Fatal("managed Antigravity ID classification crossed the CLI/managed boundary")
 	}
@@ -104,45 +111,28 @@ func TestManagedStoreDoesNotOverclaimSameUserDedupAcrossIndependentGrants(t *tes
 	}
 }
 
-func TestServingStoreUsesLegacyKeychainOnlyUntilManagedImport(t *testing.T) {
-	now := time.Now().UTC()
-	dir := t.TempDir()
-	store := &Store{
-		ManagedDir: dir, managedOnly: true, localFallback: true,
-		readCredential: func(context.Context, time.Time) (CredentialInfo, bool, error) {
-			return CredentialInfo{AccessToken: "legacy-access", RefreshToken: "legacy-refresh", ExpiresAt: now.Add(time.Hour)}, true, nil
-		},
-	}
+func TestServingStoreUsesOnlyManagedCredentials(t *testing.T) {
+	store := ServingStore()
+	store.ManagedDir = t.TempDir()
 	accounts, err := store.ListAccounts(t.Context())
-	if err != nil || len(accounts) != 1 || accounts[0].ID != accountID {
-		t.Fatalf("legacy fallback accounts = %+v err=%v", accounts, err)
-	}
-	if _, err := store.SaveManagedCredential("managed", CredentialInfo{AccessToken: "managed-access", RefreshToken: "managed-refresh", ExpiresAt: now.Add(time.Hour)}); err != nil {
-		t.Fatal(err)
-	}
-	accounts, err = store.ListAccounts(t.Context())
-	if err != nil || len(accounts) != 1 || accounts[0].ID != "antigravity-subscription:managed" || accounts[0].Token == "legacy-access" {
-		t.Fatalf("post-import serving accounts = %+v err=%v", accounts, err)
-	}
-	if _, ok, err := store.RemoveManagedAccount("managed"); err != nil || !ok {
-		t.Fatalf("remove managed account: ok=%v err=%v", ok, err)
-	}
-	restarted := &Store{ManagedDir: dir, managedOnly: true, localFallback: true, readCredential: store.readCredential}
-	accounts, err = restarted.ListAccounts(t.Context())
 	if err != nil || len(accounts) != 0 {
-		t.Fatalf("legacy fallback revived after removal/restart: %+v err=%v", accounts, err)
+		t.Fatalf("listing an empty managed store returned %d accounts, err=%v", len(accounts), err)
+	}
+	_, err = store.RefreshAccount(t.Context(), nil, account.Account{ID: "antigravity"})
+	if err == nil || !strings.Contains(err.Error(), "sr agy add") {
+		t.Fatalf("refresh legacy account error = %v, want an enrollment hint", err)
 	}
 }
 
 func TestManagedRefreshPersistsRotatedCredentialAcrossRestart(t *testing.T) {
 	now := time.Now().UTC()
 	dir := t.TempDir()
-	store := (&Store{ManagedDir: dir, refreshCredential: func(_ context.Context, _ *http.Client, credential CredentialInfo, _ time.Time) (CredentialInfo, error) {
+	store := &Store{ManagedDir: dir, refreshCredential: func(_ context.Context, _ *http.Client, credential CredentialInfo, _ time.Time) (CredentialInfo, error) {
 		credential.AccessToken = "fresh-access"
 		credential.RefreshToken = "rotated-refresh"
 		credential.ExpiresAt = now.Add(time.Hour)
 		return credential, nil
-	}}).ForServing()
+	}}
 	acct, err := store.SaveManagedCredential("work", CredentialInfo{AccessToken: "stale", RefreshToken: "old-refresh", ExpiresAt: now.Add(-time.Hour)})
 	if err != nil {
 		t.Fatal(err)
@@ -154,7 +144,7 @@ func TestManagedRefreshPersistsRotatedCredentialAcrossRestart(t *testing.T) {
 	if refreshed.Token != "fresh-access" {
 		t.Fatalf("refreshed token = %q", refreshed.Token)
 	}
-	restarted := (&Store{ManagedDir: dir}).ForServing()
+	restarted := &Store{ManagedDir: dir}
 	credential, ok, err := restarted.ReadManagedCredential("work")
 	if err != nil || !ok {
 		t.Fatalf("read after restart: ok=%v err=%v", ok, err)
@@ -179,7 +169,7 @@ func TestManagedRefreshPersistsRotatedCredentialAcrossRestart(t *testing.T) {
 func TestManagedRefreshRetainsIntermediateRotationFingerprints(t *testing.T) {
 	now := time.Now().UTC()
 	dir := t.TempDir()
-	store := (&Store{ManagedDir: dir, refreshCredential: func(_ context.Context, _ *http.Client, credential CredentialInfo, _ time.Time) (CredentialInfo, error) {
+	store := &Store{ManagedDir: dir, refreshCredential: func(_ context.Context, _ *http.Client, credential CredentialInfo, _ time.Time) (CredentialInfo, error) {
 		switch credential.RefreshToken {
 		case "grant-a":
 			credential.RefreshToken = "grant-b"
@@ -191,7 +181,7 @@ func TestManagedRefreshRetainsIntermediateRotationFingerprints(t *testing.T) {
 		credential.AccessToken = "access-" + credential.RefreshToken
 		credential.ExpiresAt = now.Add(-time.Minute)
 		return credential, nil
-	}}).ForServing()
+	}}
 	acct, err := store.SaveManagedCredential("work", CredentialInfo{AccessToken: "stale", RefreshToken: "grant-a", ExpiresAt: now.Add(-time.Hour)})
 	if err != nil {
 		t.Fatal(err)

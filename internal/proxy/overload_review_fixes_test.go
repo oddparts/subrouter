@@ -29,9 +29,9 @@ func TestCodexPersistPresetNeverShortensOperatorWait(t *testing.T) {
 	}
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
-			stay, explicit := test.config.stayPolicy(persist)
-			if stay.interval != codexCapacityPersistStayInterval || !explicit || stay.unbounded != test.wantUnbounded {
-				t.Fatalf("stay = %+v explicit=%t, want 1s gaps, explicit, unbounded=%t", stay, explicit, test.wantUnbounded)
+			stay := test.config.stayPolicy(persist)
+			if stay.interval != codexCapacityPersistStayInterval || stay.unbounded != test.wantUnbounded {
+				t.Fatalf("stay = %+v, want 1s gaps and unbounded=%t", stay, test.wantUnbounded)
 			}
 			if !test.wantUnbounded && stay.maxWait != test.wantMaxWait {
 				t.Fatalf("stay max wait = %v, want %v", stay.maxWait, test.wantMaxWait)
@@ -40,7 +40,7 @@ func TestCodexPersistPresetNeverShortensOperatorWait(t *testing.T) {
 	}
 	// A longer persist budget still wins over the operator default.
 	long := codexCapacityRetryPolicy{persist: true, persistBudget: 8 * time.Minute}
-	if stay, _ := (&CodexOverloadFailoverConfig{}).stayPolicy(long); stay.maxWait != 8*time.Minute {
+	if stay := (&CodexOverloadFailoverConfig{}).stayPolicy(long); stay.maxWait != 8*time.Minute {
 		t.Fatalf("stay max wait = %v, want the 8m persist budget", stay.maxWait)
 	}
 }

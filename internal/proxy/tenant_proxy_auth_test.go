@@ -52,50 +52,36 @@ func TestTenantProxyUsesTenantKeyWithProtectedDefaultPool(t *testing.T) {
 	}
 }
 
-func TestTenantCannotSpendOperatorMeteredFallbacks(t *testing.T) {
-	for _, backend := range []string{"anthropic", "openai", "bedrock"} {
-		t.Run(backend, func(t *testing.T) {
-			registry := tenant.NewRegistry(t.TempDir())
-			_, key, err := registry.Create("empty-api")
-			if err != nil {
-				t.Fatal(err)
+func TestTenantCannotSpendOperatorFableKey(t *testing.T) {
+	registry := tenant.NewRegistry(t.TempDir())
+	_, key, err := registry.Create("empty-api")
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		calls++
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"id":"fixture","type":"message","content":[],"output":[]}`))}, nil
+	})
+	base := Server{Transport: transport, Sessions: newSessionStore(t), MaxBodyBytes: 4096}
+	path, body := "/v1/messages", `{"model":"claude-fable-5-2","max_tokens":8,"messages":[{"role":"user","content":"ping"}]}`
+	base.ClaudeFableAPIKey = "operator-key"
+	multi := &MultiTenant{Base: base, Registry: registry}
+	handler := multi.Handler(base.Handler())
+	for _, tenantRequest := range []bool{false, true} {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		if tenantRequest {
+			req.Header.Set("Authorization", "Bearer "+key)
+		}
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, req)
+		if !tenantRequest {
+			if response.Code != 200 || calls != 1 {
+				t.Fatalf("operator fallback was not usable: status=%d calls=%d body=%s", response.Code, calls, response.Body.String())
 			}
-			calls := 0
-			transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
-				calls++
-				return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"id":"fixture","type":"message","content":[],"output":[]}`))}, nil
-			})
-			base := Server{Transport: transport, Sessions: newSessionStore(t), MaxBodyBytes: 4096}
-			path, body := "/v1/messages", `{"model":"claude-fable-5-2","max_tokens":8,"messages":[{"role":"user","content":"ping"}]}`
-			switch backend {
-			case "anthropic":
-				base.ClaudeFableAPIKey = "operator-key"
-			case "openai":
-				endpoint, _ := url.Parse("https://operator.openai.azure.com/openai/v1")
-				base.AzureCodex = &AzureCodexConfig{Endpoints: []AzureCodexEndpoint{{Name: "operator", BaseURL: endpoint, APIKey: "operator-key"}}, Transport: transport}
-				path, body = "/v1/responses", `{"model":"gpt-test","input":"ping"}`
-			case "bedrock":
-				base.Bedrock = &BedrockConfig{Regions: []string{"us-east-1"}, Credentials: staticBedrockCreds(), Transport: transport}
-				base.FableBedrockPrimary = true
-			}
-			multi := &MultiTenant{Base: base, Registry: registry}
-			handler := multi.Handler(base.Handler())
-			for _, tenantRequest := range []bool{false, true} {
-				req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
-				req.Header.Set("Content-Type", "application/json")
-				if tenantRequest {
-					req.Header.Set("Authorization", "Bearer "+key)
-				}
-				response := httptest.NewRecorder()
-				handler.ServeHTTP(response, req)
-				if !tenantRequest {
-					if response.Code != 200 || calls != 1 {
-						t.Fatalf("operator fallback was not usable: status=%d calls=%d body=%s", response.Code, calls, response.Body.String())
-					}
-				} else if response.Code == 200 || calls != 1 {
-					t.Fatalf("empty tenant spent operator fallback: status=%d calls=%d", response.Code, calls)
-				}
-			}
-		})
+		} else if response.Code == 200 || calls != 1 {
+			t.Fatalf("empty tenant spent operator fallback: status=%d calls=%d", response.Code, calls)
+		}
 	}
 }

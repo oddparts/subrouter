@@ -28,7 +28,7 @@ func TestAntigravityAccountImportPublishesMultipleManagedProfiles(t *testing.T) 
 	t.Parallel()
 	root := t.TempDir()
 	codexStore := accounts.CodexStore{Dir: filepath.Join(root, "codex", "accounts")}
-	agyStore := (&agentantigravity.Store{ManagedDir: filepath.Join(root, "antigravity")}).ForServing()
+	agyStore := &agentantigravity.Store{ManagedDir: filepath.Join(root, "antigravity")}
 	ref := NewAccountRef(codexStore, nil, nil)
 	ref.oauthSources = []OAuthAccountSource{agyStore}
 	server := Server{
@@ -98,7 +98,7 @@ func TestAccountImportPreflightAdvertisesOnlyConfiguredAntigravityStore(t *testi
 		t.Run(tc.name, func(t *testing.T) {
 			ref := NewAccountRef(accounts.CodexStore{Dir: t.TempDir()}, nil, nil)
 			if tc.configured {
-				ref.oauthSources = []OAuthAccountSource{(&agentantigravity.Store{ManagedDir: t.TempDir()}).ForServing()}
+				ref.oauthSources = []OAuthAccountSource{&agentantigravity.Store{ManagedDir: t.TempDir()}}
 			}
 			handler := Server{AccountRef: ref, AdminToken: "secret"}.Handler()
 			req := httptest.NewRequest(http.MethodGet, "/_subrouter/account-import", nil)

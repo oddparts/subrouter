@@ -12,21 +12,7 @@ import (
 
 func (s Server) v2Accounts(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	azure, err := s.v2AzureAccounts()
-	if err != nil {
-		piError(w, "", 503, "accounts_unavailable", "Cannot read Azure accounts")
-		return
-	}
-	for _, account := range azure {
-		if id == account.ID {
-			if strings.HasSuffix(r.URL.Path, "/usage") {
-				writeJSON(w, account)
-			} else {
-				writeJSON(w, account.piAccountInfo)
-			}
-			return
-		}
-	}
+	var err error
 	var items []accounts.AccountWithPolicy
 	if id == "" {
 		items, _, err = s.accountPolicySnapshotContext(r.Context())
@@ -51,7 +37,6 @@ func (s Server) v2Accounts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if id == "" {
-		usage = append(usage, azure...)
 		inventory := make([]piAccountInfo, 0, len(usage))
 		for _, account := range usage {
 			inventory = append(inventory, account.piAccountInfo)

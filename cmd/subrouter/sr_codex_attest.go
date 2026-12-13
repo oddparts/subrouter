@@ -13,10 +13,6 @@ import (
 
 const codexAttestLegacyCommand = "sr codex attest-legacy"
 
-func isCodexAttestLegacyCommand(args []string) bool {
-	return len(args) > 1 && args[0] == "codex" && args[1] == "attest-legacy"
-}
-
 // attestLegacyCodexCredentials repairs stored Codex OAuth records that predate
 // provenance tracking. Each one is refreshed once so the provider rotates its
 // refresh token, then recorded as server-attested, which the serving isolation

@@ -2,10 +2,8 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"oddparts.dev/subrouter/internal/accounts"
 	"oddparts.dev/subrouter/internal/agents/claude"
 )
 
@@ -75,7 +74,7 @@ func TestUploadServerClaudeProfileUsesProtectedHTTPOnly(t *testing.T) {
 	var out bytes.Buffer
 	fake := &recordingSRCommandRunner{}
 	runner := srRunner{out: &out, errOut: &out, cmd: fake, client: server.Client()}
-	upload, err := runner.uploadStagedClaudeToServer(
+	uploaded, err := runner.uploadStagedClaudeToServer(
 		t.Context(),
 		srServerConfig{Name: "gcp-team", URL: server.URL, AdminToken: "import-secret"},
 		"work@example.test",
@@ -84,8 +83,8 @@ func TestUploadServerClaudeProfileUsesProtectedHTTPOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !upload.committed || upload.configure == nil {
-		t.Fatal("successful server response did not enable local proxy publication")
+	if !uploaded {
+		t.Fatal("successful response did not acknowledge ownership by the server")
 	}
 	if preflightRequests.Load() != 1 || importRequests.Load() != 1 {
 		t.Fatalf("account import requests = preflight:%d post:%d, want 1 each", preflightRequests.Load(), importRequests.Load())
@@ -97,202 +96,80 @@ func TestUploadServerClaudeProfileUsesProtectedHTTPOnly(t *testing.T) {
 	}
 }
 
-func TestWriteClaudeProxyEnvMergesSettings(t *testing.T) {
-	dir := t.TempDir()
-	settingsPath := filepath.Join(dir, "settings.json")
-	if err := os.WriteFile(settingsPath, []byte(`{"theme":"dark","env":{"FOO":"bar","ANTHROPIC_CUSTOM_HEADERS":"Authorization: stale-secret"}}`), 0o600); err != nil {
+func TestClaudePushTransfersOAuthOwnershipAfterServerAcknowledges(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+	t.Setenv("USERPROFILE", root)
+	t.Setenv("SUBROUTER_STATE_DIR", root)
+	t.Setenv("SUBROUTER_CLOUD_CONFIG", filepath.Join(root, "routing.json"))
+	t.Setenv("SUBROUTER_SERVER", "")
+	t.Setenv("SUBROUTER_CODEX_SERVER", "")
+	store := claude.DefaultStore()
+	profile := "work"
+	grant := claude.CredentialInfo{AccessToken: "fixture-access", RefreshToken: "fixture-refresh", ExpiresAt: time.Now().Add(time.Hour).UnixMilli()}
+	if err := store.ImportProfileCredential(profile, grant); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeClaudeProxyEnv(dir, "http://subrouter-team:31415/", ""); err != nil {
+	settingsPath := filepath.Join(store.ClaudeConfigDir(profile), "settings.json")
+	settings := []byte(`{"theme":"dark"}`)
+	if err := os.WriteFile(settingsPath, settings, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	body, err := os.ReadFile(settingsPath)
-	if err != nil {
+	var acknowledge, sharedStore atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path != serverAccountImportPath {
+			t.Errorf("unexpected account import path %q", req.URL.Path)
+			http.NotFound(w, req)
+			return
+		}
+		if req.Method == http.MethodPost {
+			if !acknowledge.Load() {
+				http.Error(w, "fixture rejection", http.StatusBadRequest)
+				return
+			}
+			if sharedStore.Load() {
+				if err := store.ImportProfileCredential(profile, grant); err != nil {
+					t.Errorf("mock shared-store import: %v", err)
+					http.Error(w, "fixture import failed", http.StatusInternalServerError)
+					return
+				}
+			}
+		}
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer server.Close()
+	accountStore := accounts.CodexStore{Dir: filepath.Join(store.Dir, "accounts")}
+	file := srServerFile{Default: "remote", Servers: []srServerConfig{{Name: "remote", URL: server.URL}}}
+	if err := defaultSRServerStore(accountStore).save(file); err != nil {
 		t.Fatal(err)
 	}
-	var settings map[string]any
-	if err := json.Unmarshal(body, &settings); err != nil {
+	runner := srRunner{store: accountStore, out: io.Discard, errOut: io.Discard, client: server.Client()}
+	if err := runner.claude(t.Context(), []string{"push", profile}); err == nil {
+		t.Fatal("server rejection reported success")
+	}
+	local, err := store.ReadCredential(t.Context(), store.ClaudeConfigDir(profile))
+	if err != nil || local == nil || local.RefreshToken != grant.RefreshToken {
+		t.Fatalf("server rejection changed the local grant: %v", err)
+	}
+	acknowledge.Store(true)
+	sharedStore.Store(true)
+	if err := runner.claude(t.Context(), []string{"push", profile}); err == nil || !strings.Contains(err.Error(), "changed during upload") {
+		t.Fatalf("shared-store upload error = %v", err)
+	}
+	if local, err := store.ReadCredential(t.Context(), store.ClaudeConfigDir(profile)); err != nil || local == nil {
+		t.Fatalf("shared-store upload cleared the server's grant: %v", err)
+	}
+	sharedStore.Store(false)
+	if err := runner.claude(t.Context(), []string{"push", profile}); err != nil {
 		t.Fatal(err)
 	}
-	if settings["theme"] != "dark" {
-		t.Fatalf("theme clobbered: %v", settings["theme"])
+	if saved, ok := store.FindProfile(profile); !ok || !saved.RemoteOAuth {
+		t.Fatal("server acknowledgment did not transfer OAuth ownership")
 	}
-	env := settings["env"].(map[string]any)
-	if env["FOO"] != "bar" {
-		t.Fatalf("unrelated env clobbered: %v", env["FOO"])
+	if local, err := store.ReadCredential(t.Context(), store.ClaudeConfigDir(profile)); err != nil || local != nil {
+		t.Fatalf("local OAuth grant remained after upload: %v", err)
 	}
-	if env["ANTHROPIC_BASE_URL"] != "http://subrouter-team:31415" {
-		t.Fatalf("base url = %v (trailing slash should be trimmed)", env["ANTHROPIC_BASE_URL"])
-	}
-	if env["ANTHROPIC_AUTH_TOKEN"] != "subrouter" {
-		t.Fatalf("auth token = %v", env["ANTHROPIC_AUTH_TOKEN"])
-	}
-	if env["ANTHROPIC_CUSTOM_HEADERS"] != "X-Subrouter-Agent: claude" {
-		t.Fatalf("stale custom headers survived: %v", env["ANTHROPIC_CUSTOM_HEADERS"])
-	}
-
-	// Second write is idempotent and keeps a custom token if one exists.
-	env["ANTHROPIC_AUTH_TOKEN"] = "custom"
-	body, _ = json.Marshal(settings)
-	if err := os.WriteFile(settingsPath, body, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := writeClaudeProxyEnv(dir, "http://subrouter-team:31415", ""); err != nil {
-		t.Fatal(err)
-	}
-	body, _ = os.ReadFile(settingsPath)
-	if err := json.Unmarshal(body, &settings); err != nil {
-		t.Fatal(err)
-	}
-	if got := settings["env"].(map[string]any)["ANTHROPIC_AUTH_TOKEN"]; got != "custom" {
-		t.Fatalf("custom token clobbered: %v", got)
-	}
-}
-
-func TestWriteClaudeProxyEnvCreatesSettings(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "fresh")
-	if err := writeClaudeProxyEnv(dir, "http://subrouter-team:31415", ""); err != nil {
-		t.Fatal(err)
-	}
-	body, err := os.ReadFile(filepath.Join(dir, "settings.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var settings map[string]any
-	if err := json.Unmarshal(body, &settings); err != nil {
-		t.Fatal(err)
-	}
-	env := settings["env"].(map[string]any)
-	if env["ANTHROPIC_BASE_URL"] != "http://subrouter-team:31415" {
-		t.Fatalf("base url = %v", env["ANTHROPIC_BASE_URL"])
-	}
-	if env[claudeToolSearchEnv] != "true" {
-		t.Fatalf("%s = %v, want true", claudeToolSearchEnv, env[claudeToolSearchEnv])
-	}
-}
-
-func TestWriteClaudeProxyEnvKeepsUserToolSearchChoice(t *testing.T) {
-	dir := t.TempDir()
-	settingsPath := filepath.Join(dir, "settings.json")
-	if err := os.WriteFile(settingsPath, []byte(`{"env":{"ENABLE_TOOL_SEARCH":"false"}}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := writeClaudeProxyEnv(dir, "http://subrouter-team:31415", ""); err != nil {
-		t.Fatal(err)
-	}
-	body, err := os.ReadFile(settingsPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var settings struct {
-		Env map[string]string `json:"env"`
-	}
-	if err := json.Unmarshal(body, &settings); err != nil {
-		t.Fatal(err)
-	}
-	if got := settings.Env[claudeToolSearchEnv]; got != "false" {
-		t.Fatalf("%s = %q, want the user's false", claudeToolSearchEnv, got)
-	}
-}
-
-func TestWriteClaudeProxyEnvForServerPreservesCanonicalHostname(t *testing.T) {
-	dir := t.TempDir()
-	server := srServerConfig{
-		URL:             "http://m3.example.ts.net.:31415",
-		TenantKey:       testTenantKey,
-		TailscaleNodeID: "node-m3",
-	}
-	lookup := func(context.Context, string) ([]net.IPAddr, error) {
-		t.Fatal("node-pinned enrollment must not use DNS")
-		return nil, nil
-	}
-	load := func(context.Context) ([]byte, error) {
-		return []byte(`{"Self":{"ID":"self","Online":true},"Peer":{"node-m3":{"ID":"node-m3","DNSName":"m3.example.ts.net.","TailscaleIPs":["100.88.0.9"],"Online":true}}}`), nil
-	}
-	if err := writeClaudeProxyEnvForServerWithResolvers(dir, server, lookup, load); err != nil {
-		t.Fatal(err)
-	}
-	body, err := os.ReadFile(filepath.Join(dir, "settings.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var settings struct {
-		Env map[string]string `json:"env"`
-	}
-	if err := json.Unmarshal(body, &settings); err != nil {
-		t.Fatal(err)
-	}
-	if got := settings.Env["ANTHROPIC_BASE_URL"]; got != managedClaudeBlockedBaseURL {
-		t.Fatalf("persisted base URL = %q, want closed loopback %q", got, managedClaudeBlockedBaseURL)
-	}
-	if got := settings.Env["ANTHROPIC_AUTH_TOKEN"]; got != testTenantKey {
-		t.Fatal("persisted auth token did not match the expected tenant key")
-	}
-	if got := settings.Env[managedClaudeServerURLEnv]; got != server.URL {
-		t.Fatalf("managed server URL = %q", got)
-	}
-	if got := settings.Env[managedClaudeTailscaleNodeEnv]; got != "node-m3" {
-		t.Fatalf("managed Tailscale node = %q", got)
-	}
-	secureBaseURL, err := secureManagedClaudeProfileTransportWithResolvers(dir, lookup, load)
-	if err != nil || secureBaseURL != "http://100.88.0.9:31415/t/"+testTenantKey {
-		t.Fatalf("runtime secured base URL = %q, %v", secureBaseURL, err)
-	}
-}
-
-func TestWriteClaudeProxyEnvForServerRejectsMissingNodeBeforeMutation(t *testing.T) {
-	dir := t.TempDir()
-	settingsPath := filepath.Join(dir, "settings.json")
-	original := []byte(`{"theme":"dark","env":{"ANTHROPIC_AUTH_TOKEN":"original"}}`)
-	if err := os.WriteFile(settingsPath, original, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	err := writeClaudeProxyEnvForServerWithResolvers(
-		dir,
-		srServerConfig{Name: "legacy", URL: "http://remote.example:31415", TenantKey: testTenantKey},
-		func(context.Context, string) ([]net.IPAddr, error) {
-			t.Fatal("missing exact node identity must reject before DNS")
-			return nil, nil
-		},
-		func(context.Context) ([]byte, error) {
-			t.Fatal("missing exact node identity must reject before Tailscale status")
-			return nil, nil
-		},
-	)
-	if err == nil || !strings.Contains(err.Error(), "no exact Tailscale node identity") {
-		t.Fatalf("missing-node error = %v", err)
-	}
-	after, readErr := os.ReadFile(settingsPath)
-	if readErr != nil || !bytes.Equal(after, original) {
-		t.Fatalf("settings changed on rejected enrollment: %q, %v", after, readErr)
-	}
-}
-
-func TestWriteClaudeProxyEnvForServerHTTPSClearsPlaintextIdentityAtomically(t *testing.T) {
-	dir := t.TempDir()
-	if err := writeClaudeProxyEnvCanonicalForServer(
-		dir, managedClaudeBlockedBaseURL, testTenantKey,
-		&srServerConfig{URL: "http://m3.example:31415", TailscaleNodeID: "node-m3"},
-	); err != nil {
-		t.Fatal(err)
-	}
-	if err := writeClaudeProxyEnvCanonical(dir, "https://secure.example/t/"+testTenantKey, testTenantKey); err != nil {
-		t.Fatal(err)
-	}
-	body, err := os.ReadFile(filepath.Join(dir, "settings.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var settings struct {
-		Env map[string]string `json:"env"`
-	}
-	if err := json.Unmarshal(body, &settings); err != nil {
-		t.Fatal(err)
-	}
-	if got := settings.Env["ANTHROPIC_BASE_URL"]; got != "https://secure.example/t/"+testTenantKey {
-		t.Fatalf("HTTPS base URL = %q", got)
-	}
-	if settings.Env[managedClaudeServerURLEnv] != "" || settings.Env[managedClaudeTailscaleNodeEnv] != "" {
-		t.Fatalf("stale plaintext identity survived HTTPS transition: %+v", settings.Env)
+	if actual, err := os.ReadFile(settingsPath); err != nil || !bytes.Equal(actual, settings) {
+		t.Fatalf("account upload changed Claude Code settings: %v", err)
 	}
 }

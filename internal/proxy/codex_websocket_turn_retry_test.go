@@ -210,7 +210,7 @@ func TestCodexWebSocketClientDisconnectInterruptsQueuedWrite(t *testing.T) {
 		defer close(finished)
 		defer admission.close()
 		defer state.releaseReplayBodies()
-		Server{SchedulerRef: ref, admission: gate}.copyWebSocketMessages(t.Context(), accounts.ProviderCodex, "codex", "blocked", "", "account", "", state, "client_to_upstream", proxyClient, link, nil, nil)
+		Server{SchedulerRef: ref, admission: gate}.copyWebSocketMessages(t.Context(), accounts.ProviderCodex, "codex", "blocked", "", "account", "", state, "client_to_upstream", proxyClient, link)
 	}()
 	body := `{"type":"response.create","model":"gpt-6.1-sol","input":"` + strings.Repeat("x", 8192) + `"}`
 	if err := client.WriteMessage(websocket.TextMessage, []byte(body)); err != nil {

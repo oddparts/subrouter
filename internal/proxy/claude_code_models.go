@@ -160,26 +160,10 @@ func (s Server) claudeCodeScope(r *http.Request) *claudeCodeState {
 	h := sha256.New()
 	tenantKey, _ := r.Context().Value(claudeCodeTenantKey{}).(string)
 	fmt.Fprint(h, "tenant\x00", tenantKey, "\x00", session.ExtractUserEmail(r), "\x00")
-	logical := s.claudeCodeLogical(r)
-	presentedLease, _ := presentedSessionLeaseToken(r)
-	for _, name := range []string{"Authorization", "X-Api-Key", "X-Subrouter-Lease", "X-Subrouter-Preferred-Account-ID"} {
-		value := r.Header.Get(name)
-		if logical != nil && logical.lease != nil {
-			// Renewing a verified lease rotates its token, not its capability.
-			if name == "X-Subrouter-Lease" ||
-				name == "Authorization" && bearerToken(value) == presentedLease ||
-				name == "X-Api-Key" && strings.TrimSpace(value) == presentedLease {
-				value = ""
-			}
-		}
-		fmt.Fprint(h, name, "\x00", value, "\x00")
+	for _, name := range []string{"Authorization", "X-Api-Key", "X-Subrouter-Preferred-Account-ID"} {
+		fmt.Fprint(h, name, "\x00", r.Header.Get(name), "\x00")
 	}
-	if logical != nil && logical.lease != nil {
-		lease := logical.lease
-		fmt.Fprint(h, "lease\x00", lease.ID, "\x00", lease.ScopeKey, "\x00", lease.Provider, "\x00", lease.AuthMode, "\x00", lease.Model, "\x00")
-	} else {
-		fmt.Fprint(h, session.ExtractAccountID(r), "\x00")
-	}
+	fmt.Fprint(h, session.ExtractAccountID(r), "\x00")
 	var sessionAuthority [32]byte
 	copy(sessionAuthority[:], h.Sum(nil))
 	if provider := r.PathValue("provider"); provider != "" {
@@ -376,10 +360,10 @@ func (s Server) claudeCodeRoutes(ctx context.Context) []claudeCodeRoute {
 		}
 		g.lists = append(g.lists, "/"+entry.PathPrefix+"/v1/models")
 		// A provider reachable in the Messages format needs no translation, so that path wins.
-		if g.api != claudeCodeAPIMessages && (entry.LeaseAPI == claudeCodeAPIMessages || entry.LeaseAPI == claudeCodeAPIChat) {
-			g.api = entry.LeaseAPI
+		if g.api != claudeCodeAPIMessages && (entry.API == claudeCodeAPIMessages || entry.API == claudeCodeAPIChat) {
+			g.api = entry.API
 			g.path = "/" + entry.PathPrefix + "/v1/messages"
-			if entry.LeaseAPI == claudeCodeAPIChat {
+			if entry.API == claudeCodeAPIChat {
 				g.path = "/" + entry.PathPrefix + "/v1/chat/completions"
 			}
 		}
@@ -406,7 +390,7 @@ func (s Server) claudeCodeRoute(ctx context.Context, name string) (claudeCodeRou
 // serveClaudeCodeModels gives cold callers the same bounded flight as warm refreshes.
 // All providers start together so a slow Claude page cannot hide a ready extra route.
 func (s Server) serveClaudeCodeModels(w http.ResponseWriter, r *http.Request, routes []claudeCodeRoute) {
-	key := sha256.Sum256([]byte(r.Header.Get("Authorization") + "\x00" + r.Header.Get("X-Api-Key") + "\x00" + r.Header.Get("X-Subrouter-Lease")))
+	key := sha256.Sum256([]byte(r.Header.Get("Authorization") + "\x00" + r.Header.Get("X-Api-Key")))
 	ctx, cancel := context.WithTimeout(r.Context(), claudeCodeListDeadline)
 	defer cancel()
 	request := r.Clone(ctx)
@@ -418,10 +402,6 @@ func (s Server) serveClaudeCodeModels(w http.ResponseWriter, r *http.Request, ro
 	pages := make(chan pageResult, 1)
 	extra := make(chan []json.RawMessage, 1)
 	go func() {
-		if logical := s.claudeCodeLogical(r); logical != nil && logical.lease != nil {
-			pages <- pageResult{}
-			return
-		}
 		page, status, failed := s.claudeCodeClaudePage(request, key)
 		pages <- pageResult{page, status, failed}
 	}()
@@ -669,10 +649,6 @@ func (s Server) claudeCodeRouteCatalog(r *http.Request, route claudeCodeRoute) (
 	ctx, cancel := context.WithTimeout(r.Context(), claudeCodeFetchDeadline)
 	defer cancel()
 	r = claudeCodeBackendRequest(r.Clone(ctx), route)
-	leaseModel := ""
-	if logical := s.claudeCodeLogical(r); logical != nil && logical.lease != nil {
-		leaseModel = logical.lease.Model
-	}
 	bodies := make([][]byte, len(route.ListPaths))
 	statuses := make([]int, len(route.ListPaths))
 	var wg sync.WaitGroup
@@ -711,9 +687,6 @@ func (s Server) claudeCodeRouteCatalog(r *http.Request, route claudeCodeRoute) (
 				id = stringField(m, "slug")
 			}
 			if id == "" || claudeCodeNotChat.MatchString(id) || stringField(m, "visibility") == "hide" {
-				continue
-			}
-			if leaseModel != "" && session.NormalizeModel(id) != leaseModel {
 				continue
 			}
 			alias := claudeCodeAlias(route.Name, id)
@@ -819,7 +792,7 @@ func (s Server) claudeCodeSearchModel(r *http.Request) string {
 	u := *request.URL
 	u.Path, u.RawPath, u.RawQuery = "/v1/models", "", ""
 	request.URL = &u
-	key := sha256.Sum256([]byte(r.Header.Get("Authorization") + "\x00" + r.Header.Get("X-Api-Key") + "\x00" + r.Header.Get("X-Subrouter-Lease")))
+	key := sha256.Sum256([]byte(r.Header.Get("Authorization") + "\x00" + r.Header.Get("X-Api-Key")))
 	page, _, _ := s.claudeCodeClaudePage(request, key)
 	if page == nil {
 		return ""

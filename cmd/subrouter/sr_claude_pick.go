@@ -9,10 +9,7 @@ import (
 	"oddparts.dev/subrouter/internal/agents/claude"
 )
 
-// pickClaudeProfile switches the active Claude profile to the one with the
-// most quota headroom. Usage comes from the default server's pool view when
-// one is configured (the same data `sr` renders), falling back to local
-// per-profile usage fetches otherwise.
+// pickClaudeProfile shows the managed Claude profile with the most quota headroom.
 func (r srRunner) pickClaudeProfile(ctx context.Context) error {
 	rows, err := r.claudeUsageRowsForPick(ctx)
 	if err != nil {
@@ -37,16 +34,8 @@ func (r srRunner) pickClaudeProfile(ctx context.Context) error {
 		displayUsageRows(r.out, candidates, false)
 		return fmt.Errorf("no Claude profile has quota for a new session")
 	}
-	active := store.ActiveProfile()
 	displayUsageRows(r.out, []srUsageRow{*target}, false)
-	if target.email == active {
-		fmt.Fprintf(r.out, "Already using recommended Claude profile: %s\n", target.email)
-		return nil
-	}
-	if err := store.SetActiveProfile(target.email); err != nil {
-		return err
-	}
-	fmt.Fprintf(r.out, "Picked recommended Claude profile: %s\n", target.email)
+	fmt.Fprintf(r.out, "Recommended Claude profile: %s\n", target.email)
 	return nil
 }
 

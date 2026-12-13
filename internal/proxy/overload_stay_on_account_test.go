@@ -6,9 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -374,34 +372,5 @@ func TestCodexCapacityStayLadderShape(t *testing.T) {
 		if got < low || got > high {
 			t.Fatalf("stayDelay(%d, 2s) = %v, want %v with jitter", retry, got, want)
 		}
-	}
-}
-
-// With the failover off, the regional egress still gets its turn once the
-// same-account ladder is spent.
-func TestCodexCapacityDefaultLadderFallsThroughToEgress(t *testing.T) {
-	pool := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if region := r.Header.Get(codexEgressHeader); region != "" {
-			codexEgressWriteCompleted(w, region)
-			return
-		}
-		codexEgressWriteOverloaded(w)
-	}))
-	defer pool.Close()
-	poolURL, _ := url.Parse(pool.URL)
-	var calls atomic.Int32
-	fra := codexEgressTestProxy(t, "fra", &calls)
-	server := codexEgressServer(t, poolURL, []*url.URL{fra}, 2)
-	server.CodexOverloadFailover = &CodexOverloadFailoverConfig{}
-	fastCapacityGaps(server.CodexOverloadFailover, time.Millisecond)
-	proxy := httptest.NewServer(server.Handler())
-	defer proxy.Close()
-
-	status, body := codexEgressPost(t, proxy.URL, "session-stay-egress")
-	if status != http.StatusOK || !strings.Contains(body, "served-from-fra") {
-		t.Fatalf("status=%d body=%s, want the egress to serve after the same-account ladder", status, body)
-	}
-	if calls.Load() != 1 {
-		t.Fatalf("egress calls=%d, want 1", calls.Load())
 	}
 }

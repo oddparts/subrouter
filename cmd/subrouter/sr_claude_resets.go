@@ -77,3 +77,7 @@ func usageGridClaudeLimitResetCell(row srUsageRow) usageGridCell {
 	}
 	return usageGridCell{Text: strings.Join(parts, ", "), Style: ansiGreen}
 }
+
+func claudeAccountOnHold(err error) bool {
+	return err != nil && strings.Contains(strings.ToLower(err.Error()), "account_on_hold")
+}

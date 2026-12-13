@@ -96,8 +96,8 @@ func v2ProviderAPIs(provider accounts.Provider) []string {
 	case accounts.ProviderQwenToken:
 		return []string{claudeCodeAPIChat, claudeCodeAPIMessages}
 	default:
-		if entry, ok := keyedProviderFor(provider); ok && entry.LeaseAPI != "" {
-			return []string{entry.LeaseAPI}
+		if entry, ok := keyedProviderFor(provider); ok && entry.API != "" {
+			return []string{entry.API}
 		}
 		return []string{}
 	}
@@ -140,15 +140,7 @@ func (s Server) v2ProviderScopes(r *http.Request) ([]v2ProviderScope, error) {
 			available = append(available, item.Account)
 		}
 	}
-	scopes := v2ProviderScopes(available)
-	if s.v2AzureConfigured() {
-		scopes = append(scopes, v2ProviderScope{ID: "azure", Family: "azure", Kind: "standalone", BasePath: "/p/azure", Protocols: []string{claudeCodeAPIResponses}, NativeCoverage: "partial"})
-	}
-	if s.Bedrock != nil && s.Bedrock.configured() {
-		scopes = append(scopes, v2ProviderScope{ID: "bedrock", Family: "bedrock", Kind: "standalone", BasePath: "/p/bedrock", Protocols: []string{}, NativeCoverage: "unavailable"})
-	}
-	slices.SortFunc(scopes, func(a, b v2ProviderScope) int { return strings.Compare(a.ID, b.ID) })
-	return scopes, nil
+	return v2ProviderScopes(available), nil
 }
 
 func (s Server) v2ProviderForRequest(r *http.Request) (v2ProviderScope, bool, error) {
@@ -261,8 +253,8 @@ func v2ProviderNativePath(provider accounts.Provider, api string) (string, bool)
 		if owner == "" {
 			owner = entry.Provider
 		}
-		if owner == provider && entry.LeaseAPI == api && entry.LeasePath != "" {
-			return entry.LeasePath, true
+		if owner == provider && entry.API == api && entry.PathPrefix != "" {
+			return "/" + entry.PathPrefix + "/v1/messages", true
 		}
 	}
 	return "", false

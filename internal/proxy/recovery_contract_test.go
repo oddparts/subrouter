@@ -158,7 +158,7 @@ func TestRecoveryEligibilityCoversCredentialModesAndOperations(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(fmt.Sprintf("%s/%s/%s", tc.provider, tc.mode, tc.path), func(t *testing.T) {
 			req := httptest.NewRequest("POST", tc.path, strings.NewReader(`{}`))
-			got := recoveryEligibilityFor(tc.provider, tc.mode, req, true, false, false, false)
+			got := recoveryEligibilityFor(tc.provider, tc.mode, req, true, false)
 			if got.Allowed != tc.want {
 				t.Fatalf("decision=%+v wantallowed=%v", got, tc.want)
 			}
@@ -168,21 +168,19 @@ func TestRecoveryEligibilityCoversCredentialModesAndOperations(t *testing.T) {
 
 func TestRecoveryEligibilityKeepsCallerRestrictions(t *testing.T) {
 	for _, tc := range []struct {
-		name                         string
-		forced, leased, broker, body bool
-		noRetry                      string
-		want                         string
+		name         string
+		forced, body bool
+		noRetry      string
+		want         string
 	}{
 		{name: "pin", forced: true, body: true, want: "account_pinned"},
-		{name: "lease", leased: true, body: true, want: "credential_lease"},
-		{name: "broker", broker: true, body: true, want: "broker_owned"},
 		{name: "unbuffered body", want: "body_not_replayable"},
 		{name: "no retry", body: true, noRetry: "1", want: "caller_no_retry"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{}`))
 			req.Header.Set(subrouterNoRetryHeader, tc.noRetry)
-			got := recoveryEligibilityFor(accounts.ProviderCodex, accounts.AuthModeAPIKey, req, tc.body, tc.forced, tc.leased, tc.broker)
+			got := recoveryEligibilityFor(accounts.ProviderCodex, accounts.AuthModeAPIKey, req, tc.body, tc.forced)
 			if got.Allowed || got.Reason != tc.want {
 				t.Fatalf("decision=%+v", got)
 			}
@@ -254,31 +252,24 @@ func TestLogicalRecoveryKeepsLastProviderRefusalAtSendLimit(t *testing.T) {
 	}
 }
 
-func TestLogicalRecoveryBudgetCountsDirectProviderSends(t *testing.T) {
-	for _, name := range []string{"azure", "fable"} {
-		t.Run(name, func(t *testing.T) {
-			body := []byte(`{"model":"fable","messages":[]}`)
-			calls := 0
-			transport := roundTripFunc(func(*http.Request) (*http.Response, error) {
-				calls++
-				return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Header: make(http.Header)}, nil
-			})
-			server := Server{Transport: transport, ClaudeFableAPIKey: "test-key", ClaudeUpstream: mustParseURL(t, "https://example.test")}
-			ctx := withRecoveryBudget(t.Context(), 1)
-			send := func() (*http.Response, error) {
-				req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(string(body))).WithContext(ctx)
-				if name == "azure" {
-					return server.azureCodexRoundTrip(ctx, transport, req, body, "fixture")
-				}
-				return server.claudeFableAPIKeyResponse(req, body)
-			}
-			if res, err := send(); err != nil || res.StatusCode != http.StatusOK {
-				t.Fatalf("first send = %v, %v", res, err)
-			}
-			if _, err := send(); err != errRecoveryBudgetExhausted || calls != 1 {
-				t.Fatalf("spent budget: err=%v calls=%d", err, calls)
-			}
-		})
+func TestLogicalRecoveryBudgetCountsDirectFableSends(t *testing.T) {
+	body := []byte(`{"model":"fable","messages":[]}`)
+	calls := 0
+	transport := roundTripFunc(func(*http.Request) (*http.Response, error) {
+		calls++
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Header: make(http.Header)}, nil
+	})
+	server := Server{Transport: transport, ClaudeFableAPIKey: "test-key", ClaudeUpstream: mustParseURL(t, "https://example.test")}
+	ctx := withRecoveryBudget(t.Context(), 1)
+	send := func() (*http.Response, error) {
+		req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(string(body))).WithContext(ctx)
+		return server.claudeFableAPIKeyResponse(req, body)
+	}
+	if res, err := send(); err != nil || res.StatusCode != http.StatusOK {
+		t.Fatalf("first send = %v, %v", res, err)
+	}
+	if _, err := send(); err != errRecoveryBudgetExhausted || calls != 1 {
+		t.Fatalf("spent budget: err=%v calls=%d", err, calls)
 	}
 }
 
@@ -555,23 +546,14 @@ func TestLogicalRecoveryKeepsNoRetryAfterInnerReentry(t *testing.T) {
 }
 
 func TestCapturedRecoveryAuthorityCannotBeWidened(t *testing.T) {
-	for _, tc := range []struct {
-		name                   string
-		forced, leased, broker bool
-	}{
-		{name: "pin", forced: true}, {name: "lease", leased: true}, {name: "broker", broker: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := captureRecoveryAuthority(withRecoveryBudget(t.Context(), 6), false, tc.forced, tc.leased, tc.broker)
-			ctx = captureRecoveryAuthority(ctx, false, false, false, false)
-			req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{}`)).WithContext(ctx)
-			if d := recoveryEligibilityFor(accounts.ProviderCodex, accounts.AuthModeAPIKey, req, true, false, false, false); d.Allowed {
-				t.Fatalf("captured %s authority widened", tc.name)
-			}
-			if recoveryMaySwitchRoute(req) {
-				t.Fatalf("captured %s allowed a route switch", tc.name)
-			}
-		})
+	ctx := captureRecoveryAuthority(withRecoveryBudget(t.Context(), 6), false, true)
+	ctx = captureRecoveryAuthority(ctx, false, false)
+	req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{}`)).WithContext(ctx)
+	if d := recoveryEligibilityFor(accounts.ProviderCodex, accounts.AuthModeAPIKey, req, true, false); d.Allowed {
+		t.Fatal("captured account pin widened")
+	}
+	if recoveryMaySwitchRoute(req) {
+		t.Fatal("captured account pin allowed a route switch")
 	}
 }
 
@@ -677,5 +659,19 @@ func TestRecoveryBudgetRefusalClosesPreparedBody(t *testing.T) {
 	_, err := transport.RoundTrip(req)
 	if err != errRecoveryBudgetExhausted || calls != 0 || !body.closed {
 		t.Fatalf("err=%v calls=%d bodyclosed=%v", err, calls, body.closed)
+	}
+}
+
+func TestCredentialUnauthorizedJSONRecognizesWebSocketAuthFailures(t *testing.T) {
+	for _, body := range []string{
+		`{"type":"error","error":{"type":"authentication_error","message":"Invalid authentication credentials"}}`,
+		`{"type":"error","error":{"code":"invalid_token","message":"Invalid access token"}}`,
+	} {
+		if !credentialUnauthorizedJSON([]byte(body)) {
+			t.Fatalf("websocket auth failure not recognized: %s", body)
+		}
+	}
+	if credentialUnauthorizedJSON([]byte(`{"type":"response.completed"}`)) {
+		t.Fatal("successful websocket response classified as an auth failure")
 	}
 }

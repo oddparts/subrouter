@@ -651,83 +651,6 @@
         }
       }
     },
-    "/p/bedrock/native/model/{model}/invoke": {
-      "post": {
-        "summary": "Invoke a Bedrock model using native JSON",
-        "description": "When a separate Bedrock gateway credential is configured, supply it in X-Api-Key alongside pool authorization. Subrouter signs the upstream request.",
-        "x-permission": "pool",
-        "x-provider-access-required": true,
-        "parameters": [
-          {
-            "in": "path",
-            "name": "model",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 4096
-            }
-          }
-        ],
-        "requestBody": {
-          "$ref": "#/components/requestBodies/Object"
-        },
-        "responses": {
-          "200": {
-            "description": "Native provider response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object"
-                }
-              }
-            }
-          },
-          "default": {
-            "$ref": "#/components/responses/VendorError"
-          }
-        }
-      }
-    },
-    "/p/bedrock/native/model/{model}/invoke-with-response-stream": {
-      "post": {
-        "summary": "Invoke a Bedrock model using the native AWS event stream",
-        "description": "When a separate Bedrock gateway credential is configured, supply it in X-Api-Key alongside pool authorization. Subrouter signs the upstream request.",
-        "x-permission": "pool",
-        "x-provider-access-required": true,
-        "parameters": [
-          {
-            "in": "path",
-            "name": "model",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 4096
-            }
-          }
-        ],
-        "requestBody": {
-          "$ref": "#/components/requestBodies/Object"
-        },
-        "responses": {
-          "200": {
-            "description": "Native provider response",
-            "content": {
-              "application/vnd.amazon.eventstream": {
-                "schema": {
-                  "type": "string",
-                  "format": "binary"
-                }
-              }
-            }
-          },
-          "default": {
-            "$ref": "#/components/responses/VendorError"
-          }
-        }
-      }
-    },
     "/p/antigravity/native/v1internal:generateContent": {
       "post": {
         "summary": "Generate content using the Antigravity Cloud Code protocol",
@@ -937,55 +860,6 @@
         "responses": {
           "200": {
             "$ref": "#/components/responses/TokenPage"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        }
-      }
-    },
-    "/usage/costs": {
-      "get": {
-        "summary": "Costs grouped by unit, source and kind, including Bedrock and Azure reports",
-        "x-permission": "operator",
-        "parameters": [
-          {
-            "$ref": "#/components/parameters/From"
-          },
-          {
-            "$ref": "#/components/parameters/To"
-          },
-          {
-            "in": "query",
-            "name": "pool",
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "in": "query",
-            "name": "model",
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "in": "query",
-            "name": "account_id",
-            "schema": {
-              "$ref": "#/components/schemas/AccountID"
-            }
-          },
-          {
-            "$ref": "#/components/parameters/Cursor"
-          },
-          {
-            "$ref": "#/components/parameters/Limit"
-          }
-        ],
-        "responses": {
-          "200": {
-            "$ref": "#/components/responses/CostPage"
           },
           "default": {
             "$ref": "#/components/responses/Error"
@@ -1817,93 +1691,6 @@
         }
       }
     },
-    "/auth/stack": {
-      "post": {
-        "summary": "Exchange verified identity",
-        "x-permission": "stack",
-        "security": [
-          {
-            "bearer": [],
-            "stackControl": []
-          }
-        ],
-        "requestBody": {
-          "$ref": "#/components/requestBodies/StackExchange"
-        },
-        "responses": {
-          "200": {
-            "$ref": "#/components/responses/StackExchange"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        }
-      }
-    },
-    "/auth/stack/tenant": {
-      "delete": {
-        "summary": "Delete verified tenant",
-        "x-permission": "stack",
-        "security": [
-          {
-            "bearer": [],
-            "stackDelete": []
-          }
-        ],
-        "requestBody": {
-          "$ref": "#/components/requestBodies/StackDelete"
-        },
-        "responses": {
-          "200": {
-            "description": "Tenant deletion completed",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "required": [
-                    "ok",
-                    "deleted"
-                  ],
-                  "properties": {
-                    "ok": {
-                      "const": true
-                    },
-                    "deleted": {
-                      "type": "boolean"
-                    }
-                  }
-                }
-              }
-            }
-          },
-          "202": {
-            "description": "Tenant deletion is pending",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "required": [
-                    "ok",
-                    "deletion_pending"
-                  ],
-                  "properties": {
-                    "ok": {
-                      "const": false
-                    },
-                    "deletion_pending": {
-                      "const": true
-                    }
-                  }
-                }
-              }
-            }
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        }
-      }
-    },
     "/c/claude-code/v1/models": {
       "get": {
         "summary": "Claude Code models",
@@ -1994,16 +1781,6 @@
       "bearer": {
         "type": "http",
         "scheme": "bearer"
-      },
-      "stackControl": {
-        "type": "apiKey",
-        "in": "header",
-        "name": "X-Subrouter-Stack-Control-Token"
-      },
-      "stackDelete": {
-        "type": "apiKey",
-        "in": "header",
-        "name": "X-Subrouter-Tenant-Delete-Token"
       }
     },
     "parameters": {
@@ -2263,30 +2040,6 @@
             }
           }
         }
-      },
-      "StackExchange": {
-        "content": {
-          "application/json": {
-            "schema": {
-              "$ref": "#/components/schemas/StackExchangeRequest"
-            }
-          }
-        }
-      },
-      "StackDelete": {
-        "content": {
-          "application/json": {
-            "schema": {
-              "type": "object",
-              "additionalProperties": false,
-              "properties": {
-                "team_id": {
-                  "type": "string"
-                }
-              }
-            }
-          }
-        }
       }
     },
     "headers": {
@@ -2366,16 +2119,6 @@
           }
         }
       },
-      "CostPage": {
-        "description": "Cost report page and coverage",
-        "content": {
-          "application/json": {
-            "schema": {
-              "$ref": "#/components/schemas/CostPage"
-            }
-          }
-        }
-      },
       "DevicePage": {
         "description": "Device usage page and coverage",
         "content": {
@@ -2419,23 +2162,6 @@
           "application/json": {
             "schema": {
               "$ref": "#/components/schemas/IssuedTenantKey"
-            }
-          }
-        }
-      },
-      "StackExchange": {
-        "description": "Verified tenant identity and its API base and credential",
-        "headers": {
-          "Cache-Control": {
-            "schema": {
-              "const": "no-store"
-            }
-          }
-        },
-        "content": {
-          "application/json": {
-            "schema": {
-              "$ref": "#/components/schemas/StackExchangeResult"
             }
           }
         }
@@ -3832,8 +3558,7 @@
                 "read",
                 "manage",
                 "import",
-                "operator",
-                "stack"
+                "operator"
               ]
             }
           }
@@ -4082,23 +3807,6 @@
           }
         ]
       },
-      "CostPage": {
-        "allOf": [
-          {
-            "$ref": "#/components/schemas/ReportPage"
-          },
-          {
-            "properties": {
-              "data": {
-                "type": "array",
-                "items": {
-                  "$ref": "#/components/schemas/CostUsageRow"
-                }
-              }
-            }
-          }
-        ]
-      },
       "LedgerUsageRow": {
         "type": "object",
         "required": [
@@ -4248,82 +3956,6 @@
             }
           }
         ]
-      },
-      "CostUsageRow": {
-        "type": "object",
-        "required": [
-          "provider",
-          "pool",
-          "model",
-          "source",
-          "unit",
-          "kind",
-          "amount",
-          "requests",
-          "input_tokens",
-          "cached_input_tokens",
-          "cache_write_input_tokens",
-          "output_tokens",
-          "throttled",
-          "last_throttle_at",
-          "by_reason"
-        ],
-        "properties": {
-          "provider": {
-            "enum": [
-              "bedrock",
-              "azure-codex"
-            ]
-          },
-          "pool": {
-            "enum": [
-              "bedrock",
-              "azure-codex"
-            ]
-          },
-          "model": {
-            "type": "string"
-          },
-          "source": {
-            "const": "price_schedule"
-          },
-          "unit": {
-            "const": "usd"
-          },
-          "kind": {
-            "enum": [
-              "estimated",
-              "unknown"
-            ]
-          },
-          "amount": {
-            "$ref": "#/components/schemas/Quantity"
-          },
-          "requests": {
-            "$ref": "#/components/schemas/Count"
-          },
-          "input_tokens": {
-            "$ref": "#/components/schemas/Count"
-          },
-          "cached_input_tokens": {
-            "$ref": "#/components/schemas/Count"
-          },
-          "cache_write_input_tokens": {
-            "$ref": "#/components/schemas/Count"
-          },
-          "output_tokens": {
-            "$ref": "#/components/schemas/Count"
-          },
-          "throttled": {
-            "$ref": "#/components/schemas/Count"
-          },
-          "last_throttle_at": {
-            "$ref": "#/components/schemas/OptionalDate"
-          },
-          "by_reason": {
-            "$ref": "#/components/schemas/Counts"
-          }
-        }
       },
       "AssignmentPage": {
         "allOf": [
@@ -5706,51 +5338,6 @@
           "key": {
             "type": "string",
             "description": "Tenant bearer credential returned at issuance only"
-          }
-        }
-      },
-      "StackExchangeRequest": {
-        "type": "object",
-        "additionalProperties": false,
-        "properties": {
-          "team_id": {
-            "type": "string"
-          },
-          "team_name": {
-            "type": "string"
-          },
-          "capabilities": {
-            "$ref": "#/components/schemas/KeyCapabilities"
-          }
-        }
-      },
-      "StackExchangeResult": {
-        "type": "object",
-        "required": [
-          "tenant_id",
-          "tenant_name",
-          "tenant_key",
-          "proxy_url",
-          "capabilities"
-        ],
-        "properties": {
-          "tenant_id": {
-            "type": "string"
-          },
-          "tenant_name": {
-            "type": "string"
-          },
-          "tenant_key": {
-            "type": "string",
-            "description": "Tenant bearer credential"
-          },
-          "proxy_url": {
-            "type": "string",
-            "format": "uri",
-            "description": "Public API base ending in /api/v2"
-          },
-          "capabilities": {
-            "$ref": "#/components/schemas/KeyCapabilities"
           }
         }
       },

@@ -9,8 +9,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"os/exec"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -27,7 +25,6 @@ import (
 	agentkimi "oddparts.dev/subrouter/internal/agents/kimi"
 	agentqwen "oddparts.dev/subrouter/internal/agents/qwen"
 	"oddparts.dev/subrouter/internal/agents/qwensubscription"
-	"oddparts.dev/subrouter/internal/broker"
 	"oddparts.dev/subrouter/internal/proxy"
 	"oddparts.dev/subrouter/internal/storepath"
 	"oddparts.dev/subrouter/selectacct"
@@ -57,8 +54,8 @@ const srHelp = `sr - Manage Subrouter accounts
 Usage:
   sr                    Show usage across all configured providers
   sr add                Ask whether to add Codex or Claude
-  sr add codex          Add Codex to the active local or hosted pool
-  sr add claude         Add Claude to the active local or hosted pool
+  sr add codex          Add Codex to the selected server or local daemon
+  sr add claude         Add Claude to the selected server or local daemon
   sr add grok           Add a Grok subscription to the local pool
   sr add-key            Add an API key account for Codex
   sr add-key --provider <name>
@@ -72,37 +69,19 @@ Usage:
   sr import             Import current ~/.codex/auth.json account
   sr list [--ids]        List accounts; --ids adds exact identifiers
   sr list --opaque-ids   List API v2 account IDs on the selected server
-  sr switch [email]     Switch active Codex account and sync OpenCode/pi
-  sr g [email]          Switch active account, sync OpenCode/pi, and restart Codex.app
-  sr gui [email]        Switch active account, sync OpenCode/pi, and restart Codex.app
-  sr gui-switch [email] Switch active account, sync OpenCode/pi, and restart Codex.app
   sr remove <account>   Remove from explicit local state; selected-server removal is not yet supported
   sr status [--json]    Show usage across all configured providers (non-interactive)
-  sr recover list [--json] [--query TEXT] [--limit N]
-                        Find interrupted local Claude sessions and task artifacts
-  sr recover show --session ID [--json]
-  sr recover prompt --session ID [--task ID]
   sr sessions [--all] [--json]
-                        List pooled Claude/Codex sessions, the account serving each
-                        one now with its 5h/weekly limits, and past account switches
-                        (alias: sr whoami)
+                        Show the selected server's session assignments (alias: sr whoami)
   sr qwen subscription login <label>
                         Add an isolated Qwen.ai Plus/Pro subscription
   sr qwen login [--console-account <email-or-label>] <account>
                         Authorize live Lite/Pro and quota status for one Token Plan
-  sr qwen [args]        Run Qwen Code through the selected Token Plan pool
-  sr qwen --account [account] [-- args]
-                        Run pinned to one Qwen account with no account failover
-  sr qwen proxy [args]  Explicit launcher alias for sr qwen
   sr kimi login <label> Add an isolated Kimi subscription account
-  sr kimi [args]        Run Kimi Code through the selected Kimi pool
-  sr kimi --account [account] [-- args]
-                        Run pinned to one Kimi account with no account failover
-  sr kimi proxy [args]  Explicit launcher alias for sr kimi
   sr kimi list          List Kimi CLI and managed subscription accounts
   sr kimi remove <label>
                         Remove one managed Kimi subscription account
-  sr pick               Switch to the recommended account, failing if none has quota
+  sr pick               Show the recommended account, failing if none has quota
   sr reset [email]      Redeem a rate-limit reset credit (pick best, or --all, or --dry-run)
   sr usage [days]       Refresh and show API-key spend
   sr trace <email>      Show OAuth refresh breadcrumbs for an account
@@ -113,41 +92,23 @@ Usage:
   sr codex migrate-isolation [--device-auth]
                         Re-enroll legacy OAuth accounts without changing local Codex auth
   sr codex enroll-isolated --retiring-state-dir PATH [--device-auth] [--only ACCOUNT]...
-                        Enroll the full isolated candidate by default; repeat --only for
-                        validation-only accounts (partial candidates cannot activate)
+                        Enroll all retiring accounts, or repeat --only to select accounts
   sr daemon bind-state <absolute-state-dir>
-                        Bind loopback CLI relays to an isolated supervised daemon store
+                        Select the private data socket for a local server store
   sr daemon unbind-state
                         Remove the loopback serving-store binding
-  sr az status          Show whether the Azure Codex fallback is armed
-  sr az test [model]    Prove the Azure route with one forced request
-  sr az codex [args]    Run Codex exclusively on Azure (alias: sr azure codex)
-  sr oai codex [args]   Run Codex with OpenAI API keys (alias: sr openai codex)
 
-Getting started:
-  sr login              Authenticate with cmux.com through Stack Auth
-                        Use --hosted-url for a staging public origin
-  sr add codex          Add a Codex account to hosted cmux
-  sr add claude         Add a Claude account to hosted cmux
-  sr logout             Revoke this machine's cmux.com session
-  sr remote -v          List local, cmux hosted, and self-hosted remotes
+  sr remote -v          List the local daemon and named servers
   sr remote use local   Route agents through this computer
-  sr remote use cmux    Route agents through hosted cmux
   sr remote add <name> <url>
                         Add a self-hosted Subrouter
   sr remote use <name>  Route agents through a self-hosted Subrouter
 
 Advanced setup:
-  sr setup              Install the local daemon and verify it
-  sr setup --storage local
-                        Install the daemon with credentials kept on this machine
   sr storage            Show the active credential source
-  sr storage hosted     Use credentials hosted for the selected Stack team
   sr storage local      Keep and use credentials only on this machine
-  sr storage legacy     Use the selected legacy remote Subrouter server
-  sr team list          List available Stack teams
-  sr team use <team>    Select the team whose accounts this machine uses
-  sr account list       List credentials shared with the selected team
+  sr storage legacy     Use the selected named server
+  sr account list       List accounts on the selected server
   sr account disable <provider> <account-id>
                         Disable one account on the selected self-hosted server
   sr account enable <provider> <account-id>
@@ -163,59 +124,19 @@ Advanced setup:
   sr account rename claude <account-id> <new-name>
                         Rename a subscription profile without moving its credential
                         Use id:<account-id> to address an API v2 account
-  sr account import --only <label>
-                        Copy one local credential for a canary
-  sr account import --all
-                        Copy every local Codex, Claude, and API-key account
-  sr account repair <id>
-                        Replace a broken shared credential in place
-  sr doctor             Diagnose login, team, daemon, and credential access
-  sr cleanup            Remove the local daemon (--yes to apply, --purge for credentials)
+  sr doctor             Check the selected server and credential access
   sr version            Print build version, commit, and build date
   sr update             Install the latest release (--check, --version vX.Y.Z)
   sr rollback           Restore the binary replaced by the last update (--to, --list)
 
-Running agents:
-  sr codex [args]       Run codex through Subrouter
-  sr codex --account [ACCOUNT] [-- args]
-                        Pin one Codex account (no failover); omit ACCOUNT for a picker
-                        showing each account's health and usage
-  sr codex --persist-capacity [args]
-                        Retry "model at capacity" every 1s, for the longer of 2m and the
-                        daemon's same-account wait (default 4m), even with a fallback;
-                        the daemon must allow it (SUBROUTER_CODEX_OVERLOAD_FAILOVER=1
-                        or SUBROUTER_CODEX_CAPACITY_RETRY_HEADER=1)
-  sr codex --retry-interval 2s --retry-max-wait 4m [args]
-                        Shape the same-account "model at capacity" wait (default: ~9s
-                        gaps for up to 4m, failover off; interval 500ms-60m, max-wait
-                        up to 60m); same daemon opt-in as --persist-capacity
-  sr claude             Pick a preferred account, then run pooled with failover
-  sr claude --retry-interval 2s --retry-max-wait 20m [...]
-                        Shape the pooled same-account overload wait (default: 15s gaps
-                        for up to 8m; interval 500ms-60m, max-wait up to 60m);
-                        the daemon must set SUBROUTER_CLAUDE_OVERLOAD_RETRY_HEADER=1
-  sr claude proxy [options] [args...]
-                        Run pooled using the server's current recommendation
-  sr claude proxy --account [profile]
-                        Run pinned to one Claude profile with no account failover
-  sr gemini             Manage Gemini profiles (routing scaffold only)
-  sr antigravity        Launch or manage native AGY OAuth profiles
-  sr agy                Launch AGY through the pooled Cloud Code route (use --account to pin; plain agy stays direct)
-  sr kimi [args]        Run Kimi Code through Subrouter (plain kimi stays direct)
-  sr qwen [args]        Run Qwen Code through Subrouter (plain qwen stays direct)
-  sr <kimi|qwen> --account [account] [-- args]
-                        Pin this process with no account failover
-  sr kimi proxy [args]  Explicit launcher alias for sr kimi
-  sr qwen proxy [args]  Explicit launcher alias for sr qwen
-
-                        Make another machine of yours use this pool (installs sr there)
-  sr host status [<ssh-host>]
-  sr host watch         Live pool health for attached hosts; in a cmux Dock pane it also labels their workspaces
-  sr host detach <ssh-host>
+Provider accounts:
+  sr claude             Manage Claude accounts
+  sr antigravity        Manage Antigravity accounts
+  sr agy add <label>    Enroll the current AGY Google login
 
   sr server             Legacy form of sr remote
   sr server add <name> --url <url> [--default]
-  sr server use <name|local> [--no-codex-config]
+  sr server use <name|local>
   sr server rename <old> <new>
   sr server login <name> [--device-auth]
   sr server sync <name> [--device-auth] [--yes]
@@ -230,14 +151,6 @@ Running agents:
   sr remove-admin-key <label>
   sr attach-project <api-key-label> [--project-id <id-or-name>]
 
-  sr claude             Interactively launch pooled Claude through Subrouter
-  sr claude-aws [--model fable] [claude args...]
-                        Launch Claude Code on AWS Bedrock via the server (Fable 5)
-  sr claude-direct [claude args...]
-                        Launch Claude Code directly on Anthropic (bypass subrouter)
-  sr spend              Show AWS Bedrock spend tracked by the server
-  sr gemini             Manage Gemini profiles
-
 These account commands also work at top level as subrouter <command> and sr <command>.
 The subrouter cx <command> form is kept as a compatibility alias.
 `
@@ -248,26 +161,16 @@ type srRunner struct {
 	// useServingAPI is enabled by the real CLI entrypoint. Direct unit runners
 	// leave it false so injected stores remain hermetic and never contact a
 	// developer's live loopback daemon.
-	useServingAPI               bool
-	in                          io.Reader
-	out                         io.Writer
-	errOut                      io.Writer
-	client                      *http.Client
-	qwenConsoleAuthorize        func(context.Context, io.Writer) (agentqwen.ConsoleCredential, error)
-	qwenQuotaAuthorize          func(context.Context, io.Writer, string) (qwensubscription.QuotaSession, error)
-	cmd                         srCommandRunner
-	kimi                        srKimiUsageStore
-	grok                        srGrokStore
-	withCodexRefreshPublication func(context.Context, string, func(func() error) error) error
-	// overloadRetryHeader is the X-Subrouter-Retry value a pooled Claude
-	// launch sends (sr claude --retry-interval/--retry-max-wait).
-	overloadRetryHeader string
-	// sessionLaunchID names this pooled launch in the local session ledger
-	// (see sr_session_ledger.go). Empty when the launch is not recorded.
-	sessionLaunchID string
-	// cloudLoginPollInterval spaces cmux.com approval polls. Zero uses
-	// srCloudLoginPollInterval; tests shorten it.
-	cloudLoginPollInterval time.Duration
+	useServingAPI        bool
+	in                   io.Reader
+	out                  io.Writer
+	errOut               io.Writer
+	client               *http.Client
+	qwenConsoleAuthorize func(context.Context, io.Writer) (agentqwen.ConsoleCredential, error)
+	qwenQuotaAuthorize   func(context.Context, io.Writer, string) (qwensubscription.QuotaSession, error)
+	cmd                  srCommandRunner
+	kimi                 srKimiUsageStore
+	grok                 srGrokStore
 }
 
 type srGrokStore interface {
@@ -281,10 +184,6 @@ type srGrokStore interface {
 
 type srKimiUsageStore interface {
 	proxy.OAuthUsageSource
-}
-
-type srSwitchOptions struct {
-	restartCodexGUI bool
 }
 
 type srUsageRow struct {
@@ -393,116 +292,90 @@ func normalizeProviderAddArgs(args []string) []string {
 }
 
 func (r srRunner) run(ctx context.Context, args []string) error {
-	return r.explainHostRouteError(r.runCommand(withSRV2Discovery(ctx), args))
-}
-
-func (r srRunner) runCommand(ctx context.Context, args []string) error {
+	ctx = withSRV2Discovery(ctx)
 	args = normalizeProviderAddArgs(args)
 	// Bare sr prints the status table when a server answers, so `sr --json`
 	// is the machine-readable form of that same view.
 	if len(args) == 1 && args[0] == "--json" {
 		args = []string{"status", "--json"}
 	}
-	// Keep recovery commands available when cloud.json is malformed. Login can
-	// replace it after a successful device flow, while help, doctor, and cleanup
-	// need no valid cloud state to explain or remove the broken installation.
+	// Recovery commands still run when credential settings cannot be loaded.
 	if len(args) > 0 {
 		switch args[0] {
 		case "help", "-h", "--help":
 			fmt.Fprint(r.out, srHelp)
 			return nil
-		case "login":
-			return r.cloudLogin(ctx, args[1:])
-		case "logout":
-			return r.cloudLogout(ctx)
 		case "storage":
-			return r.cloudStorage(args[1:])
-		case "setup":
-			return r.cloudSetup(ctx, args[1:])
-		case "cleanup":
-			return runCleanup(r.store, args[1:], r.out)
+			return r.storage(args[1:])
 		case "doctor":
 			return runDoctor(ctx, r.store, r.out)
+		case "server", "servers":
+			return r.server(ctx, args[1:])
+		case "remote", "remotes":
+			return r.remote(ctx, args[1:])
+		case "tenant", "tenants":
+			return r.tenant(ctx, args[1:])
+		case "account", "accounts":
+			return r.account(ctx, args[1:])
 		case "codex":
 			if isCodexAccountCommand(args) {
 				return r.codexAccount(ctx, args[1:])
 			}
 		case "kimi":
-			if len(args) > 1 && (args[1] == "help" || args[1] == "-h" || args[1] == "--help") {
+			if !isKimiManagementCommand(args[1:]) || args[1] == "help" || args[1] == "-h" || args[1] == "--help" {
 				return r.kimiCommand(ctx, args[1:])
 			}
-			if !isKimiManagementCommand(args[1:]) {
-				launchArgs := args[1:]
-				if len(launchArgs) > 0 && launchArgs[0] == "proxy" {
-					launchArgs = launchArgs[1:]
-				}
-				return r.launchKimiProxy(ctx, launchArgs)
-			}
 		case "qwen":
-			if len(args) > 1 && (args[1] == "help" || args[1] == "-h" || args[1] == "--help") {
+			if !isQwenManagementCommand(args[1:]) || args[1] == "help" || args[1] == "-h" || args[1] == "--help" {
 				return r.qwen(ctx, args[1:])
 			}
-			if !isQwenManagementCommand(args[1:]) {
-				launchArgs := args[1:]
-				if len(launchArgs) > 0 && launchArgs[0] == "proxy" {
-					launchArgs = launchArgs[1:]
-				}
-				return r.launchQwenProxy(ctx, launchArgs)
-			}
 		case "antigravity", "agy":
-			if len(args) > 1 && (args[1] == "help" || args[1] == "-h" || args[1] == "--help") {
+			if !isAntigravityManagementCommand(args[1:]) ||
+				args[1] == "help" || args[1] == "-h" || args[1] == "--help" {
 				return r.antigravityManage(ctx, args[1:])
-			}
-			if !isAntigravityManagementCommand(args[1:]) {
-				return r.antigravityCommand(ctx, args[1:])
 			}
 		}
 	}
 	if len(args) == 0 {
-		return r.defaultInteractive(ctx, srSwitchOptions{})
+		args = []string{"status"}
 	}
 	if args[0] == "key-credit" || args[0] == "key-credits" {
 		return r.keyCredit(ctx, args[1:])
 	}
-	var source broker.CredentialSource
+	var source credentialSource
 	// A named server in the environment is an explicit, one-command target.
 	// Honor it before the persisted credential source so wrappers such as
 	// `SUBROUTER_SERVER=gcp-staging sr add` upload directly to that server
-	// even when this machine normally uses the team vault. explicitServerTarget
+	// even when this machine normally uses the local daemon. explicitServerTarget
 	// owns the SUBROUTER_SERVER / SUBROUTER_CODEX_SERVER precedence so this
 	// check and selectedRemoteServer can never disagree on the target.
 	if target := explicitServerTarget(); target != "" && shouldRouteSRCommand(args[0]) {
 		if isLocalServerName(target) {
-			source = broker.CredentialSourceLocal
+			source = credentialSourceLocal
 		} else if handled, err := r.runSelectedRemoteAccountCommand(ctx, args); handled {
 			return err
 		}
 	}
 	if source == "" {
-		config, err := cloudModeConfig()
+		config, err := loadRoutingConfig()
 		if err != nil {
 			return fmt.Errorf("load credential storage: %w", err)
 		}
 		source = config.EffectiveCredentialSource()
 	}
-	if source == broker.CredentialSourceTeam || source == broker.CredentialSourceHosted {
-		if handled, err := r.runTeamCredentialCommand(ctx, args); handled {
-			return err
-		}
-	}
-	if source == broker.CredentialSourceLegacy && shouldRouteSRCommand(args[0]) && !explicitLocalStateAuthority() {
+	if source == credentialSourceNamedServer && shouldRouteSRCommand(args[0]) && !explicitLocalStateAuthority() {
 		if handled, err := r.runSelectedRemoteAccountCommand(ctx, args); handled {
 			return err
 		}
 	}
-	if r.useServingAPI && (source == broker.CredentialSourceLocal || source == broker.CredentialSourceLegacy) && servingAPIAccountCommand(args[0]) && !explicitLocalStateAuthority() {
+	if r.useServingAPI && (source == credentialSourceLocal || source == credentialSourceNamedServer) && servingAPIAccountCommand(args[0]) && !explicitLocalStateAuthority() {
 		var server srServerConfig
 		var err error
 		routeToServingAPI := true
-		localServingAuthority := source == broker.CredentialSourceLocal
+		localServingAuthority := source == credentialSourceLocal
 		var localAuthority localServingStoreAuthority
-		if source == broker.CredentialSourceLocal {
-			server, localAuthority, err = r.readyLocalServingServerWithAuthority(ctx, defaultDaemonStarter())
+		if source == credentialSourceLocal {
+			server, localAuthority, err = r.readyLocalServingServerWithAuthority(ctx)
 			if err != nil {
 				return err
 			}
@@ -525,14 +398,14 @@ func (r srRunner) runCommand(ctx context.Context, args []string) error {
 				return err
 			}
 			if !ok {
-				server, localAuthority, err = r.readyLocalServingServerWithAuthority(ctx, defaultDaemonStarter())
+				server, localAuthority, err = r.readyLocalServingServerWithAuthority(ctx)
 				if err != nil {
 					return err
 				}
 				localServingAuthority = true
 			}
 		}
-		if localServingAuthority && source == broker.CredentialSourceLegacy && localOnboardingCommand(args) {
+		if localServingAuthority && source == credentialSourceNamedServer && localOnboardingCommand(args) {
 			if !serverHasAccountImportCredential(server) && !localAuthority.accountImportEnabled {
 				routeToServingAPI = false
 			}
@@ -544,38 +417,14 @@ func (r srRunner) runCommand(ctx context.Context, args []string) error {
 	switch args[0] {
 	case "add":
 		return r.addProvider(ctx, args[1:])
-	case "logout":
-		return r.cloudLogout(ctx)
-	case "team":
-		return r.cloudTeam(ctx, args[1:])
-	case "account", "accounts":
-		return r.account(ctx, args[1:])
 	case "storage":
-		return r.cloudStorage(args[1:])
+		return r.storage(args[1:])
 	case "add-key", "add-api-key":
 		return r.addKey(ctx, args[1:])
 	case "import":
 		return r.importActive(ctx)
 	case "list", "ls":
 		return r.list(args[1:])
-	case "switch", "use":
-		selector, opts, err := parseSRSwitchArgs(args[1:], srSwitchOptions{})
-		if err != nil {
-			return err
-		}
-		if selector == "" {
-			return r.defaultInteractive(ctx, opts)
-		}
-		return r.switchAccount(ctx, selector, opts)
-	case "g", "gui", "gui-switch", "gui-use":
-		selector, opts, err := parseSRSwitchArgs(args[1:], srSwitchOptions{restartCodexGUI: true})
-		if err != nil {
-			return err
-		}
-		if selector == "" {
-			return r.defaultInteractive(ctx, opts)
-		}
-		return r.switchAccount(ctx, selector, opts)
 	case "remove", "rm":
 		if len(args) < 2 {
 			return fmt.Errorf("usage: subrouter remove <account>")
@@ -589,8 +438,6 @@ func (r srRunner) runCommand(ctx context.Context, args []string) error {
 		return r.status(ctx, opts)
 	case "sessions", "whoami":
 		return r.sessions(ctx, args[1:])
-	case "recover":
-		return runRecoveryCommand(args[1:], r.out)
 	case "codex":
 		return r.codexAccount(ctx, args[1:])
 	case "qwen":
@@ -600,7 +447,7 @@ func (r srRunner) runCommand(ctx context.Context, args []string) error {
 	case "antigravity", "agy":
 		return r.antigravityManage(ctx, args[1:])
 	case "pick":
-		return r.pick(ctx, srSwitchOptions{})
+		return r.pick(ctx)
 	case "reset":
 		return r.reset(ctx, args[1:])
 	case "usage":
@@ -636,37 +483,15 @@ func (r srRunner) runCommand(ctx context.Context, args []string) error {
 			projectID = args[idx+1]
 		}
 		return r.attachProject(ctx, args[1], projectID)
-	case "server", "servers":
-		return r.server(ctx, args[1:])
-	case "host", "hosts":
-		return r.host(ctx, args[1:])
-	case "remote", "remotes":
-		return r.remote(ctx, args[1:])
-	case "tenant", "tenants":
-		return r.tenant(ctx, args[1:])
 	case "help", "-h", "--help":
 		fmt.Fprint(r.out, srHelp)
 		return nil
 	case "daemon":
-		return runDaemonCommand(ctx, args[1:], r.store, r.out, r.errOut)
-	case "setup":
-		return r.cloudSetup(ctx, args[1:])
+		return runDaemonCommand(ctx, args[1:], r.store, r.out)
 	case "claude":
 		return r.claude(ctx, args[1:])
-	case "claude-aws":
-		return r.claudeAWS(ctx, args[1:])
-	case "claude-direct":
-		return r.claudeDirect(ctx, args[1:])
-	case "spend", "cost":
-		return r.spend(ctx)
 	case "errors", "error":
 		return r.upstreamErrors(ctx, args[1:])
-	case "gemini":
-		return r.gemini(args[1:])
-	case "oai", "openai":
-		return r.openai(ctx, args[1:])
-	case "az", "azure":
-		return r.az(ctx, args[1:])
 	default:
 		if strings.Contains(args[0], "@") {
 			return r.statusOne(ctx, args[0])
@@ -722,7 +547,7 @@ func isAntigravityManagementCommand(args []string) bool {
 		return false
 	}
 	switch args[0] {
-	case "help", "-h", "--help", "add", "import", "list", "ls", "recover", "remove", "rm":
+	case "help", "-h", "--help", "add", "import", "list", "ls", "remove", "rm":
 		return true
 	default:
 		return false
@@ -752,103 +577,26 @@ func (r srRunner) runSelectedRemoteAccountCommand(ctx context.Context, args []st
 
 func shouldRouteSRCommand(command string) bool {
 	switch command {
-	case "server", "servers", "remote", "remotes", "tenant", "tenants", "codex", "claude", "claude-aws", "claude-direct", "spend", "cost", "gemini", "az", "azure", "oai", "openai", "recover", "help", "-h", "--help":
+	case "server", "servers", "remote", "remotes", "tenant", "tenants", "codex", "claude", "sessions", "whoami", "help", "-h", "--help":
 		return false
-	// Setup, cleanup and doctor act on this machine, never the remote server.
-	case "setup", "cleanup", "daemon", "doctor", "login", "logout", "team", "account", "accounts", "storage", "host", "hosts":
+	case "daemon", "doctor", "account", "accounts", "storage":
 		return false
 	default:
 		return true
 	}
 }
 
-func (r srRunner) runTeamCredentialCommand(
-	ctx context.Context,
-	args []string,
-) (bool, error) {
-	switch args[0] {
-	case "list", "ls":
-		showIDs, err := r.accountListIDs(args[1:])
-		if err != nil {
-			return true, err
-		}
-		if showIDs {
-			return true, r.cloudAccount(ctx, []string{"list"})
-		}
-		return true, r.cloudStatus(ctx)
-	case "status":
-		opts, err := r.parseStatusArgs(args[1:])
-		if err != nil {
-			return true, err
-		}
-		ctx = withSRObservationRefresh(ctx, opts.refresh)
-		if opts.json {
-			return true, r.cloudStatusJSON(ctx)
-		}
-		return true, r.cloudStatus(ctx)
-	case "usage":
-		return true, r.cloudStatus(ctx)
-	case "add":
-		_, _, client, err := loadCloudClient(true)
-		if err != nil {
-			return true, err
-		}
-		providerArgs := args[1:]
-		if len(providerArgs) == 0 {
-			chosen, chooseErr := r.promptProvider()
-			if chooseErr != nil {
-				return true, chooseErr
-			}
-			providerArgs = []string{chosen}
-		}
-		return true, r.cloudAccountAdd(ctx, client, providerArgs)
-	case "add-key", "add-api-key":
-		provider, err := parseAddKeyProviderArgs(r.programOrSubrouter()+" add-key", r.errOut, args[1:])
-		if err != nil {
-			return true, err
-		}
-		if provider != accounts.ProviderCodex {
-			return true, fmt.Errorf("hosted credential storage does not support %s API keys; use 'sr storage local' or a self-hosted remote", provider)
-		}
-		_, _, client, err := loadCloudClient(true)
-		if err != nil {
-			return true, err
-		}
-		return true, r.cloudAccountAdd(ctx, client, []string{"openai-key"})
-	case "import":
-		_, _, client, err := loadCloudClient(true)
-		if err != nil {
-			return true, err
-		}
-		return true, r.cloudAccountImport(ctx, client, args[1:])
-	case "qwen":
-		return true, r.cloudQwen(ctx, args[1:])
-	case "kimi":
-		return true, fmt.Errorf("hosted Kimi profile management is not available yet; use 'sr remote use local' or a self-hosted server")
-	case "agy", "antigravity":
-		return true, fmt.Errorf("hosted Antigravity profile management is not available yet; use 'sr remote use local' or a self-hosted server")
-	case "remove", "rm":
-		return true, r.cloudAccount(ctx, args)
-	case "switch", "use", "g", "gui", "gui-switch", "gui-use", "pick", "reset":
-		return true, fmt.Errorf(
-			"hosted cmux selects an account per request; use 'sr account list' or switch with 'sr remote use local'",
-		)
-	default:
-		return false, nil
-	}
-}
-
 func (r srRunner) runRemoteAccountCommand(ctx context.Context, server srServerConfig, args []string) error {
 	command := args[0]
 	switch command {
-	case "add", "login":
-		if command == "add" && len(args) > 1 && (strings.EqualFold(args[1], "claude") || strings.EqualFold(args[1], "anthropic")) {
+	case "add":
+		if len(args) > 1 && (strings.EqualFold(args[1], "claude") || strings.EqualFold(args[1], "anthropic")) {
 			return r.addClaudeToServer(ctx, server, args[2:])
 		}
-		if command == "add" && len(args) > 1 && (strings.EqualFold(args[1], "kimi") || strings.EqualFold(args[1], "moonshot")) {
+		if len(args) > 1 && (strings.EqualFold(args[1], "kimi") || strings.EqualFold(args[1], "moonshot")) {
 			return r.kimiRemote(ctx, server, append([]string{"login"}, args[2:]...))
 		}
-		if command == "add" && len(args) > 1 && (strings.EqualFold(args[1], "grok") || strings.EqualFold(args[1], "xai")) {
+		if len(args) > 1 && (strings.EqualFold(args[1], "grok") || strings.EqualFold(args[1], "xai")) {
 			return r.unsupportedRemoteCommand(command, server, "self-hosted Grok subscription import is not available yet; use 'sr remote use local' and then 'sr add grok'")
 		}
 		loginArgs := args[1:]
@@ -889,15 +637,6 @@ func (r srRunner) runRemoteAccountCommand(ctx context.Context, server srServerCo
 		return r.kimiRemote(ctx, server, args[1:])
 	case "agy", "antigravity":
 		return r.antigravityRemote(ctx, server, args[1:])
-	case "switch", "use", "g", "gui", "gui-switch", "gui-use":
-		selector, _, err := parseSRSwitchArgs(args[1:], srSwitchOptions{})
-		if err != nil {
-			return err
-		}
-		if selector == "" {
-			return r.serverStatusFor(ctx, server)
-		}
-		return r.unsupportedRemoteCommand(command, server, "remote servers select accounts per session; use SUBROUTER_CODEX_ACCOUNT_ID for a one-off forced account")
 	case "import":
 		return r.unsupportedRemoteCommand(command, server, "copying a local refresh-token chain to a server is unsafe; use "+r.programOrSubrouter()+" add or "+r.programOrSubrouter()+" server sync "+server.Name)
 	case "remove", "rm", "trace", "breadcrumbs", "why", "add-admin-key", "list-admin-keys", "admin-keys", "remove-admin-key", "attach-project":
@@ -1020,8 +759,6 @@ func (r srRunner) promptProvider() (string, error) {
 			strings.TrimSpace(line), r.program, r.program)
 	}
 }
-
-func (r srRunner) add(ctx context.Context) error { return r.addCodex(ctx, false) }
 
 func (r srRunner) addCodex(ctx context.Context, deviceAuth bool) error {
 	auth, _, err := r.isolatedCodexLogin(ctx, deviceAuth)
@@ -1157,55 +894,6 @@ func (r srRunner) importActive(ctx context.Context) error {
 	return nil
 }
 
-func (r srRunner) autoImportIfEmpty(ctx context.Context) error {
-	all, err := r.store.ListStored()
-	if err != nil || len(all) > 0 {
-		return err
-	}
-	// Kimi and Grok OAuth credentials live outside the Codex store. They still
-	// make this a configured provider installation, so status/pick must not try
-	// to bootstrap an unrelated Codex account first. A source error also proves
-	// that provider state exists (for example, an unreadable credential), and
-	// fetchUsageRows will surface that error in its own provider section.
-	kimiStore := r.kimi
-	if kimiStore == nil {
-		kimiStore = agentkimi.ServingStore()
-	}
-	if providerAccounts, providerErr := kimiStore.ListAccounts(ctx); len(providerAccounts) > 0 || providerErr != nil {
-		return nil
-	}
-	grokStore := r.grok
-	if grokStore == nil {
-		defaultStore := agentgrok.DefaultStore()
-		grokStore = defaultStore
-	}
-	if providerAccounts, providerErr := grokStore.ListAccounts(ctx); len(providerAccounts) > 0 || providerErr != nil {
-		return nil
-	}
-	if listed, err := (qwensubscription.Store{}).ListAccounts(ctx); len(listed) > 0 || err != nil {
-		return nil
-	}
-	// PublishAccountDiskMutation deliberately publishes before invoking the
-	// mutation so a committed credential change can never be missed. Avoid
-	// entering that transaction when Codex has no active auth to import.
-	ready, activeErr := activeCodexOAuthImportReady()
-	if activeErr != nil || !ready {
-		return activeErr
-	}
-	var account accounts.StoredCodexAccount
-	var imported bool
-	err = proxy.PublishAccountDiskMutation(ctx, r.store.StoreDir(), func() (bool, error) {
-		var importErr error
-		account, _, importErr = r.store.ImportActive()
-		imported = importErr == nil && strings.TrimSpace(account.Email) != ""
-		return imported, importErr
-	})
-	if err == nil && imported {
-		fmt.Fprintf(r.out, "Auto-imported active account: %s\n\n", account.DisplayName())
-	}
-	return nil
-}
-
 // activeCodexOAuthImportReady mirrors ImportActive's non-mutating validation.
 // Keeping this check outside PublishAccountDiskMutation avoids advertising a
 // new account generation when there is no importable Codex OAuth credential.
@@ -1222,18 +910,6 @@ func activeCodexOAuthImportReady() (bool, error) {
 		return false, fmt.Errorf("could not extract email from current auth token")
 	}
 	return true, nil
-}
-
-func (r srRunner) publishActiveSync(ctx context.Context) error {
-	return proxy.PublishAccountDiskMutation(ctx, r.store.StoreDir(), func() (bool, error) {
-		if err := r.store.SyncActiveToStore(); err != nil {
-			return false, err
-		}
-		// SyncActiveToStore intentionally has no changed return. Publishing an
-		// unchanged generation is harmless and prevents a rotated active token
-		// from remaining stale in a running worker.
-		return true, nil
-	})
 }
 
 func (r srRunner) accountListIDs(args []string) (bool, error) {
@@ -1402,7 +1078,7 @@ func appendKV(parts *[]string, key, value string) {
 
 func (r srRunner) status(ctx context.Context, opts srStatusOptions) error {
 	ctx = withSRObservationRefresh(ctx, opts.refresh)
-	config, err := cloudModeConfig()
+	config, err := loadRoutingConfig()
 	if err != nil {
 		return err
 	}
@@ -1412,12 +1088,7 @@ func (r srRunner) status(ctx context.Context, opts srStatusOptions) error {
 	}
 	source := config.EffectiveCredentialSource()
 	switch source {
-	case broker.CredentialSourceTeam:
-		if opts.json {
-			return r.cloudStatusJSON(ctx)
-		}
-		return r.cloudStatus(ctx)
-	case broker.CredentialSourceLegacy:
+	case credentialSourceNamedServer:
 		if explicitLocalStateAuthority() {
 			break
 		}
@@ -1429,16 +1100,16 @@ func (r srRunner) status(ctx context.Context, opts srStatusOptions) error {
 		if !r.useServingAPI {
 			break
 		}
-		server, err := r.readyLocalServingServer(ctx, defaultDaemonStarter())
+		server, err := r.readyLocalServingServer(ctx)
 		if err != nil {
 			return err
 		}
 		return serverStatus(ctx, server)
-	case broker.CredentialSourceLocal:
+	case credentialSourceLocal:
 		if explicitLocalStateAuthority() || !r.useServingAPI {
 			break
 		}
-		server, err := r.readyLocalServingServer(ctx, defaultDaemonStarter())
+		server, err := r.readyLocalServingServer(ctx)
 		if err != nil {
 			return err
 		}
@@ -1455,7 +1126,6 @@ func (r srRunner) status(ctx context.Context, opts srStatusOptions) error {
 		return err
 	}
 	displayUsageRows(r.out, rows, false)
-	printKimiCLIOnlyStatusHint(r.out, rows)
 	return nil
 }
 
@@ -1463,36 +1133,7 @@ func explicitLocalStateAuthority() bool {
 	return strings.TrimSpace(os.Getenv("SUBROUTER_STATE_DIR")) != ""
 }
 
-func printKimiCLIOnlyStatusHint(out io.Writer, rows []srUsageRow) {
-	if out == nil {
-		return
-	}
-	hasKimiPool := false
-	for _, row := range rows {
-		if row.provider != accounts.ProviderKimi {
-			continue
-		}
-		hasKimiPool = true
-		if row.authMode == accounts.AuthModeOAuth {
-			fmt.Fprintln(out, "Plain 'kimi' uses the local direct login; use 'sr kimi' for the managed Subrouter pool.")
-			return
-		}
-	}
-	if hasKimiPool {
-		fmt.Fprintln(out, "Plain 'kimi' uses its local direct configuration; use 'sr kimi' for the routed Subrouter Kimi key pool.")
-		return
-	}
-	_, ok, err := agentkimi.DefaultStore().ReadLocalCredential(time.Now())
-	if err != nil || !ok {
-		return
-	}
-	fmt.Fprintln(out, "The plain 'kimi' login is direct. Run 'sr kimi login <label>' to add a managed account, then use 'sr kimi'.")
-}
-
 func (r srRunner) statusOne(ctx context.Context, selector string) error {
-	if err := r.autoImportIfEmpty(ctx); err != nil {
-		return err
-	}
 	all, err := r.fetchUsageRows(ctx)
 	if err != nil {
 		return err
@@ -1512,10 +1153,7 @@ func (r srRunner) statusOne(ctx context.Context, selector string) error {
 	return nil
 }
 
-func (r srRunner) pick(ctx context.Context, opts srSwitchOptions) error {
-	if err := r.autoImportIfEmpty(ctx); err != nil {
-		return err
-	}
+func (r srRunner) pick(ctx context.Context) error {
 	rows, err := r.fetchUsageRows(ctx)
 	if err != nil {
 		return err
@@ -1533,164 +1171,8 @@ func (r srRunner) pick(ctx context.Context, opts srSwitchOptions) error {
 		}
 		return fmt.Errorf("no recommended account has quota for a new session")
 	}
-	if target.active {
-		displayUsageRows(r.out, []srUsageRow{*target}, false)
-		fmt.Fprintf(r.out, "Already using recommended account: %s\n", displayUsageAccountName(*target))
-		return nil
-	}
-	if err := ensureUsageRowSwitchable(*target); err != nil {
-		return err
-	}
 	displayUsageRows(r.out, []srUsageRow{*target}, false)
-	if err := r.switchAccount(ctx, target.email, opts); err != nil {
-		return err
-	}
-	fmt.Fprintf(r.out, "Picked recommended account: %s\n", displayUsageAccountName(*target))
-	return nil
-}
-
-func (r srRunner) defaultInteractive(ctx context.Context, opts srSwitchOptions) error {
-	config, err := cloudModeConfig()
-	if err != nil {
-		return err
-	}
-	switch config.EffectiveCredentialSource() {
-	case broker.CredentialSourceTeam:
-		return r.cloudStatus(ctx)
-	case broker.CredentialSourceHosted:
-		if !explicitLocalServerTarget() {
-			return r.cloudStatus(ctx)
-		}
-	case broker.CredentialSourceLegacy:
-		if server, ok, err := r.defaultRemoteServer(); err != nil {
-			return err
-		} else if ok {
-			return r.serverStatus(ctx, defaultSRServerStore(r.store), server.Name)
-		}
-		if r.useServingAPI && !explicitLocalStateAuthority() {
-			server, err := r.readyLocalServingServer(ctx, defaultDaemonStarter())
-			if err != nil {
-				return err
-			}
-			return r.serverStatusFor(ctx, server)
-		}
-	case broker.CredentialSourceLocal:
-		if r.useServingAPI && !explicitLocalStateAuthority() {
-			server, err := r.readyLocalServingServer(ctx, defaultDaemonStarter())
-			if err != nil {
-				return err
-			}
-			return r.serverStatusFor(ctx, server)
-		}
-	}
-	if err := r.autoImportIfEmpty(ctx); err != nil {
-		return err
-	}
-	rows, err := r.fetchUsageRows(ctx)
-	if err != nil {
-		return err
-	}
-	if len(rows) == 0 {
-		fmt.Fprintln(r.out, "No accounts configured. Run 'subrouter add' to add one.")
-		return nil
-	}
-	switched, err := r.autoSwitchExhaustedActive(ctx, rows, opts)
-	if err != nil {
-		return err
-	}
-	if switched {
-		rows, err = r.fetchUsageRows(ctx)
-		if err != nil {
-			return err
-		}
-	}
-	allCooked := allOAuthRowsCooked(rows)
-	allBlocked := allOAuthRowsBlockedForNewSession(rows)
-	if allCooked {
-		fmt.Fprintln(r.out)
-		fmt.Fprintln(r.out, "All of your OAuth accounts are cooked. Every usable 7d window is fully consumed, so sr will keep the current active account and will not switch.")
-	} else if allBlocked {
-		fmt.Fprintln(r.out)
-		fmt.Fprintln(r.out, "All of your OAuth accounts are unavailable for new sessions. Usable windows are exhausted, so sr will keep the current active account and will not switch.")
-	}
-	displayUsageRows(r.out, rows, true)
-	if switched {
-		return nil
-	}
-	if allCooked || allBlocked || !hasSwitchableUsageRows(rows) {
-		return nil
-	}
-
-	reader := bufio.NewReader(r.in)
-	answer, err := promptLine(r.out, reader, "Switch to (#): ")
-	if err != nil {
-		return err
-	}
-	answer = strings.TrimSpace(answer)
-	if answer == "" {
-		return nil
-	}
-	index, isNumber, err := parsePickerNumber(answer, len(rows))
-	if err != nil {
-		return err
-	}
-	if isNumber {
-		row := rows[index]
-		if err := ensureUsageRowSwitchable(row); err != nil {
-			return err
-		}
-		return r.switchAccount(ctx, row.email, opts)
-	}
-	return r.switchAccount(ctx, answer, opts)
-}
-
-// parsePickerNumber interprets a "# or name" picker answer. A whole number
-// must name a listed row (1..n) and is returned as a zero-based index; any
-// other number is an error rather than falling through to a name or
-// substring match that could select the wrong account. A non-number returns
-// isNumber=false so the caller can resolve it as a name.
-func parsePickerNumber(answer string, n int) (index int, isNumber bool, err error) {
-	number, parseErr := strconv.Atoi(strings.TrimSpace(answer))
-	if parseErr != nil {
-		return 0, false, nil
-	}
-	if number < 1 || number > n {
-		return 0, true, fmt.Errorf("selection %d is out of range; choose 1-%d", number, n)
-	}
-	return number - 1, true, nil
-}
-
-func (r srRunner) autoSwitchExhaustedActive(ctx context.Context, rows []srUsageRow, opts srSwitchOptions) (bool, error) {
-	active := activeUsageRow(rows)
-	if active == nil || active.err != nil || active.authMode != accounts.AuthModeOAuth || !exhaustedForNewSession(active.score) {
-		return false, nil
-	}
-	target := recommendedUsableOAuthRow(rows)
-	if target == nil || target.email == active.email {
-		return false, nil
-	}
-	if err := r.switchAccount(ctx, target.email, opts); err != nil {
-		return false, err
-	}
-	fmt.Fprintf(r.out, "Auto-switched to %s because active account %s is exhausted.\n", displayUsageAccountName(*target), displayUsageAccountName(*active))
-	return true, nil
-}
-
-func activeUsageRow(rows []srUsageRow) *srUsageRow {
-	for i := range rows {
-		if rows[i].active {
-			return &rows[i]
-		}
-	}
-	return nil
-}
-
-func recommendedUsableOAuthRow(rows []srUsageRow) *srUsageRow {
-	for i := range rows {
-		if rows[i].gtoRecommended && recommendedForNewSession(rows[i]) && rows[i].authMode == accounts.AuthModeOAuth {
-			return &rows[i]
-		}
-	}
+	fmt.Fprintf(r.out, "Recommended account: %s\n", displayUsageAccountName(*target))
 	return nil
 }
 
@@ -1708,91 +1190,6 @@ func (r srRunner) fetchUsageRows(ctx context.Context) ([]srUsageRow, error) {
 		return r.fetchUsageRowsRefresh(ctx)
 	}
 	return r.fetchUsageRowsSnapshot(ctx)
-}
-
-func (r srRunner) switchAccount(ctx context.Context, selector string, opts srSwitchOptions) error {
-	account, ok, err := r.store.FindStored(selector)
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return fmt.Errorf("no account found matching %q", selector)
-	}
-	err = proxy.WithAccountDiskMutationPublication(ctx, r.store.StoreDir(), func(publish func() error) error {
-		return r.store.SyncActiveToStoreBeforeSave(publish)
-	})
-	if err != nil {
-		return err
-	}
-	refreshCtx := accounts.WithCodexRefreshReason(ctx, "sr.switch")
-	var refreshed accounts.StoredCodexAccount
-	var didRefresh bool
-	withRefreshPublication := proxy.WithAccountDiskMutationPublication
-	if r.withCodexRefreshPublication != nil {
-		withRefreshPublication = r.withCodexRefreshPublication
-	}
-	err = withRefreshPublication(refreshCtx, r.store.StoreDir(), func(publish func() error) error {
-		var refreshErr error
-		refreshed, didRefresh, refreshErr = r.store.RefreshStoredIfExpiredBeforeRefresh(
-			refreshCtx, r.client, account, publish,
-		)
-		return refreshErr
-	})
-	if err != nil {
-		if didRefresh {
-			// The provider may have rotated and persisted the refresh-token chain
-			// before transaction teardown reported an error. Do not fall back to
-			// the pre-refresh copy or activate anything after a partial failure.
-			return fmt.Errorf("token refresh committed but account transaction did not complete cleanly: %w", err)
-		}
-		fmt.Fprintf(r.errOut, "Warning: token refresh failed, using cached tokens: %s\n", err)
-		refreshed = account
-	} else if didRefresh {
-		account = refreshed
-	}
-	if err := r.ensureSwitchableForFreshUsage(ctx, account); err != nil {
-		return err
-	}
-	var activated accounts.StoredCodexAccount
-	err = proxy.PublishAccountDiskMutation(ctx, r.store.StoreDir(), func() (bool, error) {
-		var switchErr error
-		activated, switchErr = r.store.SwitchActiveStored(account.Email)
-		return switchErr == nil, switchErr
-	})
-	if err != nil {
-		return err
-	}
-	fmt.Fprintf(r.out, "Switched to %s\n", activated.DisplayName())
-	for _, result := range syncCodexCompatibleAuth(activated) {
-		if result.Err != nil {
-			fmt.Fprintf(r.errOut, "Warning: %s auth sync failed: %s\n", result.Tool, result.Err)
-			continue
-		}
-		fmt.Fprintf(r.out, "Synced %s auth: %s\n", result.Tool, result.Path)
-	}
-	if opts.restartCodexGUI {
-		return r.reportCodexGUIRestart(ctx)
-	}
-	fmt.Fprintln(r.out, "Restart any running Codex, OpenCode, or pi sessions to use the new account.")
-	return nil
-}
-
-func (r srRunner) reportCodexGUIRestart(ctx context.Context) error {
-	status, err := restartCodexGUI(ctx)
-	if err != nil {
-		fmt.Fprintf(r.errOut, "Warning: %s\n", err)
-		fmt.Fprintln(r.errOut, "Restart Codex.app manually to use the new account in the GUI.")
-		return nil
-	}
-	switch status {
-	case "restarted":
-		fmt.Fprintln(r.out, "Restarted Codex.app so the GUI uses the new account.")
-	case "not-running":
-		fmt.Fprintln(r.out, "Codex.app is not running; it will use the new account on next launch.")
-	case "unsupported":
-		fmt.Fprintln(r.out, "Codex.app restart is only supported on macOS.")
-	}
-	return nil
 }
 
 func (r srRunner) remove(ctx context.Context, selector string) error {
@@ -2255,173 +1652,8 @@ func clampUsagePercent(value float64) float64 {
 	}
 }
 
-func allOAuthRowsCooked(rows []srUsageRow) bool {
-	seenOAuth := false
-	for _, row := range rows {
-		if row.provider != "" && row.provider != accounts.ProviderCodex {
-			continue
-		}
-		if row.err != nil || row.authMode == accounts.AuthModeAPIKey {
-			return false
-		}
-		if row.authMode != accounts.AuthModeOAuth {
-			continue
-		}
-		seenOAuth = true
-		if !row.cooked {
-			return false
-		}
-	}
-	return seenOAuth
-}
-
-func allOAuthRowsBlockedForNewSession(rows []srUsageRow) bool {
-	seenOAuth := false
-	for _, row := range rows {
-		if row.provider != "" && row.provider != accounts.ProviderCodex {
-			continue
-		}
-		if row.err != nil || row.authMode == accounts.AuthModeAPIKey {
-			return false
-		}
-		if row.authMode != accounts.AuthModeOAuth {
-			continue
-		}
-		seenOAuth = true
-		if !row.cooked && !row.tempCooked && !exhaustedForNewSession(row.score) {
-			return false
-		}
-	}
-	return seenOAuth
-}
-
-func hasSwitchableUsageRows(rows []srUsageRow) bool {
-	for _, row := range rows {
-		if row.provider != "" && row.provider != accounts.ProviderCodex {
-			continue
-		}
-		if row.err != nil {
-			continue
-		}
-		if row.authMode == accounts.AuthModeAPIKey {
-			return true
-		}
-		if row.authMode == accounts.AuthModeOAuth && !row.cooked && !row.tempCooked {
-			return true
-		}
-	}
-	return false
-}
-
-func ensureUsageRowSwitchable(row srUsageRow) error {
-	if row.provider != "" && row.provider != accounts.ProviderCodex {
-		return fmt.Errorf("cannot switch to %s with sr; %s credentials are selected by provider routing", row.email, row.provider)
-	}
-	if row.cooked {
-		return fmt.Errorf("cannot switch to %s: account is cooked (%s)", row.email, row.cookedReason)
-	}
-	if row.tempCooked {
-		return fmt.Errorf("cannot switch to %s: account is temporarily cooked (%s)", row.email, row.tempCookedReason)
-	}
-	return nil
-}
-
 func claudeUsageWindows(usage *agentclaude.UsageResponse) []accounts.UsageWindow {
 	return agentclaude.UsageWindows(usage, time.Now())
-}
-
-func fetchClaudeUsageWindows(ctx context.Context, client *http.Client, accessToken string) ([]accounts.UsageWindow, error) {
-	windows, _, err := fetchClaudeUsageWindowsWithResets(ctx, client, accessToken)
-	return windows, err
-}
-
-func fetchClaudeUsageWindowsWithResets(ctx context.Context, client *http.Client, accessToken string) ([]accounts.UsageWindow, *accounts.LimitResetStatus, error) {
-	usage, err := agentclaude.FetchUsage(ctx, client, accessToken)
-	resets := agentclaude.LimitResetsFromUsage(usage)
-	var scope *agentclaude.UsageScopeError
-	if errors.As(err, &scope) {
-		resets = &accounts.LimitResetStatus{Status: "scope_required"}
-	}
-	windows := claudeUsageWindows(usage)
-	if !usageWindowNamed(windows, agentclaude.FableWindowName) {
-		fableWindows, probeErr := agentclaude.FetchFableUsageWindows(ctx, client, accessToken)
-		if probeErr == nil && len(fableWindows) > 0 {
-			if err == nil || fableProbeHasPrimaryWindows(fableWindows) {
-				windows = mergeUsageWindows(windows, fableWindows)
-			}
-		} else if err != nil {
-			if probeErr != nil {
-				return nil, resets, probeErr
-			}
-			return nil, resets, err
-		}
-	}
-	if err != nil && len(windows) == 0 {
-		return nil, resets, err
-	}
-	return windows, resets, nil
-}
-
-func fableProbeHasPrimaryWindows(windows []accounts.UsageWindow) bool {
-	for _, window := range windows {
-		if window.Name == "5h" || window.Name == "7d" {
-			return true
-		}
-	}
-	return false
-}
-
-func mergeUsageWindows(base, extra []accounts.UsageWindow) []accounts.UsageWindow {
-	out := append([]accounts.UsageWindow(nil), base...)
-	index := make(map[string]int, len(out))
-	for i, window := range out {
-		index[usageWindowMergeKey(window)] = i
-	}
-	for _, window := range extra {
-		key := usageWindowMergeKey(window)
-		if i, ok := index[key]; ok {
-			out[i] = window
-			continue
-		}
-		index[key] = len(out)
-		out = append(out, window)
-	}
-	return out
-}
-
-func usageWindowNamed(windows []accounts.UsageWindow, name string) bool {
-	for _, window := range windows {
-		if window.Name == name {
-			return true
-		}
-	}
-	return false
-}
-
-func usageWindowMergeKey(window accounts.UsageWindow) string {
-	return strings.ToLower(window.Name) + "\x00" + strings.ToLower(window.Feature)
-}
-
-func (r srRunner) ensureSwitchableForFreshUsage(ctx context.Context, account accounts.StoredCodexAccount) error {
-	if account.IsAPIKey() {
-		return nil
-	}
-	if r.client == nil {
-		return nil
-	}
-	details, err := accounts.FetchCodexUsageDetails(ctx, r.client, accountFromStored(account))
-	if err != nil {
-		return nil
-	}
-	cooked, reason := cookedFromWindows(details.Windows)
-	if cooked {
-		return fmt.Errorf("cannot switch to %s: account is cooked (%s)", account.DisplayName(), reason)
-	}
-	tempCooked, reason := tempCookedFromWindows(details.Windows)
-	if tempCooked {
-		return fmt.Errorf("cannot switch to %s: account is temporarily cooked (%s)", account.DisplayName(), reason)
-	}
-	return nil
 }
 
 func rankUsageRows(rows []srUsageRow) {
@@ -2883,15 +2115,6 @@ func displayUsageRowsGrid(out io.Writer, rows []srUsageRow, numbered, perGroupNu
 
 const srStatusStaleAfter = 2 * time.Minute
 
-func usageRowsHaveStaleUsage(rows []srUsageRow) bool {
-	for _, row := range rows {
-		if _, ok := usageRowStaleAge(row); ok {
-			return true
-		}
-	}
-	return false
-}
-
 func usageRowStaleAge(row srUsageRow) (string, bool) {
 	observedAt := row.usageFetchedAt
 	staleAfter := srStatusStaleAfter
@@ -2969,8 +2192,6 @@ func providerReaddCommand(provider accounts.Provider) string {
 		return "sr add claude"
 	case accounts.ProviderQwenOAuth:
 		return "sr qwen subscription login <label>"
-	case "gemini":
-		return "sr gemini add"
 	default:
 		return "sr add"
 	}
@@ -4017,13 +3238,6 @@ func usageGridPickColor(row srUsageRow) string {
 	}
 }
 
-func usageGridError(row srUsageRow) string {
-	if row.err == nil {
-		return ""
-	}
-	return "error"
-}
-
 func compactPickReason(row srUsageRow) string {
 	if usageMeasurementPending(row) {
 		return "usage pending"
@@ -4377,46 +3591,6 @@ func usageRowsHaveErrors(rows []srUsageRow) bool {
 	return false
 }
 
-func displayAPIKeySpend(out io.Writer, snapshot *accounts.APIKeyUsageSnapshot, width int, colored bool) {
-	scope := "org-wide"
-	if snapshot.ProjectID != "" {
-		scope = "proj " + firstNonEmpty(snapshot.ProjectName, snapshot.ProjectID)
-	}
-	fmt.Fprintf(out, "  %s: %s %s\n", style(colored, ansiDim, pad("scope", width)), scope, style(colored, ansiDim, "via "+snapshot.AdminKeyLabel+", "+formatAge(snapshot.FetchedAt)))
-	today := fmtUSD(snapshot.TodayUSD)
-	if snapshot.TodayCostEstimated {
-		today = "~" + today + " est"
-	}
-	fmt.Fprintf(out, "  %s: %s %s\n", style(colored, ansiDim, pad("today", width)), today, style(colored, ansiDim, "("+fmtTokens(snapshot.TodayTokens)+" tok)"))
-	fmt.Fprintf(out, "  %s: %s %s\n", style(colored, ansiDim, pad("7d", width)), fmtUSD(snapshot.WeekUSD), style(colored, ansiDim, "("+fmtTokens(snapshot.WeekTokens)+" tok)"))
-	fmt.Fprintf(out, "  %s: %s %s\n", style(colored, ansiDim, pad("30d", width)), fmtUSD(snapshot.MonthUSD), style(colored, ansiDim, "("+fmtTokens(snapshot.MonthTokens)+" tok)"))
-	if snapshot.TopModel != nil && snapshot.TopModel.Tokens > 0 {
-		fmt.Fprintf(out, "  %s: %s %s\n", style(colored, ansiDim, pad("top model", width)), snapshot.TopModel.Model, style(colored, ansiDim, "("+fmtTokens(snapshot.TopModel.Tokens)+" tok 30d)"))
-	}
-}
-
-func parseSRSwitchArgs(args []string, defaults srSwitchOptions) (string, srSwitchOptions, error) {
-	opts := defaults
-	selector := ""
-	for _, arg := range args {
-		switch arg {
-		case "--restart-codex-gui", "--restart-gui":
-			opts.restartCodexGUI = true
-		case "--no-restart-codex-gui", "--no-restart-gui":
-			opts.restartCodexGUI = false
-		default:
-			if strings.HasPrefix(arg, "-") {
-				return "", opts, fmt.Errorf("unknown switch option: %s", arg)
-			}
-			if selector != "" {
-				return "", opts, fmt.Errorf("unexpected extra account selector: %s", arg)
-			}
-			selector = arg
-		}
-	}
-	return selector, opts, nil
-}
-
 func promptLine(out io.Writer, reader *bufio.Reader, prompt string) (string, error) {
 	fmt.Fprint(out, prompt)
 	line, err := reader.ReadString('\n')
@@ -4445,60 +3619,6 @@ func promptSecret(
 		return "", err
 	}
 	return strings.TrimSpace(string(value)), nil
-}
-
-func restartCodexGUI(ctx context.Context) (string, error) {
-	if runtime.GOOS != "darwin" {
-		return "unsupported", nil
-	}
-	pids, err := commandOutput(ctx, "pgrep", "-x", "Codex")
-	if err != nil {
-		if exitError(err) == 1 {
-			return "not-running", nil
-		}
-		return "", fmt.Errorf("pgrep Codex failed: %w", err)
-	}
-	if strings.TrimSpace(pids) == "" {
-		return "not-running", nil
-	}
-	if _, err := commandOutput(ctx, "pkill", "-x", "Codex"); err != nil && exitError(err) != 1 {
-		return "", fmt.Errorf("pkill Codex failed: %w", err)
-	}
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		out, err := commandOutput(ctx, "pgrep", "-x", "Codex")
-		if exitError(err) == 1 || strings.TrimSpace(out) == "" {
-			break
-		}
-		timer := time.NewTimer(100 * time.Millisecond)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return "", ctx.Err()
-		case <-timer.C:
-		}
-	}
-	if _, err := commandOutput(ctx, "open", "-b", "com.openai.codex"); err == nil {
-		return "restarted", nil
-	}
-	if _, err := commandOutput(ctx, "open", "/Applications/Codex.app"); err == nil {
-		return "restarted", nil
-	}
-	return "", fmt.Errorf("failed to reopen Codex.app")
-}
-
-func commandOutput(ctx context.Context, name string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, name, args...)
-	body, err := cmd.CombinedOutput()
-	return string(body), err
-}
-
-func exitError(err error) int {
-	var ee *exec.ExitError
-	if errors.As(err, &ee) {
-		return ee.ExitCode()
-	}
-	return -1
 }
 
 func windowLabel(window accounts.UsageWindow) string {
@@ -4728,15 +3848,6 @@ func fitCell(value string, width int) string {
 	return pad(value, width)
 }
 
-func firstNonEmpty(values ...string) string {
-	for _, value := range values {
-		if value != "" {
-			return value
-		}
-	}
-	return ""
-}
-
 func indexOf(values []string, needle string) int {
 	for i, value := range values {
 		if value == needle {
@@ -4778,14 +3889,6 @@ func usageGridModels(row srUsageRow) string {
 	return strconv.Itoa(row.providerModels)
 }
 
-func usageGridEndpoints(row srUsageRow) string {
-	endpoints := row.providerEndpoints
-	if len(endpoints) == 0 {
-		endpoints = proxy.ProviderEndpoints(row.provider)
-	}
-	return strings.Join(endpoints, " ")
-}
-
 // probeProviderKey asks the explicitly configured upstream whether this key
 // works and how many models it may use. An unknown upstream deliberately
 // reports no result rather than sending a possibly gateway-specific secret to
@@ -4803,14 +3906,4 @@ func dropUsageGridColumn(columns []usageGridColumn, key string) []usageGridColum
 		}
 	}
 	return out
-}
-
-// setUsageGridColumnWidth widens a column that carries a phrase rather than a
-// short token, so it is not truncated to an ellipsis.
-func setUsageGridColumnWidth(columns []usageGridColumn, key string, width int) {
-	for i := range columns {
-		if columns[i].Key == key && columns[i].Width < width {
-			columns[i].Width = width
-		}
-	}
 }

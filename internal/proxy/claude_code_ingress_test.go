@@ -23,11 +23,10 @@ func (*ccObservedBody) Close() error               { return nil }
 
 func TestClaudeCodePreflightRejectsBeforeReadingBody(t *testing.T) {
 	for _, tc := range []struct {
-		name, lease             string
-		require, drain, quiesce bool
-		status                  int
+		name, lease    string
+		drain, quiesce bool
+		status         int
 	}{
-		{name: "missing lease", require: true, status: 401},
 		{name: "invalid lease", lease: "bad-token", status: 401},
 		{name: "draining", drain: true, status: 503},
 		{name: "quiesced", quiesce: true, status: 503},
@@ -40,7 +39,7 @@ func TestClaudeCodePreflightRejectsBeforeReadingBody(t *testing.T) {
 			if tc.quiesce {
 				life.Quiesce()
 			}
-			h := Server{Lifecycle: life, RequireSessionLease: tc.require}.Handler()
+			h := Server{Lifecycle: life}.Handler()
 			body := &ccObservedBody{}
 			r := httptest.NewRequest("POST", "http://subrouter.local/claude-code/v1/messages/count_tokens", nil)
 			r.Body = body
@@ -156,30 +155,6 @@ func TestClaudeCodeLifetimeOwnsFinalClientWrite(t *testing.T) {
 	}
 }
 
-func TestClaudeCodeLeaseValidatesCanonicalModelBeforeLocalState(t *testing.T) {
-	up := newCCFakeUpstream(t, map[string]http.HandlerFunc{"/kimi/v1/models": jsonHandler(`{"data":[{"id":"k3"}]}`)})
-	store := newSessionLeaseStore()
-	lease, err := store.put(sessionLease{ScopeKey: "scope", AccountID: "kimi", Provider: accounts.ProviderKimi, AuthMode: accounts.AuthModeAPIKey, Model: "k3", Agent: "kimi", SessionKey: "bound"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	h := Server{RequireSessionLease: true, sessionLeases: store, KimiUpstream: up.url(t, "/kimi"), Accounts: []accounts.Account{{ID: "kimi", Provider: accounts.ProviderKimi, AuthMode: accounts.AuthModeAPIKey, Token: "fake-k"}}, Sessions: newSessionStore(t)}.Handler()
-	t.Cleanup(claudeCodeBackground.Wait)
-	for _, tc := range []struct {
-		model  string
-		status int
-	}{{"claude-sr.kimi.k3", 200}, {"claude-sr.kimi.other", 403}, {"claude-sonnet-5-5", 403}} {
-		r := httptest.NewRequest("POST", "http://subrouter.local/claude-code/v1/messages/count_tokens", strings.NewReader(`{"model":"`+tc.model+`","messages":[{"role":"user","content":"hi"}]}`))
-		r.Header.Set("Content-Type", "application/json")
-		r.Header.Set("X-Subrouter-Lease", lease.Token)
-		w := httptest.NewRecorder()
-		h.ServeHTTP(w, r)
-		if w.Code != tc.status {
-			t.Fatalf("model=%s status=%d body=%s", tc.model, w.Code, w.Body.String())
-		}
-	}
-}
-
 func TestClaudeCodeInnerKeepsNoRetry(t *testing.T) {
 	r := httptest.NewRequest("POST", "http://subrouter.local/", nil)
 	r.Header.Set("X-Subrouter-No-Retry", "1")
@@ -286,30 +261,6 @@ func TestClaudeCodeInferenceKeepsBackendCredentialMode(t *testing.T) {
 	defer mu.Unlock()
 	if len(inference) != 2 || !strings.HasPrefix(inference[0], "/api/") || !strings.HasSuffix(inference[0], "Bearer fake-api") || !strings.HasPrefix(inference[1], "/codex/") || !strings.HasSuffix(inference[1], "Bearer fake-oauth") {
 		t.Fatalf("inference backend selection=%v", inference)
-	}
-}
-
-func TestClaudeCodeBoundOAuthLeaseCanDiscoverOwnModels(t *testing.T) {
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.HasSuffix(r.URL.Path, "/models") || r.URL.Query().Get("client_version") == "" {
-			t.Errorf("catalog request=%s", r.URL.String())
-		}
-		jsonHandler(`{"data":[{"id":"gpt-test"},{"id":"gpt-other"}]}`)(w, r)
-	}))
-	defer upstream.Close()
-	leases := newSessionLeaseStore()
-	lease, err := leases.put(sessionLease{ScopeKey: "scope", AccountID: "oauth", Provider: accounts.ProviderCodex, AuthMode: accounts.AuthModeOAuth, Model: "gpt-test", Agent: "pi", SessionKey: "bound"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	h := Server{RequireSessionLease: true, sessionLeases: leases, CodexUpstream: mustParseURL(t, upstream.URL+"/codex"), Accounts: []accounts.Account{{ID: "oauth", Provider: accounts.ProviderCodex, AuthMode: accounts.AuthModeOAuth, Token: "fake-oauth", AccountID: "fake-account"}}, Sessions: newSessionStore(t)}.Handler()
-	t.Cleanup(claudeCodeBackground.Wait)
-	r := httptest.NewRequest("GET", "http://subrouter.local/claude-code/v1/models", nil)
-	r.Header.Set("X-Subrouter-Lease", lease.Token)
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, r)
-	if w.Code != 200 || !strings.Contains(w.Body.String(), "claude-sr.codex.gpt-test") || strings.Contains(w.Body.String(), "gpt-other") {
-		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
 	}
 }
 

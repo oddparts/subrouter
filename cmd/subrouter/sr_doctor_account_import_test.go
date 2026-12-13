@@ -53,7 +53,7 @@ func TestDoctorFailsWhenServerEntryHasNoImportCredential(t *testing.T) {
 	})
 
 	var out bytes.Buffer
-	_ = runDoctorWith(context.Background(), &fakeController{present: true}, nil, store, &out)
+	_ = runDoctor(context.Background(), store, &out)
 	if !strings.Contains(out.String(), "FAIL  server account import") {
 		t.Fatalf("expected a failing account import check:\n%s", out.String())
 	}
@@ -81,7 +81,7 @@ func TestDoctorFailsWhenServerRejectsImportCredential(t *testing.T) {
 	})
 
 	var out bytes.Buffer
-	_ = runDoctorWith(context.Background(), &fakeController{present: true}, nil, store, &out)
+	_ = runDoctor(context.Background(), store, &out)
 	if !strings.Contains(out.String(), "FAIL  server account import") {
 		t.Fatalf("expected a failing account import check:\n%s", out.String())
 	}
@@ -89,11 +89,15 @@ func TestDoctorFailsWhenServerRejectsImportCredential(t *testing.T) {
 
 func TestDoctorPassesWhenServerAcceptsImports(t *testing.T) {
 	isolateCloudConfig(t)
-	local := healthServer(t, http.StatusOK)
+	local := healthServer(t, http.StatusServiceUnavailable)
 	t.Setenv("SUBROUTER_LOCAL_BASE_URL", local.URL+"/v1")
 	t.Setenv("SUBROUTER_CODEX_SERVER", "")
 
 	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/_subrouter/health" {
+			_, _ = w.Write([]byte(`{"ok":true,"version":"v0.0.2-test"}`))
+			return
+		}
 		if r.URL.Path != serverAccountImportPath {
 			http.NotFound(w, r)
 			return
@@ -115,8 +119,15 @@ func TestDoctorPassesWhenServerAcceptsImports(t *testing.T) {
 	})
 
 	var out bytes.Buffer
-	_ = runDoctorWith(context.Background(), &fakeController{present: true}, nil, store, &out)
-	if !strings.Contains(out.String(), "ok    server account import") {
-		t.Fatalf("expected a passing account import check:\n%s", out.String())
+	if err := runDoctor(context.Background(), store, &out); err != nil {
+		t.Fatalf("doctor: %v\n%s", err, &out)
+	}
+	for _, want := range []string{"ok    server account import", "ok    configured server", "server v0.0.2-test"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("doctor output missing %q:\n%s", want, &out)
+		}
+	}
+	if strings.Contains(out.String(), " serve'") {
+		t.Errorf("doctor suggested starting a local server for a named route:\n%s", &out)
 	}
 }

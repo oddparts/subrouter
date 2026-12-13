@@ -384,31 +384,6 @@ func (r srRunner) serverStatusJSONFor(ctx context.Context, server srServerConfig
 	return nil
 }
 
-// cloudStatusJSON is the --json form of cloudStatus for hosted credential
-// storage. Team storage without a hosted tenant exposes only an account
-// list, with no usage to report.
-func (r srRunner) cloudStatusJSON(ctx context.Context) error {
-	config, _, client, err := loadCloudClient(true)
-	if err != nil {
-		return err
-	}
-	if !config.TeamModeReady() && !config.HostedReady() {
-		return fmt.Errorf("credential storage is %s; run 'sr login' to use hosted cmux", config.EffectiveCredentialSource())
-	}
-	if !config.HostedTenantReady() {
-		return fmt.Errorf("%s status --json needs usage data, which this credential storage does not provide; use %s status", r.programOrSubrouter(), r.programOrSubrouter())
-	}
-	fetch := client.UsageStatuses
-	if srObservationRefresh(ctx) {
-		fetch = client.RefreshUsageStatuses
-	}
-	statuses, err := fetch(ctx)
-	if err != nil {
-		return err
-	}
-	return writeSRStatusJSON(r.out, usageRowsFromHostedStatuses(statuses), "", time.Now())
-}
-
 func (r srRunner) localStatusJSON(ctx context.Context) error {
 	rows, err := r.fetchUsageRows(ctx)
 	if err != nil {

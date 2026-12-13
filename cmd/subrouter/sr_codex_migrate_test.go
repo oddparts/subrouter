@@ -1246,7 +1246,7 @@ func TestDoctorReportsAggregateCodexIsolationRemediation(t *testing.T) {
 	saveLegacyCodexAccount(t, store, "private@example.com", "acct-private", "secret-refresh")
 
 	var out bytes.Buffer
-	err := runDoctorWith(context.Background(), &fakeController{present: true}, nil, store, &out)
+	err := runDoctor(context.Background(), store, &out)
 	if err == nil {
 		t.Fatal("doctor accepted unisolated Codex account")
 	}

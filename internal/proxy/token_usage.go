@@ -1858,8 +1858,7 @@ func (s Server) wrapTokenUsageBody(response *http.Response, r *http.Request, req
 	recorder := s.TokenUsage
 	accountID := account.ID
 	if accountID == "" {
-		// A retry layer answered from outside the pool (the Azure or Fable
-		// fallback) and tagged the response with no account.
+		// A dedicated Fable API key may answer outside the managed pool.
 		accountID = tokenUsageFallbackAccount
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {

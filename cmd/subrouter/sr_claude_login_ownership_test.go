@@ -45,12 +45,12 @@ func TestClaudeOAuthWrongIdentityPreservesWorkingCredential(t *testing.T) {
 func TestClaudeOAuthStagedUploadFailurePreservesWorkingCredential(t *testing.T) {
 	runner, _, original := oauthLoginOwnershipRunner(t)
 	refused := errors.New("server rejected candidate")
-	runner.pushStagedAfterAdd = func(_ context.Context, name string, candidate claude.CredentialInfo) (claudeOAuthUpload, error) {
+	runner.pushStagedAfterAdd = func(_ context.Context, name string, candidate claude.CredentialInfo) (bool, error) {
 		assertWorkingOAuthCredential(t, runner, original)
 		if candidate.AccessToken != "claude-access" || name != "work@example.com" {
 			t.Fatalf("staged upload used an unexpected grant or profile %q", name)
 		}
-		return claudeOAuthUpload{}, refused
+		return false, refused
 	}
 	if err := runner.addOAuth(t.Context(), "work@example.com"); !errors.Is(err, refused) {
 		t.Fatalf("upload error = %v", err)
@@ -130,6 +130,11 @@ func TestClaudeOAuthIgnoresConcurrentRefreshAndPartialNativeWrites(t *testing.T)
 func TestClaudeOAuthRemoteHandoffPublishesNoLocalRefreshChain(t *testing.T) {
 	runner, _, original := oauthLoginOwnershipRunner(t)
 	previousDir := runner.store.ClaudeConfigDir("work@example.com")
+	settingsPath := filepath.Join(previousDir, "settings.json")
+	userSettings := `{"theme":"dark"}`
+	if err := os.WriteFile(settingsPath, []byte(userSettings), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	var stagedDir string
 	runner.authStatus = func(_ context.Context, _ string, dir string) (*claude.AuthStatus, error) {
 		if dir != previousDir {
@@ -137,14 +142,12 @@ func TestClaudeOAuthRemoteHandoffPublishesNoLocalRefreshChain(t *testing.T) {
 		}
 		return &claude.AuthStatus{LoggedIn: true, Email: "work@example.com"}, nil
 	}
-	runner.pushStagedAfterAdd = func(_ context.Context, _ string, candidate claude.CredentialInfo) (claudeOAuthUpload, error) {
+	runner.pushStagedAfterAdd = func(_ context.Context, _ string, candidate claude.CredentialInfo) (bool, error) {
 		assertWorkingOAuthCredential(t, runner, original)
 		if candidate.RefreshToken != "claude-refresh" {
 			t.Fatal("upload received an unexpected staged grant")
 		}
-		return claudeOAuthUpload{true, func(dir string) error {
-			return writeClaudeProxyEnvCanonical(dir, "https://gateway.example.test", "fixture-tenant")
-		}}, nil
+		return true, nil
 	}
 	if err := runner.addOAuth(t.Context(), "work@example.com"); err != nil {
 		t.Fatal(err)
@@ -163,13 +166,21 @@ func TestClaudeOAuthRemoteHandoffPublishesNoLocalRefreshChain(t *testing.T) {
 	if currentDir != previousDir || currentDir == stagedDir {
 		t.Fatal("remote handoff moved the managed profile or used the staging directory")
 	}
-	settings, err := os.ReadFile(filepath.Join(currentDir, "settings.json"))
-	if err != nil || !strings.Contains(string(settings), "https://gateway.example.test") {
-		t.Fatalf("remote profile lost gateway routing: %v", err)
+	profile, ok := runner.store.FindProfile("work@example.com")
+	if !ok || !profile.RemoteOAuth {
+		t.Fatal("local inventory did not record server ownership")
+	}
+	infos := runner.fetchInfos(t.Context())
+	if len(infos) != 1 || !infos[0].RemoteOAuth {
+		t.Fatal("the server-owned profile is missing from local status")
+	}
+	settings, err := os.ReadFile(settingsPath)
+	if err != nil || string(settings) != userSettings {
+		t.Fatalf("remote enrollment modified existing harness settings: %v", err)
 	}
 }
 
-func TestClaudeOAuthRemoteAliasCanRepairAndLaunchWithoutNativeGrant(t *testing.T) {
+func TestClaudeOAuthRemoteAliasCanRepairWithoutNativeGrant(t *testing.T) {
 	root := t.TempDir()
 	installSuccessfulClaudeLoginCLI(t, root, "work@example.com")
 	store := claude.Store{Dir: filepath.Join(root, "store")}
@@ -182,13 +193,11 @@ func TestClaudeOAuthRemoteAliasCanRepairAndLaunchWithoutNativeGrant(t *testing.T
 			}
 			return &claude.AuthStatus{LoggedIn: true, Email: "work@example.com"}, nil
 		},
-		pushStagedAfterAdd: func(_ context.Context, name string, _ claude.CredentialInfo) (claudeOAuthUpload, error) {
+		pushStagedAfterAdd: func(_ context.Context, name string, _ claude.CredentialInfo) (bool, error) {
 			if name != "work" {
 				t.Fatalf("uploaded to profile %q", name)
 			}
-			return claudeOAuthUpload{committed: true, configure: func(dir string) error {
-				return writeClaudeProxyEnvCanonical(dir, "https://gateway.example.test", "")
-			}}, nil
+			return true, nil
 		},
 	}
 	if err := runner.addOAuth(t.Context(), "work"); err != nil {
@@ -204,19 +213,15 @@ func TestClaudeOAuthRemoteAliasCanRepairAndLaunchWithoutNativeGrant(t *testing.T
 	if credential, err := store.ReadCredential(t.Context(), publishedDir); err != nil || credential != nil {
 		t.Fatalf("expected a credential-free proxy profile: %v", err)
 	}
-	binary := filepath.Join(root, "bin", "claude")
-	if err := os.WriteFile(binary, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := runner.runClaude(t.Context(), "work", nil); err != nil {
-		t.Fatal(err)
+	if _, err := os.Stat(filepath.Join(publishedDir, "settings.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("remote enrollment wrote harness settings: %v", err)
 	}
 }
 
 func TestClaudeOAuthLocalAdoptionPreservesDirectoryAndSettings(t *testing.T) {
 	runner, _, _ := oauthLoginOwnershipRunner(t)
-	runner.pushStagedAfterAdd = func(context.Context, string, claude.CredentialInfo) (claudeOAuthUpload, error) {
-		return claudeOAuthUpload{}, nil
+	runner.pushStagedAfterAdd = func(context.Context, string, claude.CredentialInfo) (bool, error) {
+		return false, nil
 	}
 	previousDir := runner.store.ClaudeConfigDir("work@example.com")
 	settings := []byte(`{"hooks":{"fixture":"preserve"}}`)
@@ -250,40 +255,29 @@ func TestClaudeOAuthLocalAdoptionPreservesDirectoryAndSettings(t *testing.T) {
 }
 
 func TestClaudeOAuthRemoteAcknowledgementSurvivesLocalFailure(t *testing.T) {
-	for _, phase := range []string{"configuration", "publication"} {
-		t.Run(phase, func(t *testing.T) {
-			runner, _, original := oauthLoginOwnershipRunner(t)
-			previousDir := runner.store.ClaudeConfigDir("work@example.com")
-			refused := errors.New("local handoff unavailable")
-			runner.pushStagedAfterAdd = func(context.Context, string, claude.CredentialInfo) (claudeOAuthUpload, error) {
-				return claudeOAuthUpload{true, func(dir string) error {
-					if phase == "configuration" {
-						return refused
-					}
-					return writeClaudeProxyEnvCanonical(dir, "https://gateway.example.test", "fixture-tenant")
-				}}, nil
-			}
-			if phase == "publication" {
-				runner.mutateProfileInventoryForTest = func(context.Context, func() (bool, error)) error { return refused }
-			}
-			err := runner.addOAuth(t.Context(), "work@example.com")
-			if !errors.Is(err, refused) || !strings.Contains(err.Error(), "uploaded") {
-				t.Fatalf("acknowledged upload lost from error: %v", err)
-			}
-			assertWorkingOAuthCredential(t, runner, original)
-			if runner.store.ClaudeConfigDir("work@example.com") != previousDir {
-				t.Fatal("failed local handoff changed target profile")
-			}
-			entries, readErr := os.ReadDir(runner.store.InstancesDir())
-			if readErr != nil {
-				t.Fatal(readErr)
-			}
-			for _, entry := range entries {
-				if entry.IsDir() && strings.HasPrefix(entry.Name(), "_p") {
-					t.Fatalf("failed handoff retained operation profile %s", entry.Name())
-				}
-			}
-		})
+	runner, _, original := oauthLoginOwnershipRunner(t)
+	previousDir := runner.store.ClaudeConfigDir("work@example.com")
+	refused := errors.New("local handoff unavailable")
+	runner.pushStagedAfterAdd = func(context.Context, string, claude.CredentialInfo) (bool, error) {
+		return true, nil
+	}
+	runner.mutateProfileInventoryForTest = func(context.Context, func() (bool, error)) error { return refused }
+	err := runner.addOAuth(t.Context(), "work@example.com")
+	if !errors.Is(err, refused) || !strings.Contains(err.Error(), "uploaded") {
+		t.Fatalf("acknowledged upload lost from error: %v", err)
+	}
+	assertWorkingOAuthCredential(t, runner, original)
+	if runner.store.ClaudeConfigDir("work@example.com") != previousDir {
+		t.Fatal("failed local handoff changed target profile")
+	}
+	entries, readErr := os.ReadDir(runner.store.InstancesDir())
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() && strings.HasPrefix(entry.Name(), "_p") {
+			t.Fatalf("failed handoff retained operation profile %s", entry.Name())
+		}
 	}
 }
 
@@ -386,35 +380,5 @@ func TestClaudeOAuthLegacyProfileRetainsExistingConfiguration(t *testing.T) {
 	}
 	if body, err := os.ReadFile(filepath.Join(current, "private-unmanaged-file")); err != nil || string(body) != "keep only in predecessor" {
 		t.Fatalf("predecessor state changed: %s, %v", body, err)
-	}
-}
-
-func TestClaudeOAuthHostedHandoffNeverPublishesLocalProfile(t *testing.T) {
-	root := t.TempDir()
-	installSuccessfulClaudeLoginCLI(t, root, "work@example.com")
-	store := claude.Store{Dir: filepath.Join(root, "store")}
-	runner := claudeRunner{store: store, in: strings.NewReader(""), out: io.Discard, errOut: io.Discard, ephemeral: true,
-		pushStagedAfterAdd: func(context.Context, string, claude.CredentialInfo) (claudeOAuthUpload, error) {
-			return claudeOAuthUpload{committed: true}, nil
-		},
-		mutateProfileInventoryForTest: func(context.Context, func() (bool, error)) error {
-			t.Fatal("hosted OAuth published a local profile")
-			return nil
-		},
-	}
-	if err := runner.addOAuth(t.Context(), "work"); err != nil {
-		t.Fatal(err)
-	}
-	if len(store.ListProfiles()) != 0 {
-		t.Fatal("hosted OAuth retained local inventory")
-	}
-	entries, err := os.ReadDir(store.InstancesDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, entry := range entries {
-		if entry.IsDir() {
-			t.Fatalf("hosted OAuth retained native grant directory %s", entry.Name())
-		}
 	}
 }

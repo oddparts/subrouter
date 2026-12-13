@@ -20,7 +20,7 @@ func v2Selector(r *http.Request) bool {
 	if _, present, _ := session.ExtractAccountIDWithPresence(r); present {
 		return true
 	}
-	for _, k := range []string{"X-Subrouter-Preferred-Account-ID", "X-Subrouter-Provider", "X-Subrouter-Model", "X-Model", "X-Subrouter-OpenAI", azureCodexForceHeader} {
+	for _, k := range []string{"X-Subrouter-Preferred-Account-ID", "X-Subrouter-Provider", "X-Subrouter-Model", "X-Model", "X-Subrouter-OpenAI", retiredAzureCodexSelector} {
 		if r.Header.Get(k) != "" {
 			return true
 		}
@@ -32,10 +32,6 @@ func v2Selector(r *http.Request) bool {
 func (s Server) v2Native(w http.ResponseWriter, r *http.Request) {
 	op := v2Patterns[r.Pattern]
 	path, api := op.path, op.api
-	if s.CredentialBroker != nil {
-		piError(w, api, 403, "permission_error", "This endpoint requires pool access")
-		return
-	}
 	if r.PathValue("provider") != "" {
 		scope, found, err := s.v2ProviderForRequest(r)
 		if err != nil {
@@ -61,10 +57,6 @@ func (s Server) v2Native(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer finish()
-	if r.PathValue("provider") == "azure" {
-		s.v2Azure(w, r)
-		return
-	}
 	if r.Method == "GET" {
 		s.v2Discovery(w, r, path == "/usage")
 		return
@@ -181,7 +173,7 @@ func (s Server) piAttempt(r *http.Request, t piModel, payload map[string]json.Ra
 		return resp
 	}
 	raw := resp.readAll()
-	if t.route.Codex && azureCodexEncryptedContentRejected(raw) && piStripEncryptedReasoning(payload) ||
+	if t.route.Codex && codexEncryptedContentRejected(raw) && piStripEncryptedReasoning(payload) ||
 		t.route.API == claudeCodeAPIMessages && piRejectedSignature(raw) && piStripThinking(payload) {
 		return send()
 	}
@@ -247,12 +239,6 @@ func (s Server) v2Discovery(w http.ResponseWriter, r *http.Request, usageOnly bo
 		return
 	}
 	if usageOnly {
-		azure, err := s.v2AzureAccounts()
-		if err != nil {
-			piError(w, "", 503, "accounts_unavailable", "Cannot read Azure accounts")
-			return
-		}
-		usage = append(usage, azure...)
 		v2Snapshot(w, r, map[string]any{"partial": partial || piUsagePartial(usage), "accounts": usage}, now)
 		return
 	}

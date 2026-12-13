@@ -13,7 +13,7 @@ import (
 // positional.
 //
 // Do not use this for commands that pass trailing arguments through to a
-// child process (sr claude, sr codex, sr kimi/qwen launchers, supervise, ...):
+// child process (sr claude, sr codex, sr kimi/qwen launchers):
 // those must leave the child's flags alone.
 func parseFlagsAnywhere(flags *flag.FlagSet, args []string) ([]string, error) {
 	var positional []string

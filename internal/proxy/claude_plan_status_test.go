@@ -39,6 +39,8 @@ func TestClaudeUsageStatusesRoundTripCredentialPlanTypes(t *testing.T) {
 		claudeStore: store,
 		client:      client,
 	}
+	// This test observes quota and plan status without a background health file.
+	ref.claudeHealth().lastOKPath = ""
 	statuses := ref.UsageStatuses(context.Background())
 	want := map[string]string{
 		"max-account": "max", "pro-account": "pro", "free-account": "free", "unknown-account": "unknown",

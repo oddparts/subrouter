@@ -109,11 +109,13 @@ func TestReleaseCredentialOverrideAndAbsence(t *testing.T) {
 func TestUpdateReusesPrivateDefaultReadCredential(t *testing.T) {
 	usePrivateReleaseDefault(t)
 	f := newUpdateFixture(t, "v1.0.0")
-	t.Setenv("HOME", f.u.home)
+	fixtureURL, _ := url.Parse(f.u.latestURL)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
 	for _, name := range []string{"SUBROUTER_RELEASE_TOKEN_FILE", "SUBROUTER_RELEASE_SOURCE", "SUBROUTER_RELEASE_AUTH_ORIGIN", "SUBROUTER_RELEASE_LATEST_URL", "SUBROUTER_RELEASE_API_URL", "SUBROUTER_DOWNLOAD_BASE"} {
 		unsetReleaseEnv(t, name)
 	}
-	file := filepath.Join(f.u.home, ".config", "subrouter", "release-token")
+	file := filepath.Join(home, ".config", "subrouter", "release-token")
 	if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -123,7 +125,6 @@ func TestUpdateReusesPrivateDefaultReadCredential(t *testing.T) {
 	defaults := newDefaultUpdater(strings.NewReader(""), f.out)
 	f.u.releaseTokenFile, f.u.releaseAuthOrigin = defaults.releaseTokenFile, defaults.releaseAuthOrigin
 	f.u.latestURL, f.u.apiLatestURL, f.u.downloadBase = defaults.latestURL, defaults.apiLatestURL, defaults.downloadBase
-	fixtureURL, _ := url.Parse(f.server.URL)
 	var authenticated int
 	f.u.client = &http.Client{Transport: srRoundTripFunc(func(request *http.Request) (*http.Response, error) {
 		if request.URL.Host == "releases.example.test" {

@@ -1052,7 +1052,7 @@ func TestGenericReloadPreservesUnchangedTerminalCredentialState(t *testing.T) {
 	scheduler := selectacct.NewSchedulerRef(selectacct.NewScheduler(nil))
 	ref.noteCredResult(account, errors.New("invalid_grant"))
 	scheduler.MarkExhaustedUntil(account.Provider, account.ID, "", time.Now().Add(time.Hour))
-	server := Server{AccountRef: ref, SchedulerRef: scheduler, CredentialBroker: &fakeCredentialBroker{}}
+	server := Server{AccountRef: ref, SchedulerRef: scheduler}
 
 	if _, _, err := server.reloadAccounts(context.Background()); err != nil {
 		t.Fatal(err)

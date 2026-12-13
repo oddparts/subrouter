@@ -2,16 +2,12 @@ package main
 
 import (
 	"context"
-	"crypto/hmac"
-	"crypto/rand"
 	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -19,7 +15,6 @@ import (
 	"time"
 
 	"oddparts.dev/subrouter/internal/accounts"
-	"oddparts.dev/subrouter/internal/proxy"
 )
 
 const (
@@ -262,56 +257,6 @@ func bindLocalServingStoreIfCurrent(
 		return fmt.Errorf("sync serving-store binding directory: %w", err)
 	}
 	fmt.Fprintf(out, "Local CLI bound to serving state %s\n", canonicalStateDir)
-	return nil
-}
-
-func authenticateLocalDataStore(ctx context.Context, client *http.Client, baseURL string, store accounts.CodexStore) error {
-	var nonceBytes [32]byte
-	if _, err := rand.Read(nonceBytes[:]); err != nil {
-		return err
-	}
-	nonce := hex.EncodeToString(nonceBytes[:])
-	requestProof, err := accounts.ExistingStoreHandshakeRequestProof(store.Dir, nonce)
-	if err != nil {
-		return err
-	}
-	target, err := url.Parse(baseURL)
-	if err != nil {
-		return err
-	}
-	target.Path = proxy.StoreHandshakePath
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, target.String(), nil)
-	if err != nil {
-		return err
-	}
-	request.Header.Set(accounts.StoreHandshakeNonceHeader, nonce)
-	request.Header.Set(accounts.StoreHandshakeRequestHeader, requestProof)
-	response, err := client.Do(request)
-	if err != nil {
-		return err
-	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		return fmt.Errorf("store handshake failed: %s", response.Status)
-	}
-	var payload struct {
-		StoreID string `json:"account_store_id"`
-		Proof   string `json:"account_store_proof"`
-	}
-	if err := json.NewDecoder(io.LimitReader(response.Body, 4096)).Decode(&payload); err != nil {
-		return err
-	}
-	expectedID, err := accounts.StoreAuthorityID(store.Dir)
-	if err != nil {
-		return err
-	}
-	expectedProof, err := accounts.ExistingStoreHandshakeResponseProof(store.Dir, nonce)
-	if err != nil {
-		return err
-	}
-	if payload.StoreID != expectedID || !hmac.Equal([]byte(payload.Proof), []byte(expectedProof)) {
-		return errors.New("local data socket serves a different account store")
-	}
 	return nil
 }
 

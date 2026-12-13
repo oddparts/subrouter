@@ -113,9 +113,7 @@ type CredentialInfo struct {
 	SubscriptionType string `json:"subscriptionType,omitempty"`
 	RateLimitTier    string `json:"rateLimitTier,omitempty"`
 	ExpiresAt        int64  `json:"expiresAt,omitempty"`
-	// Scopes mirrors Claude Code's own credential file. Claude Code treats a
-	// refresh-less credential as logged in only when scopes are present, so a
-	// setup-token profile must carry them for `sr claude run` to launch.
+	// Scopes mirrors Claude Code's credential file format.
 	Scopes []string `json:"scopes,omitempty"`
 }
 
@@ -307,13 +305,14 @@ func ExtraUsageInfoFromUsage(usage *UsageResponse) *accounts.ExtraUsageInfo {
 }
 
 type ProfileInfo struct {
-	Name       string
-	Active     bool
-	CreatedAt  string
-	Auth       *AuthStatus
-	Credential *CredentialInfo
-	Usage      *UsageResponse
-	Error      error
+	Name        string
+	Active      bool
+	CreatedAt   string
+	Auth        *AuthStatus
+	Credential  *CredentialInfo
+	Usage       *UsageResponse
+	Error       error
+	RemoteOAuth bool
 }
 
 func DefaultStore() Store {
@@ -1730,6 +1729,9 @@ func (s Store) ListAccounts(ctx context.Context) ([]accounts.Account, error) {
 	profiles := s.ListProfiles()
 	out := make([]accounts.Account, 0, len(profiles))
 	for _, profile := range profiles {
+		if profile.RemoteOAuth {
+			continue
+		}
 		configDir := s.ClaudeConfigDir(profile.Name)
 		credential, err := s.ReadCredential(ctx, configDir)
 		if err != nil {
@@ -1842,12 +1844,7 @@ func (s Store) CreateTempInstance() (string, string, error) {
 	if err != nil {
 		return "", "", err
 	}
-	dir := filepath.Base(instancePath)
-	if err := s.initInstanceDir(instancePath); err != nil {
-		_ = os.RemoveAll(instancePath)
-		return "", "", err
-	}
-	return instancePath, dir, nil
+	return instancePath, filepath.Base(instancePath), nil
 }
 
 func (s Store) RegisterProfile(name, dir string) error {
@@ -1887,6 +1884,8 @@ func (s Store) registerProfile(name, dir, email string, remote bool) error {
 	}
 	if email != "" {
 		profile.OAuthEmail = email
+	}
+	if email != "" || remote {
 		profile.RemoteOAuth = remote
 	}
 	data.Profiles[name] = profile
@@ -1972,6 +1971,7 @@ func (s Store) ImportProfileCredential(name string, credential CredentialInfo) (
 		profile = Profile{Name: name, CreatedAt: time.Now().UTC().Format(time.RFC3339)}
 	}
 	profile.Dir = dir
+	profile.RemoteOAuth = false
 	profile.LastUsed = time.Now().UTC().Format(time.RFC3339)
 	data.Profiles[name] = profile
 	if data.Active == "" {
@@ -3828,6 +3828,15 @@ func AuthStatusForPath(ctx context.Context, claudePath, instancePath string) (*A
 	return &status, nil
 }
 
+// CredentialFileInfo identifies a file-backed grant without reading its contents.
+func (s Store) CredentialFileInfo(instancePath string) (os.FileInfo, error) {
+	info, err := os.Stat(filepath.Join(instancePath, ".credentials.json"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	return info, err
+}
+
 func (s Store) ReadCredential(ctx context.Context, instancePath string) (credential *CredentialInfo, err error) {
 	lock, err := lockProfileCredential(ctx, instancePath)
 	if err != nil {
@@ -3901,7 +3910,7 @@ func (s Store) RefreshCredentialDetailsIfExpiredBeforeRefresh(
 func (s Store) CredentialRefreshState(ctx context.Context, profile Profile, now time.Time) (accounts.Account, *CredentialInfo, bool, error) {
 	configDir := s.ClaudeConfigDir(profile.Name)
 	current, ok := s.FindProfile(profile.Name)
-	if !ok || profileInstancePathKey(s.ClaudeConfigDir(current.Name)) != profileInstancePathKey(configDir) {
+	if !ok || current.RemoteOAuth || profileInstancePathKey(s.ClaudeConfigDir(current.Name)) != profileInstancePathKey(configDir) {
 		return accounts.Account{}, nil, false, fmt.Errorf("Claude profile %q is no longer current", profile.Name)
 	}
 	credential, err := s.ReadCredential(ctx, configDir)
@@ -3947,7 +3956,7 @@ func (s Store) refreshProfileCredential(ctx context.Context, client *http.Client
 	}()
 
 	current, ok := s.FindProfile(profile.Name)
-	if !ok || profileInstancePathKey(s.ClaudeConfigDir(current.Name)) != profileInstancePathKey(configDir) {
+	if !ok || current.RemoteOAuth || profileInstancePathKey(s.ClaudeConfigDir(current.Name)) != profileInstancePathKey(configDir) {
 		return accounts.Account{}, nil, false, fmt.Errorf("Claude profile %q is no longer current", profile.Name)
 	}
 	profile = current

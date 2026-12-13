@@ -75,14 +75,22 @@ type webSocketUpstreamLink struct {
 	done chan struct{}
 	// redial opens a new upstream connection on the same account, nil when
 	// the connection is not autonomous.
-	redial func(context.Context) (*websocket.Conn, error)
-	// region is the slot the current connection went out of; regional says
-	// the dial could have gone elsewhere (codex_websocket_regions.go).
-	region               int
-	regional             bool
-	rotate               bool
-	regionTried          map[int]struct{}
+	redial               func(context.Context) (*websocket.Conn, error)
 	turnCapacityFailures int
+}
+
+func (l *webSocketUpstreamLink) noteTurnCapacityFailure() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.turnCapacityFailures++
+}
+
+func (l *webSocketUpstreamLink) takeTurnCapacityFailures() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	n := l.turnCapacityFailures
+	l.turnCapacityFailures = 0
+	return n
 }
 
 func newWebSocketUpstreamLink(conn *websocket.Conn) *webSocketUpstreamLink {
@@ -297,11 +305,6 @@ func (s Server) retryCodexWebSocketTurn(ctx context.Context, link *webSocketUpst
 		return false
 	}
 	chained := codexWebSocketCreateChained(body)
-	if modelState.regionRetry && chained {
-		// Only the old connection holds the previous response, and a
-		// non-autonomous client did not opt into waiting on it.
-		return false
-	}
 	if policy := modelState.sameAccountRetry; policy != nil && !policy.unbounded {
 		modelState.mu.RLock()
 		started := time.Now()
@@ -313,17 +316,7 @@ func (s Server) retryCodexWebSocketTurn(ctx context.Context, link *webSocketUpst
 		ctx, cancel = context.WithDeadline(ctx, started.Add(policy.maxWaitOr(codexCapacityDefaultStayMaxWait)))
 		defer cancel()
 	}
-	if connAlive && !chained && link.regional {
-		// A self-contained turn that hit capacity redials out of the next
-		// healthy region; a resend on the same socket stays in the region
-		// that just refused it.
-		link.requestRotate()
-		connAlive = false
-	}
 	for attempt := 0; ; attempt++ {
-		if modelState.sameAccountRetry == nil && !modelState.spendRegionRetry() {
-			return false
-		}
 		delay := s.webSocketTurnRetryDelay(attempt)
 		if policy := modelState.sameAccountRetry; policy != nil {
 			modelState.mu.Lock()
@@ -382,11 +375,9 @@ func (e webSocketRedialCredentialError) Error() string {
 func (e webSocketRedialCredentialError) Unwrap() error { return e.err }
 
 // webSocketUpstreamLost reports a copy error that is the connection itself
-// failing, as opposed to a relay decision (quota reroute, Azure divert, a
-// bounded capacity retry) or an oversized message, which a redial cannot fix.
+// failing, where a redial can help.
 func webSocketUpstreamLost(err error) bool {
 	return !errors.Is(err, errCodexWebSocketReroute) &&
-		!errors.Is(err, errAzureCodexWebSocketDivert) &&
 		!errors.Is(err, errCodexWebSocketCapacityRetry) &&
 		!errors.Is(err, websocket.ErrReadLimit)
 }

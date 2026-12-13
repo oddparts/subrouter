@@ -237,7 +237,7 @@ func TestCodexOverloadRetriesStreamWithoutContentType(t *testing.T) {
 	proxy := httptest.NewServer(server.Handler())
 	defer proxy.Close()
 
-	status, body := codexEgressPost(t, proxy.URL, "session-a")
+	status, body := postCodexResponses(t, proxy.URL, "session-a")
 	if status != http.StatusOK || !strings.Contains(body, "served-from-oauth-token-1") || strings.Contains(body, "server_is_overloaded") {
 		t.Fatalf("status=%d body=%s, want the overload retried onto account 1", status, body)
 	}

@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"oddparts.dev/subrouter/internal/accounts"
-	"oddparts.dev/subrouter/internal/broker"
 	"oddparts.dev/subrouter/selectacct"
 	"oddparts.dev/subrouter/session"
 )
@@ -207,20 +206,6 @@ func TestPoolExhaustedErrorMessageContract(t *testing.T) {
 			t.Fatalf("newPoolExhaustedError returned %T, want *poolExhaustedError", err)
 		}
 	}
-}
-
-// The client-side proxy in team mode never copies the hosted server's body
-// into its error (it may relay provider text), so the broker's Retry-After is
-// the only hint that crosses. It must reach both the header and the body token.
-func TestBrokerRetryAfterReachesBodyToken(t *testing.T) {
-	response := httptest.NewRecorder()
-	writeAccountSelectionUnavailable(response, &broker.HTTPStatusError{
-		StatusCode: http.StatusServiceUnavailable, RetryAfter: "1800", Message: "Service Unavailable",
-	})
-	if response.Code != http.StatusServiceUnavailable {
-		t.Fatalf("status = %d, want 503", response.Code)
-	}
-	requireRetryAfter(t, response, 30*time.Minute)
 }
 
 func TestExhaustedPoolIsClassifiedInTrafficAndReasonHeader(t *testing.T) {

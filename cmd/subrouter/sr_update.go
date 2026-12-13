@@ -12,7 +12,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -21,27 +20,17 @@ import (
 	"runtime"
 	"runtime/debug"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 )
 
-// `sr update` and `sr rollback` replace the binary a non-team install runs,
-// using the release asset names and SHA256SUMS verification. Every replacement keeps the outgoing
-// binary as a versioned backup and puts it back by itself when the restarted
-// daemon does not answer health with the version that was just installed.
-//
-// Team hosts (the supervised LaunchDaemon, GCP front slots) and package
-// manager wrappers own their binary through another path, so both commands
-// refuse there and name the command that does own it.
+// Updates verify releases and retain the outgoing binary for rollback.
 
 const (
 	updateBackupDirName  = ".subrouter-backups"
 	updateKeepBackups    = 3
 	updateMaxAssetBytes  = 512 << 20
-	updateHealthTimeout  = 45 * time.Second
 	updateRunTimeout     = 15 * time.Second
-	cliAutoupdateLabel   = "ai.manaflow.subrouter-cli-autoupdate"
 	teamLaunchDaemonGlob = "/Library/LaunchDaemons/ai.manaflow.subrouter*.plist"
 )
 
@@ -49,75 +38,21 @@ var releaseTagPattern = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Z
 
 const srUpdateHelp = `Usage:
   sr update [--version vX.Y.Z] [--check] [--yes]
-  sr update --auto
   sr rollback [--to vX.Y.Z] [--list] [--yes]
 
-update    Install the latest release (or --version) over this machine's
-          daemon binary, keep the old one as a backup, restart the daemon and
-          wait for /_subrouter/health to report the new version. A failed
-          health or version check restores the previous binary automatically.
-          --check only compares the installed, running and available versions.
-          Without --version it never replaces a newer build (such as one
-          built from main) or a development build with an older release.
-          --auto is the unattended form every sr command starts in the
-          background at most once a day: it logs to
-          ~/.subrouter/logs/auto-update.log, skips what a manual update would
-          refuse, and defers while an unsupervised daemon is serving
-          requests. SUBROUTER_NO_AUTO_UPDATE=1 turns the background start off.
-rollback  Put the newest kept backup (or --to) back the same way. The last
-          three replaced binaries are kept next to the installed binary in
-          .subrouter-backups/. --list prints them.
+update    Replace this CLI binary with the latest release or --version.
+          --check compares the installed and available versions.
+          Without --version, newer builds and development builds stay in place.
+rollback  Restore the newest kept backup or the version named by --to.
+          The last three replaced binaries are kept in .subrouter-backups/
+          next to the installed binary. --list prints them.
 
-Ansible manages shared server updates. Package-managed installs are upgraded by
-their package manager.
+Manage running servers through your deployment. Upgrade package-managed
+installs through their package manager.
 `
 
-type installKind string
-
-const (
-	installKindLaunchAgent           installKind = "LaunchAgent"
-	installKindLaunchAgentSupervised installKind = "supervised LaunchAgent"
-	installKindSystemdUser           installKind = "systemd user service"
-	installKindSystemdSystem         installKind = "systemd system service"
-	installKindWindowsTask           installKind = "Windows scheduled task"
-	installKindBinary                installKind = "binary on PATH"
-)
-
-// installTarget is the binary an update replaces and how its daemon restarts.
-type installTarget struct {
-	kind          installKind
-	binary        string
-	controller    serviceController
-	controlSocket string
-	// skipService is set when a local LaunchAgent is intentionally disabled or
-	// no longer loaded. The binary is still owned by that plist, but update and
-	// rollback must not try to bootstrap a service that a tunnel owns instead.
-	skipService bool
-	// leasePath is the supervisor mutation lease the LaunchAgent migration
-	// and rollback scripts hold; empty when nothing else mutates the binary.
-	leasePath string
-}
-
-// hasDaemon reports whether update owns a service that it should restart.
-func (t installTarget) hasDaemon() bool {
-	return !t.skipService && (t.controller != nil || t.controlSocket != "")
-}
-
-type launchAgentState uint8
-
-const (
-	launchAgentUnknown launchAgentState = iota
-	launchAgentLoaded
-	launchAgentDisabledState
-	launchAgentNotLoaded
-)
-
-// updater carries every host dependency so tests can point it at temp dirs,
-// httptest servers and fake service controllers.
 type updater struct {
 	goos, goarch string
-	home         string
-	localAppData string
 
 	executable func() (string, error)
 	lookPath   func(string) (string, error)
@@ -130,33 +65,15 @@ type updater struct {
 	releaseTokenFile  string
 	releaseAuthOrigin string
 
-	healthBaseURL string
-	healthTimeout time.Duration
-	pollInterval  time.Duration
-
 	teamPlistGlob  string
 	linuxTeamUnits []string
-	systemUnitPath string
 
-	controllerFor  func(kind installKind) serviceController
-	launchdProbe   func(label string) (launchAgentState, error)
-	runBinary      func(ctx context.Context, path string, args ...string) (string, error)
-	upgradeWorker  func(ctx context.Context, socket string) error
-	now            func() time.Time
-	isInteractive  bool
-	in             io.Reader
-	out            io.Writer
-	programName    string
-	cliVersionPath string
-
-	// autoStampPath and autoLogPath are `update --auto`'s schedule and log;
-	// idleSamples probes of the daemon's drain-status, idleInterval apart,
-	// must all report nothing in flight before it restarts an unsupervised
-	// daemon.
-	autoStampPath string
-	autoLogPath   string
-	idleSamples   int
-	idleInterval  time.Duration
+	runBinary     func(ctx context.Context, path string, args ...string) (string, error)
+	now           func() time.Time
+	isInteractive bool
+	in            io.Reader
+	out           io.Writer
+	programName   string
 }
 
 func newDefaultUpdater(in io.Reader, out io.Writer) *updater {
@@ -164,11 +81,9 @@ func newDefaultUpdater(in io.Reader, out io.Writer) *updater {
 	repository := releaseRepository()
 	base := repository + "/releases"
 	readFile, readOrigin := releaseReadCredential(home, repository)
-	u := &updater{
+	return &updater{
 		goos:              runtime.GOOS,
 		goarch:            releaseArch(runtime.GOARCH),
-		home:              home,
-		localAppData:      os.Getenv("LOCALAPPDATA"),
 		executable:        os.Executable,
 		lookPath:          exec.LookPath,
 		environ:           os.Getenv,
@@ -183,29 +98,15 @@ func newDefaultUpdater(in io.Reader, out io.Writer) *updater {
 			}
 			return base + "/download/" + tag
 		},
-		healthBaseURL:  localBaseURL(),
-		healthTimeout:  updateHealthTimeout,
-		pollInterval:   500 * time.Millisecond,
 		teamPlistGlob:  teamLaunchDaemonGlob,
 		linuxTeamUnits: []string{"/etc/systemd/system/subrouter-autoupdate.timer", "/etc/systemd/system/subrouter-front.service", "/etc/systemd/system/subrouter-slot@.service"},
-		systemUnitPath: systemdUnitPath(systemdConfig{ServiceName: defaultSystemdServiceName}),
 		runBinary:      runBinaryOutput,
-		upgradeWorker:  postSupervisorUpgrade,
 		now:            time.Now,
 		isInteractive:  readerIsTerminal(in),
 		in:             in,
 		out:            out,
 		programName:    programBase(),
 	}
-	if home != "" {
-		u.cliVersionPath = filepath.Join(home, ".subrouter", "cli-version")
-		u.autoStampPath = autoUpdateStampPath(home)
-		u.autoLogPath = autoUpdateLogPath(home)
-	}
-	u.idleSamples = autoUpdateIdleSamples
-	u.idleInterval = autoUpdateIdleInterval
-	u.controllerFor = u.defaultController
-	return u
 }
 
 // releaseArch maps GOARCH to the architecture suffix in release assets.
@@ -221,61 +122,6 @@ func releaseArch(goarch string) string {
 		}
 	}
 	return "armv7"
-}
-
-func (u *updater) defaultController(kind installKind) serviceController {
-	switch kind {
-	case installKindLaunchAgent, installKindLaunchAgentSupervised:
-		return launchdController{label: defaultDaemonLabel, home: u.home, runner: commandRunner{}}
-	case installKindSystemdUser, installKindSystemdSystem:
-		return systemdController{service: defaultSystemdServiceName, home: u.home, runner: commandRunner{}}
-	case installKindWindowsTask:
-		paths := newWindowsPaths(u.localAppData)
-		return windowsController{name: defaultWindowsTaskName, xmlPath: filepath.Join(paths.TaskXMLDir, "daemon.xml"), runner: commandRunner{}}
-	}
-	return nil
-}
-
-// probeLaunchAgent reports whether launchd has disabled or unloaded an agent.
-func probeLaunchAgent(label string) (launchAgentState, error) {
-	domain := "gui/" + strconv.Itoa(os.Getuid())
-	disabled, disabledErr := (commandRunner{}).Output("launchctl", "print-disabled", domain)
-	if disabledErr == nil && launchAgentDisabled(disabled, label) {
-		return launchAgentDisabledState, nil
-	}
-	_, printErr := (commandRunner{}).Output("launchctl", "print", domain+"/"+label)
-	if printErr == nil {
-		return launchAgentLoaded, nil
-	}
-	// A missing launchctl is not evidence that the service is inactive. On a
-	// real Darwin host launchctl is present; preserving the old behavior here
-	// keeps cross-platform and restricted environments safe.
-	if errors.Is(printErr, exec.ErrNotFound) || errors.Is(disabledErr, exec.ErrNotFound) {
-		return launchAgentUnknown, printErr
-	}
-	return launchAgentNotLoaded, nil
-}
-
-// launchAgentDisabled reports whether launchctl marked label as disabled.
-func launchAgentDisabled(output []byte, label string) bool {
-	quoted := `"` + label + `"`
-	for _, line := range strings.Split(string(output), "\n") {
-		line = strings.TrimSpace(line)
-		if (strings.Contains(line, quoted) || strings.HasPrefix(line, label+" ")) && strings.Contains(line, "=> true") {
-			return true
-		}
-	}
-	return false
-}
-
-// launchAgentInactive returns true only when launchd conclusively says the agent is inactive.
-func (u *updater) launchAgentInactive(label string) bool {
-	probe := u.launchdProbe
-	if probe == nil {
-		probe = probeLaunchAgent
-	}
-	state, err := probe(label)
-	return err == nil && (state == launchAgentDisabledState || state == launchAgentNotLoaded)
 }
 
 func runUpdateCommand(program string, args []string) error {
@@ -294,9 +140,6 @@ type updateOptions struct {
 	version string
 	check   bool
 	yes     bool
-	// auto is `update --auto` (autoUpdate): refusals become
-	// autoUpdateRefusal and a busy unsupervised daemon errAutoUpdateBusy.
-	auto bool
 }
 
 type rollbackOptions struct {
@@ -310,10 +153,9 @@ func (u *updater) runUpdateArgs(ctx context.Context, args []string) error {
 	flags.SetOutput(io.Discard)
 	var opts updateOptions
 	flags.StringVar(&opts.version, "version", "", "release tag to install instead of the latest")
-	flags.BoolVar(&opts.check, "check", false, "only report installed, running and available versions")
+	flags.BoolVar(&opts.check, "check", false, "only report installed and available versions")
 	flags.BoolVar(&opts.yes, "yes", false, "do not ask for confirmation")
 	flags.BoolVar(&opts.yes, "y", false, "do not ask for confirmation")
-	flags.BoolVar(&opts.auto, "auto", false, "unattended daily update (see help)")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			fmt.Fprint(u.out, srUpdateHelp)
@@ -323,12 +165,6 @@ func (u *updater) runUpdateArgs(ctx context.Context, args []string) error {
 	}
 	if flags.NArg() > 0 {
 		return fmt.Errorf("unexpected argument %q\n%s", flags.Arg(0), srUpdateHelp)
-	}
-	if opts.auto {
-		if opts.version != "" || opts.check {
-			return fmt.Errorf("--auto takes no other flags\n%s", srUpdateHelp)
-		}
-		return u.autoUpdate(ctx)
 	}
 	return u.update(ctx, opts)
 }
@@ -357,105 +193,24 @@ func (u *updater) runRollbackArgs(ctx context.Context, args []string) error {
 // ---------------------------------------------------------------------------
 // Detection
 
-// detect finds the binary this machine's daemon runs, or refuses when a team
-// deployment or a package manager wrapper owns it.
-func (u *updater) detect() (installTarget, error) {
+func (u *updater) binaryPath() (string, error) {
 	exe, err := u.executable()
 	if err != nil {
-		return installTarget{}, fmt.Errorf("locate the running binary: %w", err)
+		return "", fmt.Errorf("locate the running binary: %w", err)
 	}
 	exe = resolvePath(exe)
-
-	target, found, err := u.detectService()
-	if err != nil {
-		return installTarget{}, err
+	if manager, ok := u.wrapperManager(exe); ok {
+		return "", wrapperRefusal(manager, exe)
 	}
-	if !found {
-		if manager, ok := u.wrapperManager(exe); ok {
-			return installTarget{}, wrapperRefusal(manager, exe)
-		}
-		target = installTarget{kind: installKindBinary, binary: exe}
+	if err := u.refuseTeamManaged(exe); err != nil {
+		return "", err
 	}
-	if err := u.refuseTeamManaged(target.binary, exe); err != nil {
-		return installTarget{}, err
-	}
-	return target, nil
-}
-
-// detectService finds a local supervisor definition and its worker binary.
-func (u *updater) detectService() (installTarget, bool, error) {
-	switch u.goos {
-	case "darwin":
-		plist := launchAgentPath(u.home, defaultDaemonLabel)
-		body, err := os.ReadFile(plist)
-		if errors.Is(err, os.ErrNotExist) {
-			return installTarget{}, false, nil
-		}
-		if err != nil {
-			return installTarget{}, false, err
-		}
-		arguments, err := plistProgramArguments(body)
-		if err != nil || len(arguments) == 0 {
-			return installTarget{}, false, fmt.Errorf("read ProgramArguments from %s: %v", plist, err)
-		}
-		if len(arguments) > 1 && arguments[1] == "supervise" {
-			worker := argumentValue(arguments, "--worker-bin")
-			if worker == "" {
-				return installTarget{}, false, fmt.Errorf("%s runs a supervisor without --worker-bin", plist)
-			}
-			target := installTarget{
-				kind:          installKindLaunchAgentSupervised,
-				binary:        resolvePath(worker),
-				controller:    u.controllerFor(installKindLaunchAgentSupervised),
-				controlSocket: argumentValue(arguments, "--control-socket"),
-				leasePath:     plist + ".supervisor-mutation.lock",
-			}
-			if u.launchAgentInactive(defaultDaemonLabel) {
-				target.skipService = true
-			}
-			return target, true, nil
-		}
-		target := installTarget{kind: installKindLaunchAgent, binary: resolvePath(arguments[0]), controller: u.controllerFor(installKindLaunchAgent)}
-		if u.launchAgentInactive(defaultDaemonLabel) {
-			target.skipService = true
-		}
-		return target, true, nil
-	case "linux":
-		for _, candidate := range []struct {
-			kind installKind
-			path string
-		}{
-			{installKindSystemdUser, userSystemdUnitPath(u.home, defaultSystemdServiceName)},
-			{installKindSystemdSystem, u.systemUnitPath},
-		} {
-			body, err := os.ReadFile(candidate.path)
-			if errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			if err != nil {
-				return installTarget{}, false, err
-			}
-			binary := systemdExecStartBinary(string(body))
-			if binary == "" {
-				return installTarget{}, false, fmt.Errorf("no ExecStart binary in %s", candidate.path)
-			}
-			return installTarget{kind: candidate.kind, binary: resolvePath(binary), controller: u.controllerFor(candidate.kind)}, true, nil
-		}
-	case "windows":
-		if strings.TrimSpace(u.localAppData) == "" {
-			return installTarget{}, false, nil
-		}
-		controller := u.controllerFor(installKindWindowsTask)
-		if controller != nil && controller.installed() {
-			return installTarget{kind: installKindWindowsTask, binary: newWindowsPaths(u.localAppData).Exe, controller: controller}, true, nil
-		}
-	}
-	return installTarget{}, false, nil
+	return exe, nil
 }
 
 // refuseTeamManaged refuses binaries that a team deployment replaces through
 // its own staged, guarded path.
-func (u *updater) refuseTeamManaged(paths ...string) error {
+func (u *updater) refuseTeamManaged(exe string) error {
 	switch u.goos {
 	case "darwin":
 		plists, _ := filepath.Glob(u.teamPlistGlob)
@@ -468,15 +223,9 @@ func (u *updater) refuseTeamManaged(paths ...string) error {
 			if err != nil {
 				continue
 			}
-			managed := map[string]bool{}
-			for _, candidate := range []string{firstOrEmpty(arguments), argumentValue(arguments, "--worker-bin")} {
-				if candidate != "" {
-					managed[resolvePath(candidate)] = true
-				}
-			}
-			for _, path := range paths {
-				if managed[path] {
-					return fmt.Errorf("%s is managed by the team LaunchDaemon %s. Migrate the server to an Ansible-managed container.", path, filepath.Base(plist))
+			for _, path := range []string{firstOrEmpty(arguments), argumentValue(arguments, "--worker-bin")} {
+				if path != "" && resolvePath(path) == exe {
+					return fmt.Errorf("%s is managed by the team LaunchDaemon %s. Migrate the server to an Ansible-managed container.", exe, filepath.Base(plist))
 				}
 			}
 		}
@@ -624,48 +373,6 @@ func plistProgramArguments(body []byte) ([]string, error) {
 	return arguments, nil
 }
 
-// systemdExecStartBinary returns the executable of the first ExecStart= line,
-// undoing the quoting systemdQuote applies.
-func systemdExecStartBinary(unit string) string {
-	for _, line := range strings.Split(unit, "\n") {
-		line = strings.TrimSpace(line)
-		if !strings.HasPrefix(line, "ExecStart=") {
-			continue
-		}
-		command := strings.TrimLeft(strings.TrimPrefix(line, "ExecStart="), "-@+!:")
-		if strings.HasPrefix(command, `"`) {
-			var out strings.Builder
-			for i := 1; i < len(command); i++ {
-				switch c := command[i]; c {
-				case '\\':
-					if i+1 < len(command) {
-						i++
-						out.WriteByte(command[i])
-					}
-				case '"':
-					return out.String()
-				case '%':
-					if i+1 < len(command) && command[i+1] == '%' {
-						i++
-					}
-					out.WriteByte('%')
-				default:
-					out.WriteByte(c)
-				}
-			}
-			return out.String()
-		}
-		if fields := strings.Fields(command); len(fields) > 0 {
-			return fields[0]
-		}
-	}
-	return ""
-}
-
-// ---------------------------------------------------------------------------
-// Versions
-
-// normalizeVersion removes surrounding whitespace and a leading v prefix.
 func normalizeVersion(version string) string {
 	return strings.TrimPrefix(strings.TrimSpace(version), "v")
 }
@@ -822,15 +529,22 @@ func (u *updater) binaryVersion(ctx context.Context, path string) string {
 	if err != nil {
 		return ""
 	}
-	fields := strings.Fields(output)
-	if len(fields) < 2 {
+	output = strings.TrimSpace(output)
+	version, matchesFilename := strings.CutPrefix(output, filepath.Base(path)+" ")
+	if !matchesFilename {
+		program, rest, _ := strings.Cut(output, " ")
+		switch program {
+		case "subrouter", "sr", "cx", "subrouter.exe", "sr.exe", "cx.exe":
+			version = rest
+		default:
+			return ""
+		}
+	}
+	fields := strings.Fields(version)
+	if len(fields) == 0 {
 		return ""
 	}
-	switch fields[0] {
-	case "subrouter", "sr", "cx", "subrouter.exe", "sr.exe", "cx.exe":
-		return fields[1]
-	}
-	return ""
+	return fields[0]
 }
 
 func runBinaryOutput(ctx context.Context, path string, args ...string) (string, error) {
@@ -839,42 +553,6 @@ func runBinaryOutput(ctx context.Context, path string, args ...string) (string, 
 	command := exec.CommandContext(ctx, path, args...)
 	output, err := command.Output()
 	return string(output), err
-}
-
-// healthVersion reads the local daemon's health. ok is false when it does not
-// answer 200; version is "" for builds that predate the field.
-func (u *updater) healthVersion(ctx context.Context) (version string, ok bool) {
-	health, ok := u.daemonHealth(ctx)
-	return health.Version, ok
-}
-
-// daemonHealthView is the part of /_subrouter/health the CLI reads locally.
-type daemonHealthView struct {
-	Version string              `json:"version"`
-	Release *releaseStateView   `json:"release"`
-	Build   buildVisibilityView `json:"build"`
-}
-
-// daemonHealth reads the local daemon's health. ok is false when it does not
-// answer 200.
-func (u *updater) daemonHealth(ctx context.Context) (health daemonHealthView, ok bool) {
-	healthURL, err := healthURLFor(u.healthBaseURL)
-	if err != nil {
-		return health, false
-	}
-	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	request, err := http.NewRequestWithContext(probeCtx, http.MethodGet, healthURL, nil)
-	if err != nil {
-		return health, false
-	}
-	response, err := fallbackHTTPClient().Do(request)
-	if err != nil {
-		return health, false
-	}
-	defer response.Body.Close()
-	_ = json.NewDecoder(io.LimitReader(response.Body, 256<<10)).Decode(&health)
-	return health, response.StatusCode == http.StatusOK
 }
 
 // ---------------------------------------------------------------------------
@@ -1142,7 +820,7 @@ func copyFileAtomic(source, destination string) error {
 }
 
 // ---------------------------------------------------------------------------
-// Swap, restart, verify
+// Replace the binary
 
 // swap moves staged over the installed binary. POSIX rename is atomic even
 // while the old binary runs; Windows cannot replace a running executable but
@@ -1187,133 +865,21 @@ func (u *updater) refreshAliases(binary, previousSHA string) {
 	}
 }
 
-// restartAndVerify restarts the daemon and waits until health reports want.
-// want == "" accepts any healthy answer (a binary too old to report its
-// version).
-func (u *updater) restartAndVerify(ctx context.Context, target installTarget, want string) error {
-	if !target.hasDaemon() {
-		return nil
-	}
-	if target.controlSocket != "" {
-		if err := u.upgradeWorker(ctx, target.controlSocket); err != nil {
-			return fmt.Errorf("supervisor did not take the new worker: %w", err)
-		}
-	} else if err := target.controller.restart(); err != nil {
-		return fmt.Errorf("restart %s: %w", target.controller.describe(), err)
-	}
-	deadline := u.now().Add(u.healthTimeout)
-	last := ""
-	for {
-		version, ok := u.healthVersion(ctx)
-		if ok && (want == "" || sameVersion(version, want)) {
-			return nil
-		}
-		if ok {
-			last = "health reports " + displayVersion(version)
-		} else {
-			last = "health is not answering"
-		}
-		if !u.now().Before(deadline) {
-			return fmt.Errorf("daemon did not report %s within %s (%s)", displayVersion(want), u.healthTimeout, last)
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(u.pollInterval):
-		}
-	}
-}
-
-// postSupervisorUpgrade asks a supervised LaunchAgent to start a generation
-// from the replaced worker binary behind its still-bound listener.
-func postSupervisorUpgrade(ctx context.Context, socket string) error {
-	client := &http.Client{
-		Timeout: 150 * time.Second,
-		Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			var dialer net.Dialer
-			return dialer.DialContext(ctx, "unix", socket)
-		}},
-	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://localhost/_subrouter/upgrade", nil)
-	if err != nil {
-		return err
-	}
-	response, err := client.Do(request)
-	if err != nil {
-		return err
-	}
-	defer response.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(response.Body, 4<<10))
-	if response.StatusCode != http.StatusOK {
-		return fmt.Errorf("%s: %s", response.Status, strings.TrimSpace(string(body)))
-	}
-	return nil
-}
-
-// replaceAndVerify installs staged, restarts, and restores backup when the
-// daemon does not come back reporting want.
-func (u *updater) replaceAndVerify(ctx context.Context, target installTarget, staged, want, backup, previous string) error {
-	if err := u.swap(staged, target.binary); err != nil {
-		return fmt.Errorf("replace %s: %w", target.binary, err)
-	}
-	verifyErr := u.restartAndVerify(ctx, target, want)
-	if verifyErr == nil {
-		return nil
-	}
-	fmt.Fprintf(u.out, "%v\nrestoring %s from %s\n", verifyErr, displayVersion(previous), backup)
-	restoreErr := u.restore(ctx, target, backup, previous)
-	if restoreErr != nil {
-		return fmt.Errorf("%w; restoring the previous binary also failed: %v (it is kept at %s)", verifyErr, restoreErr, backup)
-	}
-	return fmt.Errorf("%w; the previous binary (%s) was restored and is serving", verifyErr, displayVersion(previous))
-}
-
-func (u *updater) restore(ctx context.Context, target installTarget, backup, previous string) error {
-	file, err := os.CreateTemp(filepath.Dir(target.binary), ".subrouter.restore.*")
-	if err != nil {
-		return err
-	}
-	staged := file.Name()
-	file.Close()
-	if err := copyFileAtomic(backup, staged); err != nil {
-		os.Remove(staged)
-		return err
-	}
-	if err := u.swap(staged, target.binary); err != nil {
-		os.Remove(staged)
-		return err
-	}
-	return u.restartAndVerify(ctx, target, previous)
-}
-
-// lockTarget serializes updates of one install with each other and with the
-// deploy scripts that share the supervisor mutation lease.
-func (u *updater) lockTarget(target installTarget) (func(), error) {
-	dir := backupDir(target.binary)
+// lockBinary serializes updates of the same executable.
+func (u *updater) lockBinary(binary string) (func(), error) {
+	dir := backupDir(binary)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, writableError(dir, err, u.programName)
 	}
-	var releases []func()
-	release := func() {
-		for i := len(releases) - 1; i >= 0; i-- {
-			releases[i]()
-		}
+	path := filepath.Join(dir, ".update.lock")
+	unlock, err := tryLockUpdateLease(path)
+	if errors.Is(err, errUpdateLockBusy) {
+		return nil, fmt.Errorf("another update or deployment holds %s; try again when it finishes", path)
 	}
-	for _, path := range []string{filepath.Join(dir, ".update.lock"), target.leasePath} {
-		if path == "" {
-			continue
-		}
-		unlock, err := tryLockUpdateLease(path)
-		if err != nil {
-			release()
-			if errors.Is(err, errUpdateLockBusy) {
-				return nil, fmt.Errorf("another update or deployment holds %s; try again when it finishes", path)
-			}
-			return nil, writableError(filepath.Dir(path), err, u.programName)
-		}
-		releases = append(releases, unlock)
+	if err != nil {
+		return nil, writableError(dir, err, u.programName)
 	}
-	return release, nil
+	return unlock, nil
 }
 
 func (u *updater) confirm(prompt string, yes bool) error {
@@ -1336,29 +902,18 @@ func (u *updater) confirm(prompt string, yes bool) error {
 // Commands
 
 func (u *updater) update(ctx context.Context, opts updateOptions) error {
-	target, err := u.detect()
+	binary, err := u.binaryPath()
 	if err != nil {
-		if opts.auto {
-			return autoUpdateRefusal{err}
-		}
 		return err
 	}
-	installed := u.binaryVersion(ctx, target.binary)
-	daemonVersion, daemonOK := u.healthVersion(ctx)
+	installed := u.binaryVersion(ctx, binary)
 	tag, err := u.resolveTag(ctx, opts.version)
 	if err != nil {
 		return err
 	}
 
-	fmt.Fprintf(u.out, "install    %s (%s)\n", target.binary, target.kind)
+	fmt.Fprintf(u.out, "install    %s\n", binary)
 	fmt.Fprintf(u.out, "installed  %s\n", displayVersion(installed))
-	if target.hasDaemon() || daemonOK {
-		if daemonOK {
-			fmt.Fprintf(u.out, "running    %s\n", displayVersion(daemonVersion))
-		} else {
-			fmt.Fprintf(u.out, "running    not answering at %s\n", u.healthBaseURL)
-		}
-	}
 	label := "available"
 	if opts.version != "" {
 		label = "requested"
@@ -1366,73 +921,40 @@ func (u *updater) update(ctx context.Context, opts updateOptions) error {
 	fmt.Fprintf(u.out, "%-10s %s\n", label, tag)
 
 	binaryCurrent := sameVersion(installed, tag)
-	daemonCurrent := !target.hasDaemon() || (daemonOK && sameVersion(daemonVersion, tag))
-	// Without --version the command only ever moves forward. A binary newer
-	// than the latest release (a pseudo-version build from main) or one that
-	// cannot be ordered at all (a plain "devel" build) stays put; --version
-	// is how an intentional downgrade or replacement is asked for.
+	// Replacing a newer or unversioned development build requires --version.
 	if refusal := latestWouldNotAdvance(installed, tag); opts.version == "" && !binaryCurrent && refusal != "" {
-		if opts.auto {
-			return autoUpdateRefusal{errors.New(refusal)}
-		}
 		if opts.check {
 			fmt.Fprintf(u.out, "%s; '%s update' will not replace it (use '%s update --version %s' to install that release on purpose)\n", refusal, u.programName, u.programName, tag)
 			return nil
 		}
-		return fmt.Errorf("not replacing %s: %s; run '%s update --version %s' to install that release on purpose", target.binary, refusal, u.programName, tag)
+		return fmt.Errorf("not replacing %s: %s; run '%s update --version %s' to install that release on purpose", binary, refusal, u.programName, tag)
 	}
 	if opts.check {
-		switch {
-		case binaryCurrent && daemonCurrent:
+		if binaryCurrent {
 			fmt.Fprintln(u.out, "up to date")
-		case binaryCurrent:
-			fmt.Fprintf(u.out, "the daemon is not running %s yet; run '%s update' to restart it\n", tag, u.programName)
-		default:
+		} else {
 			fmt.Fprintf(u.out, "update available; run '%s update%s'\n", u.programName, versionFlag(opts.version, tag))
 		}
 		return nil
 	}
-
-	if binaryCurrent && daemonCurrent {
+	if binaryCurrent {
 		fmt.Fprintf(u.out, "already at %s\n", tag)
 		return nil
 	}
-	// A supervised daemon swaps workers behind its open listener; any other
-	// restart drops whatever the daemon is serving, so the unattended update
-	// waits for a moment it serves nothing, before it changes anything.
-	if u.autoRestartBusy(ctx, opts, target) {
-		return errAutoUpdateBusy
-	}
-	if binaryCurrent {
-		if err := u.confirm(fmt.Sprintf("%s is installed but the daemon runs %s; restart it.", tag, displayVersion(daemonVersion)), opts.yes); err != nil {
-			return err
-		}
-		if err := u.restartAndVerify(ctx, target, tag); err != nil {
-			return err
-		}
-		fmt.Fprintf(u.out, "daemon restarted on %s\n", tag)
-		return nil
-	}
 
-	if err := u.confirm(fmt.Sprintf("Replace %s %s with %s.", target.binary, displayVersion(installed), tag), opts.yes); err != nil {
+	if err := u.confirm(fmt.Sprintf("Replace %s %s with %s.", binary, displayVersion(installed), tag), opts.yes); err != nil {
 		return err
 	}
-	unlock, err := u.lockTarget(target)
+	unlock, err := u.lockBinary(binary)
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	// Another update may have replaced the binary between the version read
-	// above and the lock; its backup is labelled with what it replaced, and
-	// this one must not overwrite that with a stale label.
-	if current := u.binaryVersion(ctx, target.binary); current != installed {
-		err := fmt.Errorf("%s changed from %s to %s while this update started; run it again", target.binary, displayVersion(installed), displayVersion(current))
-		if opts.auto {
-			return autoUpdateRefusal{err}
-		}
-		return err
+	// Confirm the version observed before taking the lock for the backup label.
+	if current := u.binaryVersion(ctx, binary); current != installed {
+		return fmt.Errorf("%s changed from %s to %s while this update started; run it again", binary, displayVersion(installed), displayVersion(current))
 	}
-	staged, err := u.download(ctx, tag, filepath.Dir(target.binary))
+	staged, err := u.download(ctx, tag, filepath.Dir(binary))
 	if err != nil {
 		return err
 	}
@@ -1445,32 +967,15 @@ func (u *updater) update(ctx context.Context, opts updateOptions) error {
 	} else if !sameVersion(stagedVersion, tag) {
 		return fmt.Errorf("downloaded %s reports version %s, not %s", u.assetName(tag), stagedVersion, tag)
 	}
-	backup, err := u.backup(target.binary, installed)
+	backup, err := u.backup(binary, installed)
 	if err != nil {
 		return err
 	}
-	want := ""
-	if stagedVersion != "" {
-		want = tag
+	if err := u.swap(staged, binary); err != nil {
+		return fmt.Errorf("replace %s: %w", binary, err)
 	}
-	// The download took a while; a request that started meanwhile still
-	// holds the restart back.
-	if u.autoRestartBusy(ctx, opts, target) {
-		return errAutoUpdateBusy
-	}
-	if err := u.replaceAndVerify(ctx, target, staged, want, backup, installed); err != nil {
-		return fmt.Errorf("update to %s failed: %w", tag, err)
-	}
-	u.pruneBackups(target.binary)
-	u.recordCLIVersion(tag)
-	if target.hasDaemon() {
-		fmt.Fprintf(u.out, "updated to %s; the daemon reports %s\n", tag, tag)
-	} else {
-		fmt.Fprintf(u.out, "updated %s to %s\n", target.binary, tag)
-		if daemonOK {
-			fmt.Fprintf(u.out, "note: a daemon at %s still runs %s and is not managed by a service; restart it yourself\n", u.healthBaseURL, displayVersion(daemonVersion))
-		}
-	}
+	u.pruneBackups(binary)
+	fmt.Fprintf(u.out, "updated %s to %s\n", binary, tag)
 	fmt.Fprintf(u.out, "previous binary kept at %s; undo with '%s rollback'\n", backup, u.programName)
 	return nil
 }
@@ -1500,27 +1005,15 @@ func versionFlag(requested, tag string) string {
 	return " --version " + tag
 }
 
-// recordCLIVersion keeps subrouter-cli-autoupdate.sh's marker in step so the
-// CLI updater does not reinstall what `sr update` just installed.
-func (u *updater) recordCLIVersion(tag string) {
-	if u.cliVersionPath == "" {
-		return
-	}
-	if _, err := os.Stat(u.cliVersionPath); err != nil {
-		return
-	}
-	_ = writeFileAtomic(u.cliVersionPath, []byte(tag+"\n"), 0o644)
-}
-
 func (u *updater) rollback(ctx context.Context, opts rollbackOptions) error {
-	target, err := u.detect()
+	binary, err := u.binaryPath()
 	if err != nil {
 		return err
 	}
-	backups := u.listBackups(target.binary)
+	backups := u.listBackups(binary)
 	if opts.list {
 		if len(backups) == 0 {
-			fmt.Fprintf(u.out, "no backups in %s\n", backupDir(target.binary))
+			fmt.Fprintf(u.out, "no backups in %s\n", backupDir(binary))
 			return nil
 		}
 		for _, b := range backups {
@@ -1528,7 +1021,7 @@ func (u *updater) rollback(ctx context.Context, opts rollbackOptions) error {
 		}
 		return nil
 	}
-	currentSHA, err := fileSHA256(target.binary)
+	currentSHA, err := fileSHA256(binary)
 	if err != nil {
 		return err
 	}
@@ -1549,26 +1042,33 @@ func (u *updater) rollback(ctx context.Context, opts rollbackOptions) error {
 	}
 	if chosen == nil {
 		if opts.to != "" {
-			return fmt.Errorf("no kept backup for %s in %s; '%s rollback --list' shows what is kept, '%s update --version %s' installs a release", opts.to, backupDir(target.binary), u.programName, u.programName, opts.to)
+			return fmt.Errorf("no kept backup for %s in %s; '%s rollback --list' shows what is kept, '%s update --version %s' installs a release", opts.to, backupDir(binary), u.programName, u.programName, opts.to)
 		}
-		return fmt.Errorf("no backup to roll back to in %s; '%s update' keeps the replaced binary there", backupDir(target.binary), u.programName)
+		return fmt.Errorf("no backup to roll back to in %s; '%s update' keeps the replaced binary there", backupDir(binary), u.programName)
 	}
 	if sum, err := fileSHA256(chosen.path); err == nil && sum == currentSHA {
 		fmt.Fprintf(u.out, "%s is already installed\n", backupLabel(*chosen))
 		return nil
 	}
-	installed := u.binaryVersion(ctx, target.binary)
-	if err := u.confirm(fmt.Sprintf("Replace %s %s with the kept %s.", target.binary, displayVersion(installed), backupLabel(*chosen)), opts.yes); err != nil {
+	installed := u.binaryVersion(ctx, binary)
+	if err := u.confirm(fmt.Sprintf("Replace %s %s with the kept %s.", binary, displayVersion(installed), backupLabel(*chosen)), opts.yes); err != nil {
 		return err
 	}
-	unlock, err := u.lockTarget(target)
+	unlock, err := u.lockBinary(binary)
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	file, err := os.CreateTemp(filepath.Dir(target.binary), ".subrouter.rollback.*")
+	sum, err := fileSHA256(binary)
 	if err != nil {
-		return writableError(filepath.Dir(target.binary), err, u.programName)
+		return err
+	}
+	if sum != currentSHA {
+		return fmt.Errorf("%s changed while this rollback started; run it again", binary)
+	}
+	file, err := os.CreateTemp(filepath.Dir(binary), ".subrouter.rollback.*")
+	if err != nil {
+		return writableError(filepath.Dir(binary), err, u.programName)
 	}
 	staged := file.Name()
 	file.Close()
@@ -1576,20 +1076,19 @@ func (u *updater) rollback(ctx context.Context, opts rollbackOptions) error {
 	if err := copyFileAtomic(chosen.path, staged); err != nil {
 		return err
 	}
-	want := u.binaryVersion(ctx, staged)
-	current, err := u.backup(target.binary, installed)
+	if u.binaryVersion(ctx, staged) == "" {
+		if _, err := u.runBinary(ctx, staged, "--help"); err != nil {
+			return fmt.Errorf("backup %s does not run on this machine: %w", chosen.path, err)
+		}
+	}
+	current, err := u.backup(binary, installed)
 	if err != nil {
 		return err
 	}
-	if err := u.replaceAndVerify(ctx, target, staged, want, current, installed); err != nil {
+	if err := u.swap(staged, binary); err != nil {
 		return fmt.Errorf("rollback to %s failed: %w", backupLabel(*chosen), err)
 	}
-	u.pruneBackups(target.binary)
+	u.pruneBackups(binary)
 	fmt.Fprintf(u.out, "rolled back to %s; %s kept at %s\n", backupLabel(*chosen), displayVersion(installed), current)
-	if u.goos == "darwin" && u.home != "" {
-		if _, err := os.Stat(launchAgentPath(u.home, cliAutoupdateLabel)); err == nil {
-			fmt.Fprintf(u.out, "note: %s will install the next release when one is published\n", cliAutoupdateLabel)
-		}
-	}
 	return nil
 }

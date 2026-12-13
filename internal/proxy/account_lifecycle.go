@@ -49,9 +49,6 @@ func unavailableAccountPolicy(account accounts.Account, policy accounts.AccountP
 // A response that has started keeps its lease. Every subsequent physical
 // request rechecks local policy, including requests that waited in admission.
 func (s Server) accountPolicyForAttempt(ctx context.Context, account accounts.Account, now time.Time) (accounts.AccountPolicy, error) {
-	if s.CredentialBroker != nil {
-		return accounts.AccountPolicy{Enabled: true}, nil
-	}
 	for _, candidate := range s.Accounts {
 		if candidate.ID == account.ID && accountProviderFor(accountProviderOrCodex(candidate)) == accountProviderFor(accountProviderOrCodex(account)) {
 			return accounts.AccountPolicy{Enabled: true}, nil

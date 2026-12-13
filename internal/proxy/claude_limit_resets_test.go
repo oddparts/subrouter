@@ -16,6 +16,8 @@ import (
 func TestClaudeLimitResetStatusReportsScopedUnknownAndFencesCredentials(t *testing.T) {
 	account := accounts.Account{ID: "claude-test", Provider: accounts.ProviderClaude, AuthMode: accounts.AuthModeOAuth, Token: "token"}
 	ref := NewAccountRef(accounts.CodexStore{Dir: t.TempDir()}, []accounts.Account{account}, nil)
+	// Reset-grant status only needs the in-memory credential health state.
+	ref.claudeHealth().lastOKPath = ""
 	ref.rememberClaudeUsageScopeDenied(account)
 	if got := ref.claudeLimitResetStatus(account); got.Status != "scope_required" || got.Known {
 		t.Fatalf("scope metadata without status fetch=%+v", got)

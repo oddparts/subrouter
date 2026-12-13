@@ -7,7 +7,6 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"sort"
@@ -17,28 +16,25 @@ import (
 	"time"
 
 	"oddparts.dev/subrouter/internal/accounts"
-	"oddparts.dev/subrouter/internal/broker"
 	"oddparts.dev/subrouter/internal/proxy"
 	"oddparts.dev/subrouter/selectacct"
 )
 
 func TestStandaloneUsageFetchOnlyRunsWhenAutoSwitchIsDisabled(t *testing.T) {
 	tests := []struct {
-		name             string
-		fetchUsage       bool
-		brokerConfigured bool
-		interval         time.Duration
-		want             bool
+		name       string
+		fetchUsage bool
+		interval   time.Duration
+		want       bool
 	}{
 		{name: "interval zero", fetchUsage: true, want: true},
 		{name: "negative interval", fetchUsage: true, interval: -time.Second, want: true},
 		{name: "leased auto switch owns startup sweep", fetchUsage: true, interval: time.Minute},
 		{name: "usage disabled", interval: 0},
-		{name: "credential broker", fetchUsage: true, brokerConfigured: true},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			if got := shouldStartStandaloneUsageFetch(test.fetchUsage, test.brokerConfigured, test.interval); got != test.want {
+			if got := shouldStartStandaloneUsageFetch(test.fetchUsage, test.interval); got != test.want {
 				t.Fatalf("shouldStartStandaloneUsageFetch() = %v, want %v", got, test.want)
 			}
 		})
@@ -202,19 +198,6 @@ func TestConfigureDefaultLoggerLeavesServeLoggerAlone(t *testing.T) {
 	}
 }
 
-func TestConfigureDefaultLoggerLeavesSupervisorLoggerAlone(t *testing.T) {
-	previous := slog.Default()
-	defer slog.SetDefault(previous)
-
-	sentinel := slog.New(slog.NewTextHandler(io.Discard, nil))
-	slog.SetDefault(sentinel)
-
-	configureDefaultLogger("subrouter", []string{"supervise"})
-	if slog.Default() != sentinel {
-		t.Fatal("supervise should keep the process logger")
-	}
-}
-
 func TestConfigureDefaultLoggerLeavesIsolationCheckReadOnly(t *testing.T) {
 	previous := slog.Default()
 	defer slog.SetDefault(previous)
@@ -276,22 +259,36 @@ func resetOpenAICompatibleProviders(t *testing.T) {
 	t.Cleanup(proxy.ResetOpenAICompatibleProvidersForTest)
 }
 
-func TestServeKeepsHostedLoginCompatibleWithoutTenantDeleteToken(t *testing.T) {
+func TestServeRejectsRetiredStackLoginFlag(t *testing.T) {
 	resetOpenAICompatibleProviders(t)
-	t.Setenv("SUBROUTER_STATE_DIR", t.TempDir())
-	// DefaultCodexStore performs one-time legacy migration. Isolate HOME so a
-	// unit test never walks or copies the developer's real account archive.
 	t.Setenv("HOME", t.TempDir())
-	t.Setenv("SUBROUTER_STACK_PROJECT_ID", "project")
-	t.Setenv("SUBROUTER_STACK_PUBLISHABLE_CLIENT_KEY", "publishable")
-	t.Setenv("SUBROUTER_STACK_TENANT_KEY_SECRET", "0123456789abcdef0123456789abcdef")
-	t.Setenv("SUBROUTER_STACK_TENANT_KEY_SECRET_FILE", "")
-	t.Setenv("SUBROUTER_STACK_TENANT_DELETE_TOKEN", "")
-	t.Setenv("SUBROUTER_STACK_TENANT_DELETE_TOKEN_FILE", "")
+	t.Setenv("SUBROUTER_STATE_DIR", t.TempDir())
+	err := serve([]string{"--stack-api-url", "https://stack.example.test", "--public-url", "http://sr.example.com"})
+	if err == nil || !strings.Contains(err.Error(), "flag provided but not defined: -stack-api-url") {
+		t.Fatalf("serve error = %v, want retired Stack flag error", err)
+	}
+}
 
-	err := serve([]string{"--public-url", "http://sr.example.com"})
-	if err == nil || !strings.Contains(err.Error(), "must use HTTPS") {
-		t.Fatalf("serve error = %v, want public URL validation after legacy hosted-login config", err)
+func TestServeRequiresVerifierWhenLegacyStackCutoffExists(t *testing.T) {
+	resetOpenAICompatibleProviders(t)
+	t.Setenv("HOME", t.TempDir())
+	dir := t.TempDir()
+	t.Setenv("SUBROUTER_STATE_DIR", dir)
+	t.Setenv("SUBROUTER_STACK_PROJECT_ID", "")
+	t.Setenv("SUBROUTER_STACK_TENANT_KEY_SECRET", "")
+	t.Setenv("SUBROUTER_STACK_TENANT_KEY_SECRET_FILE", "")
+	if err := os.WriteFile(filepath.Join(dir, "stack-legacy-key-cutoff"), []byte("2026-01-01T00:00:00Z\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, extra := range [][]string{
+		nil,
+		{"--stack-project-id", " ", "--stack-tenant-key-secret", "0123456789abcdef0123456789abcdef"},
+	} {
+		args := append([]string{"--addr", "127.0.0.1:-1", "--fetch-usage=false", "--sr-switch-interval=0"}, extra...)
+		err := serve(args)
+		if err == nil || !strings.Contains(err.Error(), "legacy Stack tenant cutoff requires") {
+			t.Fatalf("serve error = %v, want legacy cutoff to fail closed", err)
+		}
 	}
 }
 
@@ -312,12 +309,11 @@ func TestServeDoesNotMigrateLegacyCodexOAuthOnStartup(t *testing.T) {
 	}
 
 	err := serve([]string{
-		"--bedrock",
-		"--bedrock-region", "",
+		"--addr", "127.0.0.1:-1",
 		"--fetch-usage=false",
 		"--sr-switch-interval=0",
 	})
-	if err == nil || !strings.Contains(err.Error(), "no AWS regions configured") {
+	if err == nil || !strings.Contains(err.Error(), "invalid port") {
 		t.Fatalf("serve error = %v, want post-store validation failure", err)
 	}
 
@@ -374,100 +370,59 @@ func TestSystemdListenFDsRejectsInvalidEnv(t *testing.T) {
 	}
 }
 
-func TestTeamModeRejectsBedrockCredentialFallback(t *testing.T) {
+func TestServeUsesLegacyLocalConfiguration(t *testing.T) {
 	resetOpenAICompatibleProviders(t)
-	configPath := filepath.Join(t.TempDir(), "cloud.json")
-	if err := broker.SaveConfig(configPath, broker.Config{
-		BaseURL:          "https://cmux.com",
-		AccessToken:      "stack-access",
-		RefreshToken:     "stack-refresh",
-		TeamID:           "team-a",
-		CredentialSource: broker.CredentialSourceTeam,
-	}); err != nil {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("SUBROUTER_STATE_DIR", t.TempDir())
+	t.Setenv("SUBROUTER_PROXY_TOKEN", "local-fixture")
+	t.Setenv("SUBROUTER_PROXY_TOKEN_FILE", "")
+	path := filepath.Join(t.TempDir(), "cloud.json")
+	if err := os.WriteFile(path, []byte(`{"credentialSource":"local","localProxyToken":"local-fixture"}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	err := serve([]string{
-		"--cloud-config", configPath,
-		"--addr", "invalid:::",
-		"--bedrock",
-	})
-	if err == nil || !strings.Contains(err.Error(), "team credential storage") {
-		t.Fatal("team mode did not reject Bedrock credential fallback")
+	err := serve([]string{"--cloud-config", path, "--addr", "127.0.0.1:-1", "--fetch-usage=false"})
+	if err == nil || !strings.Contains(err.Error(), "invalid port") {
+		t.Fatalf("serve error = %v, want local configuration accepted through listener setup", err)
 	}
 }
 
-func TestTeamModeRejectsPersonalFableKeyFallback(t *testing.T) {
+func TestServeRejectsLegacyHostedConfiguration(t *testing.T) {
 	resetOpenAICompatibleProviders(t)
-	configPath := filepath.Join(t.TempDir(), "cloud.json")
-	if err := broker.SaveConfig(configPath, broker.Config{
-		BaseURL:          "https://cmux.com",
-		AccessToken:      "stack-access",
-		RefreshToken:     "stack-refresh",
-		TeamID:           "team-a",
-		CredentialSource: broker.CredentialSourceTeam,
-	}); err != nil {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("SUBROUTER_STATE_DIR", t.TempDir())
+	path := filepath.Join(t.TempDir(), "cloud.json")
+	body := []byte(`{"credentialSource":"team","teamId":"fixture","accessToken":"fixture","refreshToken":"fixture","hostedUrl":"https://router.example.test","tenantKey":"srt_0123456789abcdef0123456789abcdef","localProxyToken":"fixture"}`)
+	if err := os.WriteFile(path, body, 0600); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("SUBROUTER_CLAUDE_FABLE_API_KEY", "sk-ant-private")
-	err := serve([]string{
-		"--cloud-config", configPath,
-		"--addr", "invalid:::",
-	})
-	if err == nil || !strings.Contains(err.Error(), "team credential storage") {
-		t.Fatal("team mode did not reject personal Fable credential fallback")
+	err := serve([]string{"--cloud-config", path, "--addr", "127.0.0.1:-1", "--fetch-usage=false"})
+	if err == nil || !errors.Is(err, errRetiredTeamRouting) {
+		t.Fatalf("serve error = %v, want hosted config rejection", err)
 	}
 }
 
-// Docker team mode accepts a copied workstation config. In production that
-// config can still describe legacy storage and a loopback development API, so
-// the container must explicitly select team storage and the hosted API without
-// rewriting the read-only credential secret.
-func TestServeCloudOverridesUpgradeCopiedLegacyConfigForTeamContainer(t *testing.T) {
-	resetOpenAICompatibleProviders(t)
-	configPath := filepath.Join(t.TempDir(), "cloud.json")
-	if err := broker.SaveConfig(configPath, broker.Config{
-		BaseURL:          "http://127.0.0.1:3928",
-		AccessToken:      "stack-access",
-		RefreshToken:     "stack-refresh",
-		TeamID:           "team-a",
-		CredentialSource: broker.CredentialSourceLegacy,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	err := serve([]string{
-		"--cloud-config", configPath,
-		"--cloud-base-url", "https://cmux.com",
-		"--cloud-credential-source", "team",
-		"--addr", "invalid:::",
-		"--bedrock",
-	})
-	if err == nil || !strings.Contains(err.Error(), "team credential storage") {
-		t.Fatalf("serve error = %v, want team-mode validation after Docker overrides", err)
+func TestServeRejectsRetiredHostedFlags(t *testing.T) {
+	for _, name := range []string{"cloud-base-url", "cloud-credential-source"} {
+		t.Run(name, func(t *testing.T) {
+			err := serve([]string{"--" + name, "fixture", "--public-url", "http://router.example.test"})
+			if err == nil || !strings.Contains(err.Error(), "flag provided but not defined: -"+name) {
+				t.Fatalf("serve error = %v, want retired flag error", err)
+			}
+		})
 	}
 }
 
-func TestParseByteSize(t *testing.T) {
-	for _, tc := range []struct {
-		value string
-		want  int64
-	}{
-		{"0", 0},
-		{"512", 512},
-		{"1KiB", 1024},
-		{"1.5MiB", 1572864},
-		{"2G", 2147483648},
-		{"3GB", 3000000000},
-	} {
-		got, err := parseByteSize(tc.value)
-		if err != nil {
-			t.Fatalf("parseByteSize(%q): %v", tc.value, err)
-		}
-		if got != tc.want {
-			t.Fatalf("parseByteSize(%q) = %d, want %d", tc.value, got, tc.want)
-		}
+func TestServeRejectsRetiredLeaseRequirement(t *testing.T) {
+	t.Setenv("SUBROUTER_REQUIRE_SESSION_LEASES", "")
+	err := serve([]string{"--require-session-leases", "--addr", "invalid"})
+	if err == nil || !strings.Contains(err.Error(), "session leases have been retired") {
+		t.Fatalf("serve --require-session-leases error = %v", err)
 	}
-	if _, err := parseByteSize("-1"); err == nil {
-		t.Fatal("negative byte size should fail")
+
+	t.Setenv("SUBROUTER_REQUIRE_SESSION_LEASES", "1")
+	err = serve([]string{"--addr", "invalid"})
+	if err == nil || !strings.Contains(err.Error(), "session leases have been retired") {
+		t.Fatalf("serve with required leases error = %v", err)
 	}
 }
 
@@ -523,35 +478,17 @@ func TestDirectSRCommandNames(t *testing.T) {
 		"agy",
 		"antigravity",
 		"attach-project",
-		"az",
-		"azure",
 		"breadcrumbs",
 		"claude",
-		"claude-aws",
-		"claude-direct",
-		"cleanup",
-		"cost",
 		"daemon",
 		"doctor",
-		"g",
-		"gemini",
-		"gui",
-		"gui-switch",
-		"gui-use",
-		"host",
-		"hosts",
 		"import",
 		"kimi",
 		"list",
 		"list-admin-keys",
-		"login",
-		"logout",
 		"ls",
-		"oai",
-		"openai",
 		"pick",
 		"qwen",
-		"recover",
 		"remote",
 		"remotes",
 		"remove",
@@ -561,17 +498,12 @@ func TestDirectSRCommandNames(t *testing.T) {
 		"server",
 		"servers",
 		"sessions",
-		"setup",
-		"spend",
 		"status",
 		"storage",
-		"switch",
 		"tenant",
 		"tenants",
-		"team",
 		"trace",
 		"usage",
-		"use",
 		"key-credit",
 		"key-credits",
 		"whoami",
@@ -591,7 +523,7 @@ func TestDirectSRCommandNames(t *testing.T) {
 			t.Fatalf("%s should be a direct sr command", command)
 		}
 	}
-	for _, command := range []string{"serve", "codex", "install-daemon", "install-systemd"} {
+	for _, command := range []string{"serve", "codex", "install-daemon"} {
 		if isDirectSRCommand(command) {
 			t.Fatalf("%s should stay a subrouter command", command)
 		}
@@ -618,79 +550,39 @@ func TestAntigravityNamespaceDispatchesThroughExecutableEntrypoints(t *testing.T
 	}
 }
 
-func TestAntigravityHelpDescribesRoutedAndDirectBoundaries(t *testing.T) {
+func TestAntigravityHelpDocumentsEnrollment(t *testing.T) {
 	for name, text := range map[string]string{
 		"sr help":         srHelp,
 		"subrouter help":  usageText("subrouter"),
 		"management help": antigravityManagementHelp,
-		"routing notice":  antigravityProxyHelp,
 	} {
-		if name != "sr help" && name != "subrouter help" && !strings.Contains(strings.ToLower(text), "pooled") {
-			t.Fatalf("%s does not explain pooled AGY routing", name)
+		if !strings.Contains(text, "agy add <label>") || strings.Contains(text, "Launch AGY") {
+			t.Fatalf("%s does not describe AGY enrollment only", name)
 		}
-	}
-}
-
-func TestSRAccountsAliasUsesTheSelectedTeamVault(t *testing.T) {
-	var requests atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(
-		func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path != "/api/subrouter/accounts" {
-				http.NotFound(w, r)
-				return
-			}
-			requests.Add(1)
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"teamId":"team-a","accounts":[]}`))
-		},
-	))
-	defer server.Close()
-
-	t.Setenv("SUBROUTER_STATE_DIR", t.TempDir())
-	// sr initializes the local Codex store before dispatching the hosted alias.
-	// Keep its legacy migration away from the developer's real HOME.
-	t.Setenv("HOME", t.TempDir())
-	configPath := filepath.Join(t.TempDir(), "cloud.json")
-	t.Setenv("SUBROUTER_CLOUD_CONFIG", configPath)
-	if err := broker.SaveConfig(configPath, broker.Config{
-		BaseURL:          server.URL,
-		AccessToken:      "stack-access",
-		RefreshToken:     "stack-refresh",
-		TeamID:           "team-a",
-		TeamName:         "Team A",
-		CredentialSource: broker.CredentialSourceTeam,
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := runForProgram("sr", []string{"accounts"}); err != nil {
-		t.Fatal(err)
-	}
-	if requests.Load() != 1 {
-		t.Fatalf("team account requests = %d, want 1", requests.Load())
 	}
 }
 
 func TestUsageShowsAccountCommandsAtTopLevel(t *testing.T) {
 	got := usageText("sr")
 	for _, want := range []string{
-		"sr login",
-		"sr team",
+		"sr server login",
 		"sr account",
 		"sr add",
 		"sr add-key",
-		"sr switch [email]",
-		"sr g [email]",
-		"sr gui [email]",
+		"sr doctor",
 		"sr pick",
 		"sr server",
 		"sr add-admin-key",
 		"sr claude",
 		"sr serve",
-		"sr install-systemd",
 	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("usage missing %q:\n%s", want, got)
+		}
+	}
+	for _, retired := range []string{"sr switch [email]", "sr gui [email]", "sr setup", "sr cleanup", "sr daemon start"} {
+		if strings.Contains(got, retired) {
+			t.Errorf("usage still lists %q", retired)
 		}
 	}
 	if strings.Contains(got, "sr cx [cx args...]") {

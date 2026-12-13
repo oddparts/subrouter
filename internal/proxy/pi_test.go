@@ -205,6 +205,18 @@ func TestPiErrors(t *testing.T) {
 	}
 }
 
+func TestV2RetiredLeaseKeepsAuthenticationErrorShape(t *testing.T) {
+	h := (Server{}).Handler()
+	r := httptest.NewRequest(http.MethodPost, "/api/v2/c/openai/responses", strings.NewReader(`{"model":"gpt-test","input":[]}`))
+	r.Header.Set("X-Subrouter-Lease", "retired")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusUnauthorized || w.Header().Get("X-Subrouter-Request-ID") == "" ||
+		w.Header().Get("Cache-Control") != "private, no-store" || !strings.Contains(w.Body.String(), `"type":"authentication_error"`) {
+		t.Fatalf("status=%d headers=%v body=%s", w.Code, w.Header(), w.Body.String())
+	}
+}
+
 func TestV2RejectsUnknownPathsAndRoutingOverrides(t *testing.T) {
 	var calls atomic.Int32
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1) }))

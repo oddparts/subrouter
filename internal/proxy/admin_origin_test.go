@@ -122,15 +122,6 @@ func TestAdminTokenRequestRejectsCrossSiteOrigin(t *testing.T) {
 	}
 }
 
-func TestLoopbackSessionLeaseAdminRejectsCrossSiteOrigin(t *testing.T) {
-	handler := newAdminOriginTestServer(t).Handler()
-	resp := httptest.NewRecorder()
-	handler.ServeHTTP(resp, loopbackAdminRequest(http.MethodPost, "/internal/v1/session-leases", "127.0.0.1:31415", map[string]string{"Origin": "https://evil.example"}))
-	if resp.Code != http.StatusForbidden {
-		t.Fatalf("session lease status = %d, want 403; body = %s", resp.Code, resp.Body.String())
-	}
-}
-
 func TestLoopbackModelProxyUnaffectedByAdminBrowserChecks(t *testing.T) {
 	handler := newAdminOriginTestServer(t).Handler()
 	resp := httptest.NewRecorder()

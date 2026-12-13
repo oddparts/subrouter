@@ -3,10 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"net"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -342,28 +340,6 @@ func TestTenantTransportNilTailscaleLoaderFailsClosed(t *testing.T) {
 	}
 }
 
-func TestWriteClaudeProxyEnvTenantKeySetsAuthToken(t *testing.T) {
-	dir := t.TempDir()
-	if err := writeClaudeProxyEnv(dir, "https://host.example/t/"+testTenantKey, testTenantKey); err != nil {
-		t.Fatal(err)
-	}
-	body, err := os.ReadFile(filepath.Join(dir, "settings.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var settings map[string]any
-	if err := json.Unmarshal(body, &settings); err != nil {
-		t.Fatal(err)
-	}
-	env := settings["env"].(map[string]any)
-	if env["ANTHROPIC_BASE_URL"] != "https://host.example/t/"+testTenantKey {
-		t.Fatalf("base url = %v", env["ANTHROPIC_BASE_URL"])
-	}
-	if env["ANTHROPIC_AUTH_TOKEN"] != testTenantKey {
-		t.Fatalf("auth token = %v", env["ANTHROPIC_AUTH_TOKEN"])
-	}
-}
-
 func TestSRTenantLocalCreateListRevoke(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
@@ -401,29 +377,5 @@ func TestSRTenantLocalCreateListRevoke(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "Revoked 1 key(s)") {
 		t.Fatalf("revoke output = %q", out.String())
-	}
-}
-
-func TestWriteClaudeProxyEnvClearsStaleTenantKey(t *testing.T) {
-	dir := t.TempDir()
-	// Profile previously pointed at a tenant-scoped server.
-	if err := writeClaudeProxyEnv(dir, "https://host.example/t/"+testTenantKey, testTenantKey); err != nil {
-		t.Fatal(err)
-	}
-	// Switching back to a non-tenant server must not keep sending the old key.
-	if err := writeClaudeProxyEnv(dir, "http://host:31415", ""); err != nil {
-		t.Fatal(err)
-	}
-	body, err := os.ReadFile(filepath.Join(dir, "settings.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var settings map[string]any
-	if err := json.Unmarshal(body, &settings); err != nil {
-		t.Fatal(err)
-	}
-	env := settings["env"].(map[string]any)
-	if env["ANTHROPIC_AUTH_TOKEN"] != "subrouter" {
-		t.Fatalf("stale tenant key kept: %v", env["ANTHROPIC_AUTH_TOKEN"])
 	}
 }

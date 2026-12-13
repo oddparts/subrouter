@@ -358,13 +358,11 @@ func (r *AccountRef) withResetAdvice(statuses []AccountUsageStatus) []AccountUsa
 // sweeps, a cheap in-process check every resetCreditBlockedCheckInterval runs
 // an early sweep when the Codex pool looks blocked with demand, so a blocked
 // team waits minutes, not up to an hour. Only the server holds the OAuth
-// tokens that can redeem, so this runs here rather than in sr. It stays off
-// in team mode for the same reason the usage refresher does: refreshing
-// local OAuth tokens there rotates tokens the vault owns. paused (may be nil)
+// tokens that can redeem, so this runs here rather than in sr. paused (may be nil)
 // is checked before each evaluation; while it reports true the spender does
 // nothing, e.g. while tenant routing is active.
 func (s Server) RunResetCreditSpender(ctx context.Context, mode ResetCreditAutospend, interval time.Duration, paused func() bool) {
-	if mode == ResetCreditAutospendOff || interval <= 0 || s.AccountRef == nil || normalizedCredentialBroker(s.CredentialBroker) != nil {
+	if mode == ResetCreditAutospendOff || interval <= 0 || s.AccountRef == nil {
 		return
 	}
 	logger := s.Logger

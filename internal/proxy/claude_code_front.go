@@ -62,9 +62,6 @@ func (s Server) serveClaudeCode(w http.ResponseWriter, r *http.Request) bool {
 	if r.Method == http.MethodGet && path == "/v1/models" && r.URL.Query().Get("after_id") == "" && r.URL.Query().Get("before_id") == "" {
 		s.claudeCode = s.claudeCodeScope(r)
 		routes := s.claudeCodeRoutes(r.Context())
-		if logical := s.claudeCodeLogical(r); logical != nil && logical.lease != nil {
-			routes = slices.DeleteFunc(routes, func(route claudeCodeRoute) bool { return route.Name != "codex" })
-		}
 		s.serveClaudeCodeModels(w, r, routes)
 		return true
 	}
@@ -102,12 +99,6 @@ func (s Server) serveClaudeCode(w http.ResponseWriter, r *http.Request) bool {
 			req["model"], model = main, main
 		}
 	}
-	// A known classifier's model is a client placeholder. Validate the actual
-	// selected backend after resolving session intent, before changing state.
-	if err := s.validateClaudeCodeLease(r, raw, model, classifier); err != nil {
-		writeCCError(w, http.StatusForbidden, "permission_error", err.Error())
-		return true
-	}
 	route, id, alias := parseClaudeCodeModel(model)
 	var requestedRoute claudeCodeRoute
 	if route != "claude" {
@@ -117,10 +108,6 @@ func (s Server) serveClaudeCode(w http.ResponseWriter, r *http.Request) bool {
 			return true
 		}
 		requestedRoute = current
-		if _, err := s.claudeCodeLeaseRoute(r, current); err != nil {
-			writeCCError(w, http.StatusForbidden, "permission_error", err.Error())
-			return true
-		}
 	}
 	if s.ClaudeCodeClassifyWithSessionModel && !classifier && path == "/v1/messages" && sessionID != "" && agentID == "" {
 		s.claudeCode.setMain(sessionID, alias)
@@ -169,16 +156,14 @@ func (s Server) serveClaudeCode(w http.ResponseWriter, r *http.Request) bool {
 	}
 	var candidates []ccCandidate
 	aliases := []string{alias}
-	if recoveryMaySwitchRoute(r) && s.CredentialBroker == nil {
+	if recoveryMaySwitchRoute(r) {
 		aliases = s.claudeCode.failover(alias)
 	}
 	for _, candidate := range aliases {
 		routeName, candidateID, candidateAlias := parseClaudeCodeModel(candidate)
 		if target, ok := s.claudeCodeRoute(r.Context(), routeName); ok &&
 			target.AccountProvider == requestedRoute.AccountProvider && target.AuthMode == requestedRoute.AuthMode {
-			if bound, err := s.claudeCodeLeaseRoute(r, target); err == nil {
-				candidates = append(candidates, ccCandidate{bound, candidateID, candidateAlias})
-			}
+			candidates = append(candidates, ccCandidate{target, candidateID, candidateAlias})
 		}
 	}
 	served := false
@@ -348,7 +333,7 @@ func (s Server) serveClaudeCodeModel(w http.ResponseWriter, r *http.Request, req
 		if s.Logger != nil {
 			s.Logger.Warn("claude code upstream refused the request", "route", route.Name, "model", alias, "status", resp.status)
 		}
-		if !last && recoveryMaySwitchRoute(r) && s.CredentialBroker == nil && recoveryBudgetAvailable(r.Context()) {
+		if !last && recoveryMaySwitchRoute(r) && recoveryBudgetAvailable(r.Context()) {
 			if decision, observed := recoveryOutcome(r.Context()); observed && decision.allowsAlternate() {
 				return false
 			}
@@ -448,7 +433,7 @@ func claudeCodeInnerHeader(r *http.Request, route claudeCodeRoute) http.Header {
 	} else if key := r.Header.Get("X-Api-Key"); key != "" {
 		header.Set("Authorization", "Bearer "+key)
 	}
-	for _, key := range []string{AgentRetryPolicyHeader, "X-Subrouter-No-Retry", "X-Subrouter-Lease", "X-Subrouter-Preferred-Account-ID"} {
+	for _, key := range []string{AgentRetryPolicyHeader, "X-Subrouter-No-Retry", "X-Subrouter-Preferred-Account-ID"} {
 		if v := r.Header.Get(key); v != "" {
 			header.Set(key, v)
 		}

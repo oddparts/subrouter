@@ -6,9 +6,7 @@ import (
 	"os"
 )
 
-// ReleaseState is the subset of the deploy scripts' release-state.json that
-// /_subrouter/health reports. The file also carries the bake baseline, which
-// is the guard's business and stays out of the health payload.
+// ReleaseState is the supervisor rollout status reported by health.
 type ReleaseState struct {
 	Version         string `json:"version,omitempty"`
 	PreviousVersion string `json:"previous_version,omitempty"`

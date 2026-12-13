@@ -16,15 +16,8 @@ func claudeFableModel(model string) bool {
 	return strings.Contains(strings.ToLower(model), "fable")
 }
 
-// claudeFableEnabled reports whether a Fable fallback route is configured (the
-// Bedrock gateway or a dedicated Anthropic API key). Fable routing order is
-// subscription pool first, then Bedrock, then the API key; this only gates the
-// fallback stages, never the pool.
 func (s Server) claudeFableEnabled() bool {
-	if s.ClaudeFableAPIKey != "" {
-		return true
-	}
-	return s.Bedrock != nil && s.Bedrock.configured()
+	return s.ClaudeFableAPIKey != ""
 }
 
 // claudeFableRequest reports whether this is a Claude Messages call for a Fable
@@ -36,62 +29,7 @@ func (s Server) claudeFableRequest(r *http.Request) bool {
 	return claudeFableModel(session.ExtractModel(r, s.MaxBodyBytes))
 }
 
-// serveClaudeFableBedrockPrimary serves a Fable request from AWS Bedrock before
-// the subscription pool is consulted (FableBedrockPrimary mode). It streams the
-// response only on a 2xx from Bedrock; on any non-2xx status or a Bedrock error
-// it restores the request body and returns false so the caller continues to the
-// normal pool path (which keeps its own Bedrock/API-key fallback). This makes
-// Bedrock the primary Fable route without ever hard-failing when Bedrock is
-// throttled or unreachable.
-func (s Server) serveClaudeFableBedrockPrimary(w http.ResponseWriter, r *http.Request) bool {
-	body, err := io.ReadAll(io.LimitReader(r.Body, replayablePostMaxBodyBytes))
-	if err != nil {
-		return false
-	}
-	restore := func() {
-		r.Body = io.NopCloser(bytes.NewReader(body))
-		r.ContentLength = int64(len(body))
-		r.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
-	}
-	resp, err := s.claudeFableBedrockResponse(r.Context(), body)
-	if err != nil {
-		if s.Logger != nil && r.Context().Err() == nil {
-			s.Logger.Warn("fable bedrock-primary request failed, falling through to pool", "error", err)
-		}
-		restore()
-		return false
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		if s.Logger != nil {
-			s.Logger.Warn("fable bedrock-primary non-2xx, falling through to pool", "status", resp.StatusCode)
-		}
-		_ = resp.Body.Close()
-		restore()
-		return false
-	}
-	if s.Logger != nil {
-		s.Logger.Info("serving claude fable via bedrock-primary", "status", resp.StatusCode)
-	}
-	defer resp.Body.Close()
-	for key, values := range resp.Header {
-		if isHopByHopHeader(key) {
-			continue
-		}
-		for _, value := range values {
-			w.Header().Add(key, value)
-		}
-	}
-	markUpstreamResponse(r.Context(), true)
-	w.WriteHeader(resp.StatusCode)
-	flushingCopy(w, resp.Body, nil)
-	return true
-}
-
-// serveClaudeFableFallback serves a Fable request straight off the fallback
-// chain (Bedrock, then the dedicated API key). Used when the subscription pool
-// cannot even start: no usable Claude OAuth account or selection failed. It
-// restores the request body and returns false when no fallback produced a
-// response, so the caller can surface its own error.
+// Restore the request body on fallback failure so the caller can continue.
 func (s Server) serveClaudeFableFallback(w http.ResponseWriter, r *http.Request) bool {
 	body, err := io.ReadAll(io.LimitReader(r.Body, replayablePostMaxBodyBytes))
 	if err != nil {
@@ -105,9 +43,6 @@ func (s Server) serveClaudeFableFallback(w http.ResponseWriter, r *http.Request)
 		return false
 	}
 	if s.Logger != nil {
-		// Same signal the transport-level give-up logs emit; without it a
-		// handler-level fallback (no usable OAuth account at selection) is
-		// invisible and Bedrock activity cannot be attributed to the chain.
 		s.Logger.Warn("serving claude fable via fallback chain", "reason", "no_usable_account", "fallback_status", resp.StatusCode)
 	}
 	defer resp.Body.Close()
@@ -121,58 +56,50 @@ func (s Server) serveClaudeFableFallback(w http.ResponseWriter, r *http.Request)
 	}
 	markUpstreamResponse(r.Context(), true)
 	w.WriteHeader(resp.StatusCode)
-	flushingCopy(w, resp.Body, nil)
+	flushingCopy(w, resp.Body)
 	return true
 }
 
-// claudeFableFallbackResponse runs the Fable fallback chain for a request the
-// subscription pool could not serve: AWS Bedrock first, then the dedicated
-// Anthropic API key when Bedrock is throttled, overloaded, or unreachable. The
-// returned response is native Anthropic shape (JSON or SSE). ok is false when
-// no fallback is configured or every configured stage failed without producing
-// an HTTP response, so the caller keeps whatever it was about to return.
 func (s Server) claudeFableFallbackResponse(r *http.Request, body []byte) (*http.Response, bool) {
-	if s.Bedrock != nil && s.Bedrock.configured() {
-		resp, err := s.claudeFableBedrockResponse(r.Context(), body)
-		if err == nil {
-			if !claudeFableBedrockUnusable(resp.StatusCode) || s.ClaudeFableAPIKey == "" || !recoveryBudgetAvailable(r.Context()) {
-				return resp, true
-			}
-			if s.Logger != nil {
-				s.Logger.Warn("claude-fable bedrock unusable, falling back to api key", "status", resp.StatusCode)
-			}
-			_ = resp.Body.Close()
-		} else {
-			if r.Context().Err() != nil {
-				return nil, false
-			}
-			if s.Logger != nil {
-				s.Logger.Error("claude-fable bedrock request failed", "error", err)
-			}
-		}
+	if !s.claudeFableEnabled() {
+		return nil, false
 	}
-	if s.ClaudeFableAPIKey != "" {
-		resp, err := s.claudeFableAPIKeyResponse(r, body)
-		if err != nil {
-			if s.Logger != nil && r.Context().Err() == nil {
-				s.Logger.Error("claude-fable api-key request failed", "error", err)
-			}
-			return nil, false
+	resp, err := s.claudeFableAPIKeyResponse(r, body)
+	if err != nil {
+		if s.Logger != nil && r.Context().Err() == nil {
+			s.Logger.Error("claude-fable api-key request failed", "error", err)
 		}
-		return resp, true
+		return nil, false
 	}
-	return nil, false
+	return resp, true
 }
 
-// claudeFableBedrockUnusable reports whether a Bedrock response should push the
-// request to the next fallback stage. Any non-2xx counts: 429 is consumed TPM
-// quota, 5xx (e.g. 503 "Bedrock is unable to process your request") is a
-// Bedrock-side failure, and 4xx covers auth/validation/model-access errors the
-// Anthropic API may still accept. Credential-source rotation already happened
-// before this status surfaced, and the API key is the chain's last stage, so a
-// request that fails everywhere surfaces the API key's own error.
-func claudeFableBedrockUnusable(status int) bool {
-	return status < 200 || status >= 300
+func flushingCopy(w http.ResponseWriter, src io.Reader) {
+	flusher, _ := w.(http.Flusher)
+	buf := make([]byte, 32*1024)
+	for {
+		n, readErr := src.Read(buf)
+		if n > 0 {
+			if _, writeErr := w.Write(buf[:n]); writeErr != nil {
+				return
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+		if readErr != nil {
+			return
+		}
+	}
+}
+
+func isHopByHopHeader(key string) bool {
+	switch strings.ToLower(key) {
+	case "connection", "proxy-connection", "keep-alive", "transfer-encoding",
+		"te", "trailer", "upgrade", "proxy-authenticate", "proxy-authorization":
+		return true
+	}
+	return false
 }
 
 // claudeFableAPIKeyResponse forwards a Fable request to Anthropic using the

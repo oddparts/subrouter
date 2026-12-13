@@ -9,7 +9,7 @@ work_dir="$(mktemp -d "${TMPDIR:-/tmp}/subrouter-docker-smoke.XXXXXX")"
 mock_pid=""
 container=""
 volumes=()
-compose_profile=""
+compose_started=false
 compose_project="subrouter-smoke-compose-${run_id}"
 compose_secret_dir="${work_dir}/compose-secrets"
 compose_state_dir="${work_dir}/compose-state"
@@ -20,20 +20,18 @@ state_probe_file=""
 state_probe_dir_created=false
 
 run_compose() {
-  local profile="$1"
-  shift
   COMPOSE_PROJECT_NAME="${compose_project}" \
     SUBROUTER_DOCKER_IMAGE="${image}" \
     SUBROUTER_DOCKER_SECRET_DIR="${compose_secret_dir}" \
     SUBROUTER_DOCKER_STATE_DIR="${compose_state_dir}" \
     SUBROUTER_PORT="${compose_port}" \
-    "${repo_root}/deploy/docker/compose.sh" "${profile}" "$@"
+    "${repo_root}/deploy/docker/compose.sh" local "$@"
 }
 
 cleanup() {
   set +e
-  if [[ -n "${compose_profile}" ]]; then
-    run_compose "${compose_profile}" down -v >/dev/null 2>&1
+  if [[ "${compose_started}" == true ]]; then
+    run_compose down -v >/dev/null 2>&1
   fi
   [[ -z "${container}" ]] || docker rm -fv "${container}" >/dev/null 2>&1
   for volume in "${volumes[@]:-}"; do
@@ -51,7 +49,7 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-for command in docker curl jq python3; do
+for command in docker curl python3; do
   command -v "${command}" >/dev/null 2>&1 || {
     echo "docker-smoke: required command not found: ${command}" >&2
     exit 1
@@ -86,22 +84,6 @@ printf '%s\n' docker-proxy-token >"${work_dir}/proxy-token"
 printf '%s\n' docker-admin-token >"${work_dir}/admin-token"
 printf '%s\n' docker-import-token >"${work_dir}/account-import-token"
 chmod 0444 "${work_dir}"/*-token
-
-jq -n \
-  --arg hosted_url "http://127.0.0.1:${mock_port}" \
-  '{
-    version: 1,
-    baseUrl: "https://cmux.com",
-    accessToken: "docker-stack-access",
-    refreshToken: "docker-stack-refresh",
-    localProxyToken: "docker-proxy-token",
-    teamId: "docker-smoke-team",
-    teamName: "Docker Smoke",
-    credentialSource: "team",
-    hostedUrl: $hosted_url,
-    tenantKey: "srt_0123456789abcdef0123456789abcdef"
-  }' >"${work_dir}/team-cloud.json"
-chmod 0444 "${work_dir}/team-cloud.json"
 
 # A generated state canary must never enter an intermediate build layer or a
 # remote/shared Docker build cache.
@@ -139,26 +121,9 @@ docker build --pull -t "${image}" "${repo_root}"
 SUBROUTER_DOCKER_SECRET_DIR="${compose_secret_dir}" \
   SUBROUTER_DOCKER_STATE_DIR="${compose_state_dir}" \
   "${repo_root}/deploy/docker/init-secrets.sh" >/dev/null
-compose_proxy_token="$(<"${compose_secret_dir}/proxy-token")"
-jq -n \
-  --arg hosted_url "http://127.0.0.1:${mock_port}" \
-  --arg proxy_token "${compose_proxy_token}" \
-  '{
-    version: 1,
-    baseUrl: "https://cmux.com",
-    accessToken: "docker-stack-access",
-    refreshToken: "docker-stack-refresh",
-    localProxyToken: $proxy_token,
-    teamId: "docker-smoke-team",
-    teamName: "Docker Smoke",
-    credentialSource: "team",
-    hostedUrl: $hosted_url,
-    tenantKey: "srt_0123456789abcdef0123456789abcdef"
-  }' >"${compose_secret_dir}/team-cloud.json"
-chmod 0600 "${compose_secret_dir}/team-cloud.json"
 compose_port="$(free_port)"
-compose_profile="local"
-run_compose local up --no-build -d >/dev/null
+compose_started=true
+run_compose up --no-build -d >/dev/null
 compose_ready=false
 for _ in $(seq 1 100); do
   if curl -fsS --max-time 1 "http://127.0.0.1:${compose_port}/_subrouter/health" >/dev/null 2>&1; then
@@ -168,10 +133,10 @@ for _ in $(seq 1 100); do
   sleep 0.1
 done
 if [[ "${compose_ready}" != true ]]; then
-  run_compose local logs --no-color >&2
+  run_compose logs --no-color >&2
   exit 1
 fi
-compose_container="$(run_compose local ps -q subrouter-local)"
+compose_container="$(run_compose ps -q subrouter-local)"
 [[ "$(docker inspect -f '{{.Config.User}}' "${compose_container}")" == "$(id -u):$(id -g)" ]] || {
   echo "docker-smoke: Compose runtime user does not match the secret owner" >&2
   exit 1
@@ -179,32 +144,14 @@ compose_container="$(run_compose local ps -q subrouter-local)"
 compose_admin_token="$(<"${compose_secret_dir}/admin-token")"
 curl -fsS --max-time 1 -H "Authorization: Bearer ${compose_admin_token}" \
   "http://127.0.0.1:${compose_port}/_subrouter/accounts" >/dev/null
-run_compose local down -v >/dev/null
-compose_profile=""
-
-compose_port="$(free_port)"
-compose_profile="team"
-run_compose team up --no-build -d >/dev/null
-compose_ready=false
-for _ in $(seq 1 100); do
-  if curl -fsS --max-time 1 "http://127.0.0.1:${compose_port}/_subrouter/health" >/dev/null 2>&1; then
-    compose_ready=true
-    break
-  fi
-  sleep 0.1
-done
-if [[ "${compose_ready}" != true ]]; then
-  run_compose team logs --no-color >&2
-  exit 1
-fi
 [[ "$(curl -sS -o /dev/null -w '%{http_code}' --max-time 1 \
   -H 'Content-Type: application/json' --data '{"model":"gpt-5.4","input":"auth probe"}' \
   "http://127.0.0.1:${compose_port}/v1/responses")" == "401" ]] || {
-  echo "docker-smoke: team Compose proxy did not load its config-backed proxy secret" >&2
+  echo "docker-smoke: expected HTTP 401 for unauthenticated inference through Compose" >&2
   exit 1
 }
-run_compose team down -v >/dev/null
-compose_profile=""
+run_compose down -v >/dev/null
+compose_started=false
 
 # A bare image must fail closed without its control secrets.
 standalone_name="subrouter-smoke-standalone-${run_id}"
@@ -326,34 +273,3 @@ docker rm -f "${container}" >/dev/null
 container=""
 docker volume rm "${local_volume}" >/dev/null
 volumes=()
-
-team_name="subrouter-smoke-team-${run_id}"
-team_volume="subrouter-smoke-team-${run_id}"
-team_port="$(free_port)"
-standalone_team_proxy_token="$(jq -r '.localProxyToken' "${work_dir}/team-cloud.json")"
-container="${team_name}"
-volumes+=("${team_volume}")
-docker volume create "${team_volume}" >/dev/null
-docker run -d \
-  --name "${team_name}" --network host --init --read-only --user 65532:65532 \
-  --cap-drop ALL --security-opt no-new-privileges:true --pids-limit 256 \
-  --memory 256m --memory-swap 256m --cpus 2 \
-  --tmpfs /tmp:rw,noexec,nosuid,size=16m,mode=1777 \
-  --mount "type=volume,src=${team_volume},dst=/var/lib/subrouter" \
-  --mount "type=bind,src=${work_dir}/team-cloud.json,dst=/run/secrets/team_cloud_config,readonly" \
-  --mount "type=bind,src=${work_dir}/admin-token,dst=/run/secrets/admin_token,readonly" \
-  --mount "type=bind,src=${work_dir}/account-import-token,dst=/run/secrets/account_import_token,readonly" \
-  -e HOME=/var/lib/subrouter -e SUBROUTER_STATE_DIR=/var/lib/subrouter \
-  -e GOMEMLIMIT=192MiB -e GOMAXPROCS=2 \
-  -e SUBROUTER_PROXY_TOKEN_FILE= \
-  -e SUBROUTER_CLOUD_CONFIG=/run/secrets/team_cloud_config \
-  -e SUBROUTER_ADMIN_TOKEN_FILE=/run/secrets/admin_token \
-  -e SUBROUTER_ACCOUNT_IMPORT_TOKEN_FILE=/run/secrets/account_import_token \
-  "${image}" serve --addr "127.0.0.1:${team_port}" \
-    --sessions /var/lib/subrouter/sessions.json \
-    --cloud-credential-source team \
-    --api-upstream "http://127.0.0.1:${mock_port}" \
-    --fetch-usage=false --sr-switch-interval=0 >/dev/null
-wait_for_proxy "${team_port}"
-run_load "${team_port}" "${standalone_team_proxy_token}"
-assert_container_healthy team

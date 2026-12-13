@@ -97,9 +97,7 @@ type CodexOverloadFailoverConfig struct {
 const (
 	codexOverloadDefaultMaxAccounts = 3
 	codexOverloadDefaultMarkTTL     = 5 * time.Minute
-	// codexOverloadMaxWebSocketReroutes bounds 1012 reconnect storms for one
-	// session; past it the websocket path falls through to the egress and
-	// Azure diverts.
+	// Bound 1012 reconnect storms to keep one session from hammering the pool.
 	codexOverloadMaxWebSocketReroutes = 3
 	// codexOverloadMaxPersistWebSocketReroutes is the same bound for a
 	// session that asked to persist through capacity failures.
@@ -190,7 +188,7 @@ func codexOverloadFailure(response *http.Response) (bool, string, *http.Response
 	if response == nil {
 		return false, "", response
 	}
-	if codexEgressPoolFailed(response.StatusCode) {
+	if response.StatusCode == http.StatusRequestTimeout || response.StatusCode >= 500 && response.StatusCode < 600 {
 		if !codexEventStream(response) {
 			// The status decides; the peek only keeps the body's retry
 			// hints (retry_after_ms, resets_in_seconds) for the mark TTL.
@@ -199,7 +197,7 @@ func codexOverloadFailure(response *http.Response) (bool, string, *http.Response
 		return true, fmt.Sprintf("pool_status_%d", response.StatusCode), response
 	}
 	if codexSuccessStatus(response.StatusCode) && codexEventStream(response) {
-		class, replaced := azureCodexStreamFailure(response)
+		class, replaced := codexStreamFailure(response)
 		if class == codexFailureServer {
 			return true, "pool_stream_failed", replaced
 		}
@@ -282,10 +280,7 @@ func codexCapacityBody(response *http.Response) (bool, *http.Response) {
 
 const codexRetryableCapacityBody = `{"error":{"code":"subrouter_capacity_retry","message":"model capacity is temporarily unavailable; retry the request"}}`
 
-// codexRetryableCapacityResponse replaces a final explicit capacity response
-// with a generic 503. Codex does not retry server_is_overloaded, but it does
-// retry an otherwise equivalent 5xx response, so this keeps the same turn
-// alive after every Subrouter retry and fallback has been exhausted.
+// Codex retries a generic 503 after Subrouter gives up on an explicit capacity error.
 func codexRetryableCapacityResponse(response *http.Response) (*http.Response, bool) {
 	if response == nil || response.Body == nil || response.Body == http.NoBody {
 		return response, false
@@ -428,10 +423,7 @@ func codexSleepContext(ctx context.Context, d time.Duration) bool {
 	}
 }
 
-// codexOverloadFailoverTransport replays a capacity-failed Codex request: on
-// the same account by default, and on the next best account when the
-// failover is enabled. It sits above the pool retry stack and below the
-// regional egress and Azure fallbacks, which only run once it gives up.
+// Wait on the same account to preserve its prompt cache, or switch when the operator enables failover.
 type codexOverloadFailoverTransport struct {
 	base      http.RoundTripper
 	server    *Server
@@ -477,11 +469,6 @@ func (t codexOverloadFailoverTransport) RoundTrip(req *http.Request) (*http.Resp
 	a := t.attempt
 	config := t.server.CodexOverloadFailover
 	started := a.capacityRetryStart(t.clock())
-	persistAfterFallback := codexCapacityPersistAfterFallback(req.Context())
-	initialPolicy := t.policy
-	if t.server.codexFallbackConfigured() && !persistAfterFallback {
-		initialPolicy.persist = false
-	}
 	// failover is whether this request may switch accounts: the opt-in.
 	// A conversation's own capacity failure switches it whatever its size:
 	// a switch re-bills the cache, but minutes of retries on an account that
@@ -493,12 +480,9 @@ func (t codexOverloadFailoverTransport) RoundTrip(req *http.Request) (*http.Resp
 	pickCtx := withCodexServiceTier(ctx, t.serviceTier)
 	deadline := started.Add(t.server.codexDefaultRetryBudget(t.poolModel, t.serviceTier))
 	// The same-account ladder (failover off) has its own policy and budget.
-	stayPolicy, explicitStay := config.stayPolicy(initialPolicy)
+	stayPolicy := config.stayPolicy(t.policy)
 	stayInterval := stayPolicy.intervalOr(codexCapacityDefaultStayInterval)
-	stayBudget, stayUnbounded := t.server.codexStayBudget(stayPolicy, explicitStay)
-	if persistAfterFallback {
-		stayBudget, stayUnbounded = config.postFallbackRetryBudget(t.policy, stayPolicy)
-	}
+	stayBudget, stayUnbounded := t.server.codexStayBudget(stayPolicy)
 	stayDeadline := started.Add(stayBudget)
 	var stayLog overloadRetryLog
 	// releaseHeld ends this request's count in the held-in-overload gauge;
@@ -525,7 +509,6 @@ func (t codexOverloadFailoverTransport) RoundTrip(req *http.Request) (*http.Resp
 	stayRetries := 0
 	persisting := false
 	persistDeadline := started.Add(t.policy.persistBudget)
-	persistUnbounded := false
 	releasePersist := func() {}
 	defer func() { releasePersist() }()
 	for attempt := 1; ; attempt++ {
@@ -543,7 +526,7 @@ func (t codexOverloadFailoverTransport) RoundTrip(req *http.Request) (*http.Resp
 		if !failed {
 			if codexSuccessStatus(response.StatusCode) {
 				t.server.clearAccountCapacity(accountID, t.poolModel)
-				t.server.noteCodexCapacitySuccess(accountID, azureCodexSessionKeyFor(t.agent, t.session))
+				t.server.noteCodexCapacitySuccess(accountID, codexSessionKey(t.agent, t.session))
 				t.server.noteCodexSessionCapacitySuccess(t.agent, t.session, accountID)
 				t.server.recordCodexCapacityOutcome(t.poolModel, t.serviceTier, false)
 			}
@@ -572,16 +555,16 @@ func (t codexOverloadFailoverTransport) RoundTrip(req *http.Request) (*http.Resp
 			// Marks steer later placement away from this account, and after
 			// repeated failures evict its sticky sessions. That is a switch,
 			// so it belongs to the opt-in failover only.
-			_ = t.server.noteCodexCapacityFailure(accountID, azureCodexSessionKeyFor(t.agent, t.session), t.poolModel, t.serviceTier, reason, config.capacityMarkTTL(codexCapacityRetryHint(response)))
+			_ = t.server.noteCodexCapacityFailure(accountID, codexSessionKey(t.agent, t.session), t.poolModel, t.serviceTier, reason, config.capacityMarkTTL(codexCapacityRetryHint(response)))
 		}
 		t.server.recordCodexCapacityOutcome(t.poolModel, t.serviceTier, true)
 
 		var plan codexCapacityAttemptPlan
 		planned := false
 		if !persisting {
-			if failover && !persistAfterFallback {
+			if failover {
 				plan, planned = t.planDefaultRetry(pickCtx, accountID, reason, tried, &sameAccountLeft, &switched, maxAccounts, deadline)
-			} else if !failover {
+			} else {
 				plan, planned = t.planStayRetry(accountID, reason, &stayRetries, stayInterval, stayDeadline, stayUnbounded)
 				if planned && releaseHeld == nil {
 					releaseHeld = t.server.enterOverloadHold(accounts.ProviderCodex)
@@ -589,17 +572,11 @@ func (t codexOverloadFailoverTransport) RoundTrip(req *http.Request) (*http.Resp
 			}
 			// Without the failover, persist mode is a preset of the
 			// same-account ladder above; the persist loop is the failover's.
-			if !planned && t.policy.persist && failover && (persistAfterFallback || !t.server.codexFallbackConfigured()) {
-				release, ok := t.server.codexPersistLoops.acquire(azureCodexSessionKeyFor(t.agent, t.session))
+			if !planned && t.policy.persist && failover {
+				release, ok := t.server.codexPersistLoops.acquire(codexSessionKey(t.agent, t.session))
 				if ok {
 					releasePersist = release
 					persisting = true
-					if persistAfterFallback {
-						persistDeadline = stayDeadline
-						persistUnbounded = stayUnbounded
-					} else {
-						persistDeadline = started.Add(t.policy.persistBudget)
-					}
 				} else {
 					t.logOverload("codex capacity persist retry skipped", accountID, reason, switched, "session_persist_loop_in_flight")
 				}
@@ -609,7 +586,7 @@ func (t codexOverloadFailoverTransport) RoundTrip(req *http.Request) (*http.Resp
 			if t.server.recoveryCounters != nil {
 				t.server.recoveryCounters.add(accounts.ProviderCodex, "persistent", t.clock())
 			}
-			plan, planned = t.planPersistRetry(pickCtx, accountID, tried, persistDeadline, persistUnbounded)
+			plan, planned = t.planPersistRetry(pickCtx, accountID, tried, persistDeadline)
 			if !planned {
 				t.logOverload("codex capacity persist retry exhausted", accountID, reason, switched, "persist_budget")
 			}
@@ -763,19 +740,11 @@ func (t codexOverloadFailoverTransport) planDefaultRetry(ctx context.Context, ac
 	return codexCapacityAttemptPlan{next: &next, gap: gap, phase: "switch_account"}, true
 }
 
-// planPersistRetry keeps going after the default ladder. With the failover
-// off it stays on the same account. With it on: the best untried account, or
-// once every account has been tried, the best account again (shedding is a
-// probability, so a retried account can pass). Gaps are 0.5-2s so a
-// persisting client does not hammer the pool.
-func (t codexOverloadFailoverTransport) planPersistRetry(ctx context.Context, accountID string, tried map[string]struct{}, deadline time.Time, unbounded bool) (codexCapacityAttemptPlan, bool) {
-	config := t.server.CodexOverloadFailover
-	gap := config.persistDelay()
-	if !unbounded && time.Now().Add(gap).After(deadline) {
+// Retry earlier accounts once every candidate has been tried, with a gap to avoid hammering the pool.
+func (t codexOverloadFailoverTransport) planPersistRetry(ctx context.Context, accountID string, tried map[string]struct{}, deadline time.Time) (codexCapacityAttemptPlan, bool) {
+	gap := t.server.CodexOverloadFailover.persistDelay()
+	if time.Now().Add(gap).After(deadline) {
 		return codexCapacityAttemptPlan{}, false
-	}
-	if !config.enabled() {
-		return codexCapacityAttemptPlan{gap: gap, phase: "persist_same_account"}, true
 	}
 	next, pickErr := t.server.oauthRetryCandidate(ctx, accounts.ProviderCodex, t.agent, t.session, t.userEmail, t.poolModel, tried, false, false)
 	if pickErr != nil && ctx.Err() == nil {
@@ -943,10 +912,10 @@ func (s Server) codexOverloadWebSocketRerouteWithPolicy(ctx context.Context, age
 		return false
 	}
 	if s.CodexOverloadFailover.enabled() {
-		_ = s.noteCodexCapacityFailure(accountID, azureCodexSessionKeyFor(agentType, sessionID), model, tier,
+		_ = s.noteCodexCapacityFailure(accountID, codexSessionKey(agentType, sessionID), model, tier,
 			codexCapacityReason(body, "websocket"), s.CodexOverloadFailover.capacityMarkTTL(codexRetryHintJSON(body)))
 	}
-	key := azureCodexSessionKeyFor(agentType, sessionID)
+	key := codexSessionKey(agentType, sessionID)
 	limit := codexOverloadMaxWebSocketReroutes
 	if persist {
 		limit = codexOverloadMaxPersistWebSocketReroutes
@@ -976,7 +945,7 @@ func (s Server) codexOverloadWebSocketReroute(ctx context.Context, agentType, se
 // path even when account failover is disabled or a large conversation is kept
 // on its account. It shares the same per-session budget as account reroutes.
 func (s Server) codexRetryableCapacityWebSocketReroute(ctx context.Context, agentType, sessionID string, persist bool) bool {
-	key := azureCodexSessionKeyFor(agentType, sessionID)
+	key := codexSessionKey(agentType, sessionID)
 	limit := codexOverloadMaxWebSocketReroutes
 	if persist {
 		limit = codexOverloadMaxPersistWebSocketReroutes

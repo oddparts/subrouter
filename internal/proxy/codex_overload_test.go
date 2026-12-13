@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -37,10 +36,10 @@ func codexOverloadPool(t *testing.T, overloaded ...string) (*httptest.Server, fu
 		seen = append(seen, token)
 		mu.Unlock()
 		if bad[token] {
-			codexEgressWriteOverloaded(w)
+			writeCodexOverloaded(w)
 			return
 		}
-		codexEgressWriteCompleted(w, token)
+		writeCodexCompleted(w, token)
 	}))
 	t.Cleanup(server.Close)
 	return server, func() []string {
@@ -52,7 +51,7 @@ func codexOverloadPool(t *testing.T, overloaded ...string) (*httptest.Server, fu
 
 func codexOverloadServer(t *testing.T, poolURL *url.URL, accountCount int, enabled bool) Server {
 	t.Helper()
-	server := codexEgressServer(t, poolURL, nil, accountCount)
+	server := codexPoolTestServer(t, poolURL, accountCount)
 	if enabled {
 		server.CodexOverloadFailover = &CodexOverloadFailoverConfig{Enabled: true}
 	}
@@ -74,7 +73,7 @@ func TestCodexOverloadFailoverSwitchesAccountAndSticks(t *testing.T) {
 	proxy := httptest.NewServer(server.Handler())
 	defer proxy.Close()
 
-	status, body := codexEgressPost(t, proxy.URL, "session-a")
+	status, body := postCodexResponses(t, proxy.URL, "session-a")
 	if status != http.StatusOK || !strings.Contains(body, "served-from-oauth-token-1") {
 		t.Fatalf("status=%d body=%s, want completion from account 1", status, body)
 	}
@@ -88,7 +87,7 @@ func TestCodexOverloadFailoverSwitchesAccountAndSticks(t *testing.T) {
 	}
 
 	// Second turn of the same session: straight to the account that served it.
-	status, body = codexEgressPost(t, proxy.URL, "session-a")
+	status, body = postCodexResponses(t, proxy.URL, "session-a")
 	if status != http.StatusOK || !strings.Contains(body, "served-from-oauth-token-1") {
 		t.Fatalf("second turn status=%d body=%s", status, body)
 	}
@@ -98,7 +97,7 @@ func TestCodexOverloadFailoverSwitchesAccountAndSticks(t *testing.T) {
 
 	// A brand-new session must also avoid the overloaded account while the
 	// mark is fresh.
-	status, body = codexEgressPost(t, proxy.URL, "session-b")
+	status, body = postCodexResponses(t, proxy.URL, "session-b")
 	if status != http.StatusOK || !strings.Contains(body, "served-from-oauth-token-1") {
 		t.Fatalf("new session status=%d body=%s", status, body)
 	}
@@ -121,7 +120,7 @@ func TestCodexCapacitySessionBanSkipsRepeatedAccountAtProxyBoundary(t *testing.T
 	proxy := httptest.NewServer(server.Handler())
 	defer proxy.Close()
 
-	status, body := codexEgressPost(t, proxy.URL, "session-ban")
+	status, body := postCodexResponses(t, proxy.URL, "session-ban")
 	if status != http.StatusOK || !strings.Contains(body, "served-from-oauth-token-1") {
 		t.Fatalf("first request status=%d body=%s", status, body)
 	}
@@ -132,7 +131,7 @@ func TestCodexCapacitySessionBanSkipsRepeatedAccountAtProxyBoundary(t *testing.T
 	if _, err := server.Sessions.Put("codex", "session-ban", "codex-account-0", ""); err != nil {
 		t.Fatal(err)
 	}
-	status, body = codexEgressPost(t, proxy.URL, "session-ban")
+	status, body = postCodexResponses(t, proxy.URL, "session-ban")
 	if status != http.StatusOK || !strings.Contains(body, "served-from-oauth-token-1") {
 		t.Fatalf("banned-session request status=%d body=%s", status, body)
 	}
@@ -155,7 +154,7 @@ func TestCodexCapacityHistoryCountsOneBoundaryEpisode(t *testing.T) {
 	}
 	proxy := httptest.NewServer(server.Handler())
 	defer proxy.Close()
-	status, _ := codexEgressPost(t, proxy.URL, "session-history")
+	status, _ := postCodexResponses(t, proxy.URL, "session-history")
 	if status != http.StatusOK {
 		t.Fatalf("request status=%d", status)
 	}
@@ -191,40 +190,12 @@ func TestCodexOverloadFailoverBoundedWhenAllAccountsFail(t *testing.T) {
 	proxy := httptest.NewServer(server.Handler())
 	defer proxy.Close()
 
-	status, body := codexEgressPost(t, proxy.URL, "session-c")
+	status, body := postCodexResponses(t, proxy.URL, "session-c")
 	if status != http.StatusServiceUnavailable || !strings.Contains(body, "subrouter_capacity_retry") || strings.Contains(body, "server_is_overloaded") {
 		t.Fatalf("status=%d body=%s, want a retryable capacity failure", status, body)
 	}
 	if got := seen(); len(got) != 4 {
 		t.Fatalf("pool saw %d attempts %v, want first account, one same-account retry, plus 2 switches", len(got), got)
-	}
-}
-
-// Accounts first, then egress: when every account fails, the regional egress
-// still gets its turn and serves the request.
-func TestCodexOverloadFailoverFallsThroughToEgress(t *testing.T) {
-	pool := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if region := r.Header.Get(codexEgressHeader); region != "" {
-			codexEgressWriteCompleted(w, region)
-			return
-		}
-		codexEgressWriteOverloaded(w)
-	}))
-	defer pool.Close()
-	poolURL, _ := url.Parse(pool.URL)
-	var calls atomic.Int32
-	fra := codexEgressTestProxy(t, "fra", &calls)
-	server := codexEgressServer(t, poolURL, []*url.URL{fra}, 2)
-	server.CodexOverloadFailover = &CodexOverloadFailoverConfig{Enabled: true}
-	proxy := httptest.NewServer(server.Handler())
-	defer proxy.Close()
-
-	status, body := codexEgressPost(t, proxy.URL, "session-d")
-	if status != http.StatusOK || !strings.Contains(body, "served-from-fra") {
-		t.Fatalf("status=%d body=%s, want the egress to serve after both accounts failed", status, body)
-	}
-	if calls.Load() != 1 {
-		t.Fatalf("egress calls=%d, want 1", calls.Load())
 	}
 }
 
@@ -243,7 +214,7 @@ func TestCodexOverloadFailoverOffByDefault(t *testing.T) {
 	proxy := httptest.NewServer(server.Handler())
 	defer proxy.Close()
 
-	status, body := codexEgressPost(t, proxy.URL, "session-e")
+	status, body := postCodexResponses(t, proxy.URL, "session-e")
 	if status != http.StatusServiceUnavailable || !strings.Contains(body, "subrouter_capacity_retry") || strings.Contains(body, "server_is_overloaded") {
 		t.Fatalf("status=%d body=%s", status, body)
 	}
@@ -269,7 +240,7 @@ func TestCodexOverloadFailoverLeavesQuotaToUsageLayer(t *testing.T) {
 	poolURL, _ := url.Parse(pool.URL)
 	proxy := httptest.NewServer(codexOverloadServer(t, poolURL, 1, true).Handler())
 	defer proxy.Close()
-	status, _ := codexEgressPost(t, proxy.URL, "session-f")
+	status, _ := postCodexResponses(t, proxy.URL, "session-f")
 	if status != http.StatusTooManyRequests {
 		t.Fatalf("status=%d, want the 429 passed through", status)
 	}
@@ -311,13 +282,13 @@ func TestCodexOverloadSwitchChargesUsageFailureToSelectedAccount(t *testing.T) {
 		recorder := httptest.NewRecorder()
 		switch token {
 		case "tok-a":
-			codexEgressWriteOverloaded(recorder)
+			writeCodexOverloaded(recorder)
 		case rejected:
 			recorder.Header().Set("Content-Type", "application/json")
 			recorder.WriteHeader(http.StatusUnauthorized)
 			_, _ = io.WriteString(recorder, `{"error":{"code":"token_expired","message":"expired"}}`)
 		default:
-			codexEgressWriteCompleted(recorder, token)
+			writeCodexCompleted(recorder, token)
 		}
 		return recorder.Result()
 	}}
@@ -448,7 +419,7 @@ func TestCodexOverloadFailoverOnCapacityBodyWithClientStatus(t *testing.T) {
 			_, _ = io.WriteString(w, `{"error":{"code":"server_is_overloaded","message":"Selected model is at capacity. Please try a different model."}}`)
 			return
 		}
-		codexEgressWriteCompleted(w, "oauth-token-1")
+		writeCodexCompleted(w, "oauth-token-1")
 	}))
 	defer pool.Close()
 	poolURL, _ := url.Parse(pool.URL)
@@ -459,7 +430,7 @@ func TestCodexOverloadFailoverOnCapacityBodyWithClientStatus(t *testing.T) {
 	proxy := httptest.NewServer(server.Handler())
 	defer proxy.Close()
 
-	status, body := codexEgressPost(t, proxy.URL, "session-400")
+	status, body := postCodexResponses(t, proxy.URL, "session-400")
 	if status != http.StatusOK || !strings.Contains(body, "served-from-oauth-token-1") {
 		t.Fatalf("status=%d body=%s, want the second account to serve after a 400 capacity body", status, body)
 	}
@@ -499,7 +470,7 @@ func TestCodexStreamPeekContinuesUntilFirstVisibleOutput(t *testing.T) {
 			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
 			Body:       io.NopCloser(strings.NewReader(test.body)),
 		}
-		class, replaced := azureCodexStreamFailure(response)
+		class, replaced := codexStreamFailure(response)
 		if class != test.want {
 			t.Errorf("%s: class = %v, want %v", test.name, class, test.want)
 		}
@@ -531,7 +502,7 @@ func TestCodexStreamPeekIsTimeBounded(t *testing.T) {
 	done := make(chan result, 1)
 	started := time.Now()
 	go func() {
-		class, replaced := azureCodexStreamFailure(response)
+		class, replaced := codexStreamFailure(response)
 		done <- result{class, replaced}
 	}()
 	var got result
@@ -586,7 +557,7 @@ func TestCodexOverloadMarkTTLHonorsRetryHints(t *testing.T) {
 					_, _ = io.WriteString(w, test.body)
 					return
 				}
-				codexEgressWriteCompleted(w, "ok")
+				writeCodexCompleted(w, "ok")
 			}))
 			defer pool.Close()
 			poolURL, _ := url.Parse(pool.URL)
@@ -599,7 +570,7 @@ func TestCodexOverloadMarkTTLHonorsRetryHints(t *testing.T) {
 			proxy := httptest.NewServer(server.Handler())
 			defer proxy.Close()
 			started := time.Now()
-			if status, body := codexEgressPost(t, proxy.URL, sessionID); status != http.StatusOK {
+			if status, body := postCodexResponses(t, proxy.URL, sessionID); status != http.StatusOK {
 				t.Fatalf("status=%d body=%s", status, body)
 			}
 			until, _, ok := server.SchedulerRef.CapacityMarkFor(accounts.ProviderCodex, "codex-account-0", "gpt-6-astra", "")
@@ -641,10 +612,10 @@ func TestCodexOverloadFailoverBacksOffBetweenAccounts(t *testing.T) {
 		arrivals = append(arrivals, time.Now())
 		mu.Unlock()
 		if strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ") == "oauth-token-0" {
-			codexEgressWriteOverloaded(w)
+			writeCodexOverloaded(w)
 			return
 		}
-		codexEgressWriteCompleted(w, "ok")
+		writeCodexCompleted(w, "ok")
 	}))
 	defer pool.Close()
 	poolURL, _ := url.Parse(pool.URL)
@@ -654,7 +625,7 @@ func TestCodexOverloadFailoverBacksOffBetweenAccounts(t *testing.T) {
 	}
 	proxy := httptest.NewServer(server.Handler())
 	defer proxy.Close()
-	if status, body := codexEgressPost(t, proxy.URL, "session-backoff"); status != http.StatusOK {
+	if status, body := postCodexResponses(t, proxy.URL, "session-backoff"); status != http.StatusOK {
 		t.Fatalf("status=%d body=%s", status, body)
 	}
 	mu.Lock()
@@ -667,29 +638,6 @@ func TestCodexOverloadFailoverBacksOffBetweenAccounts(t *testing.T) {
 	}
 	if gap := arrivals[2].Sub(arrivals[1]); gap < 100*time.Millisecond || gap > 1500*time.Millisecond {
 		t.Fatalf("gap before the switch = %v, want a 100-400ms backoff", gap)
-	}
-}
-
-// The regional egress treats a 2xx JSON capacity body like an in-stream one.
-func TestCodexEgressReplaysJSONCapacityBody(t *testing.T) {
-	pool := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if region := r.Header.Get(codexEgressHeader); region != "" {
-			codexEgressWriteCompleted(w, region)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"error":{"code":"server_is_overloaded","message":"busy"}}`)
-	}))
-	defer pool.Close()
-	poolURL, _ := url.Parse(pool.URL)
-	var calls atomic.Int32
-	fra := codexEgressTestProxy(t, "fra", &calls)
-	proxy := httptest.NewServer(codexEgressServer(t, poolURL, []*url.URL{fra}, 1).Handler())
-	defer proxy.Close()
-
-	status, body := codexEgressPost(t, proxy.URL, "session-json")
-	if status != http.StatusOK || !strings.Contains(body, "served-from-fra") {
-		t.Fatalf("status=%d body=%s, want the egress to serve after a JSON capacity body", status, body)
 	}
 }
 

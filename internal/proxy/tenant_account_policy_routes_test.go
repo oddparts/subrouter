@@ -63,7 +63,7 @@ func TestTenantNativeAccountPolicyRoutesAreScopedAndPassive(t *testing.T) {
 	}
 }
 
-func TestTenantManageAndUseKeysSharePoolWithoutSharingCrossTenantLeases(t *testing.T) {
+func TestTenantManageAndUseKeysSharePoolWithoutGrantingAdministration(t *testing.T) {
 	registry := tenant.NewRegistry(t.TempDir())
 	const useKey = "srt_11111111111111111111111111111111"
 	const manageKey = "srt_22222222222222222222222222222222"
@@ -96,30 +96,12 @@ func TestTenantManageAndUseKeysSharePoolWithoutSharingCrossTenantLeases(t *testi
 	for _, method := range []string{http.MethodPatch, http.MethodDelete} {
 		call(useKey, method, policyPath, `{"enabled":false}`, http.StatusForbidden)
 	}
-	const leasePath = "/_subrouter/leases"
-	const requestLease = `{"provider":"codex","sessionId":"shared-session","requiredAuthMode":"apikey"}`
-	call(manageKey, http.MethodPost, leasePath, requestLease, http.StatusForbidden)
-	issue := func(key, wantToken string) string {
-		t.Helper()
-		resp := call(key, http.MethodPost, leasePath, requestLease, http.StatusOK)
-		var result struct {
-			Lease struct {
-				ID    string `json:"leaseId"`
-				Token string `json:"token"`
-			} `json:"lease"`
-		}
-		if err := json.Unmarshal(resp.Body.Bytes(), &result); err != nil || result.Lease.ID == "" || result.Lease.Token != wantToken {
-			t.Fatal("lease did not return the credential scoped to the tenant")
-		}
-		return result.Lease.ID
-	}
-	id := issue(useKey, "key-a")
-	const event = `{"outcome":"success","statusCode":200}`
-	call(otherKey, http.MethodPost, leasePath+"/"+id+"/events", event, http.StatusNotFound)
-	call(useKey, http.MethodPost, leasePath+"/"+id+"/events", event, http.StatusNoContent)
+	call(useKey, http.MethodGet, "/_subrouter/usage-status", "", http.StatusOK)
 	call(manageKey, http.MethodPatch, policyPath, `{"enabled":false}`, http.StatusOK)
-	call(useKey, http.MethodPost, leasePath, requestLease, http.StatusServiceUnavailable)
-	issue(otherKey, "key-b")
+	call(otherKey, http.MethodGet, "/_subrouter/accounts", "", http.StatusOK)
+	for _, key := range []string{manageKey, useKey, otherKey} {
+		call(key, http.MethodPost, "/_subrouter/leases", `{}`, http.StatusGone)
+	}
 }
 
 func TestAccountAdministrationPublishesWithoutScoringProviders(t *testing.T) {

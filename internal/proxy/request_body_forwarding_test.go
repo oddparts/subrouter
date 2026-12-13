@@ -73,7 +73,7 @@ func TestProxyForwardsRequestBodyByteIdentical(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := codexEgressServer(t, poolURL, nil, 1)
+	server := codexPoolTestServer(t, poolURL, 1)
 	proxy := httptest.NewServer(server.Handler())
 	defer proxy.Close()
 

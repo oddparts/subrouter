@@ -22,7 +22,6 @@ import (
 	"golang.org/x/term"
 	"oddparts.dev/subrouter/internal/accounts"
 	agentclaude "oddparts.dev/subrouter/internal/agents/claude"
-	"oddparts.dev/subrouter/internal/broker"
 	"oddparts.dev/subrouter/internal/proxy"
 	"oddparts.dev/subrouter/internal/tenant"
 	"oddparts.dev/subrouter/selectacct"
@@ -87,21 +86,15 @@ func (r srRunner) remoteCommand() string {
 func srServerHelp(command string) string {
 	return fmt.Sprintf(`%[1]s - Manage Subrouter servers
 
-This machine's daemon:
-  %[1]s up
-  %[1]s down
-  %[1]s restart
-  %[1]s status                 Health of the local daemon and the configured server
-
 Named servers:
   %[1]s list
-  %[1]s add <name> --url <url> [--default] [--tailscale-node-id <id>] [--admin-token <token>] [--account-import-token <token>] [--tenant-key srt_<hex>] [--ssh-host <user@host>] [--gcp-instance <name> --gcp-zone <zone> --gcp-project <project>]
-  %[1]s use <name|local> [--no-codex-config]
+  %[1]s add <name> --url <url> [--default] [--tailscale-node-id <id>] [--admin-token <token>] [--account-import-token <token>] [--tenant-key srt_<hex>]
+  %[1]s use <name|local>
   %[1]s current
   %[1]s clear-default
   %[1]s rename <old> <new>
   %[1]s remove <name>
-  %[1]s status <name>            Usage for a named remote server
+  %[1]s status [name]            Server health or usage for a named server
   %[1]s login <name> [--device-auth]
   %[1]s sync <name> [--device-auth] [--all] [--email <email>] [--dry-run] [--yes]
 
@@ -109,18 +102,15 @@ Named servers:
 }
 
 func srRemoteHelp(command string) string {
-	return fmt.Sprintf(`%[1]s - Switch between local, cmux hosted, and self-hosted Subrouter
+	return fmt.Sprintf(`%[1]s - Select the local daemon or a named Subrouter server
 
   %[1]s -v
   %[1]s current
   %[1]s use local
-  %[1]s use cmux
-  %[1]s use cmux-local
+  %[1]s use <name>
   %[1]s add <name> <url> [--tenant-key srt_<hex>]
   %[1]s rename <old> <new>
   %[1]s remove <name>
-
-cmux and cmux-local are built in and become usable after 'sr login'.
 `, command)
 }
 
@@ -135,15 +125,10 @@ type srServerConfig struct {
 	// When URL becomes stale after a MagicDNS rename, clients may use this
 	// stable identity to discover and health-check the node's current address.
 	TailscaleNodeID string `json:"tailscaleNodeID,omitempty"`
-	GCPProject      string `json:"gcpProject,omitempty"`
-	GCPZone         string `json:"gcpZone,omitempty"`
-	GCPInstance     string `json:"gcpInstance,omitempty"`
 	AdminToken      string `json:"adminToken,omitempty"`
 	// AccountImportToken grants only protected HTTP account import. Keeping it
 	// separate prevents a self-service login from gaining administrator access.
 	AccountImportToken string `json:"accountImportToken,omitempty"`
-	// SSHHost preserves the target metadata from older configurations.
-	SSHHost string `json:"sshHost,omitempty"`
 	// TenantKey scopes this entry to one tenant on a multi-tenant server:
 	// base URLs gain a /t/<key> prefix, _subrouter reads go through the
 	// tenant-scoped endpoints, and account uploads land in the tenant dir.
@@ -187,12 +172,6 @@ func (r srRunner) server(ctx context.Context, args []string) error {
 			return fmt.Errorf("usage: %s remove <name>", command)
 		}
 		return r.serverRemove(store, args[1])
-	case "up", "start":
-		return runServerLifecycle("up", r.out)
-	case "down", "stop":
-		return runServerLifecycle("down", r.out)
-	case "restart":
-		return runServerLifecycle("restart", r.out)
 	case "status":
 		refresh := false
 		var names []string
@@ -211,8 +190,6 @@ func (r srRunner) server(ctx context.Context, args []string) error {
 			return fmt.Errorf("usage: %s status [name] [--refresh]", command)
 		}
 		return r.serverStatus(ctx, store, names[0])
-	case "install":
-		return fmt.Errorf("deploy the server as a container with Ansible, then register its URL with %s add", command)
 	case "login", "add-account", "add-auth":
 		return r.serverLogin(ctx, store, args[1:])
 	case "sync", "reconcile":
@@ -239,19 +216,9 @@ func (r srRunner) remote(ctx context.Context, args []string) error {
 	}
 	switch args[0] {
 	case "use":
-		if len(args) >= 2 && isCMUXLocalServerName(args[1]) {
-			return r.useCMUXLocal(store, args[2:])
-		}
-		if len(args) == 2 && args[1] == "cmux" {
-			if _, ok, err := store.find("cmux"); err != nil {
-				return err
-			} else if !ok {
-				return fmt.Errorf("cmux hosted needs your team identity; run 'sr login'")
-			}
-		}
 		return r.serverUse(store, args[1:])
 	case "current", "default":
-		return r.remoteCurrent(store)
+		return r.serverCurrent(store)
 	case "add":
 		if len(args) >= 3 && !strings.HasPrefix(args[2], "-") {
 			serverArgs := append([]string{args[1], "--url", args[2]}, args[3:]...)
@@ -262,7 +229,7 @@ func (r srRunner) remote(ctx context.Context, args []string) error {
 		if len(args) != 2 {
 			return fmt.Errorf("usage: %s remove <name>", command)
 		}
-		if args[1] == "local" || args[1] == "cmux" || isCMUXLocalServerName(args[1]) {
+		if isLocalServerName(args[1]) {
 			return fmt.Errorf("%s is a built-in remote and cannot be removed", args[1])
 		}
 		return r.serverRemove(store, args[1])
@@ -284,51 +251,22 @@ func (r srRunner) remoteList(store srServerStore) error {
 	if err != nil {
 		return err
 	}
-	cmuxLocalDefault := false
-	if file.Default == "" {
-		if config, configErr := cloudModeConfig(); configErr == nil {
-			cmuxLocalDefault = config.TeamModeReady()
-		}
-	}
 	localMarker := ""
-	if file.Default == "" && !cmuxLocalDefault {
+	if config, err := loadRoutingConfig(); err == nil && (file.Default == "" || config.EffectiveCredentialSource() == credentialSourceLocal) {
 		localMarker = "\t(default)"
 	}
 	fmt.Fprintf(r.out, "local\thttp://127.0.0.1:31415%s\n", localMarker)
-	cmuxLocalMarker := ""
-	if cmuxLocalDefault {
-		cmuxLocalMarker = "\t(default)"
-	}
-	fmt.Fprintf(r.out, "cmux-local\thttp://127.0.0.1:31415%s\n", cmuxLocalMarker)
-	haveCMUX := false
 	for _, server := range file.Servers {
-		if server.Name == "cmux" {
-			haveCMUX = true
+		if isRetiredServerName(server.Name) {
+			continue
 		}
 		marker := ""
-		if server.Name == file.Default {
+		if server.Name == file.Default && localMarker == "" {
 			marker = "\t(default)"
 		}
 		fmt.Fprintf(r.out, "%s\t%s%s\n", server.Name, redactedServerURL(server.URL), marker)
 	}
-	if !haveCMUX {
-		fmt.Fprintln(r.out, "cmux\thttps://sr.cmux.com\t(login required)")
-	}
 	return nil
-}
-
-func (r srRunner) remoteCurrent(store srServerStore) error {
-	file, err := store.load()
-	if err != nil {
-		return err
-	}
-	if strings.TrimSpace(file.Default) == "" {
-		if config, configErr := cloudModeConfig(); configErr == nil && config.TeamModeReady() {
-			fmt.Fprintln(r.out, "Default Codex server: cmux-local\thttp://127.0.0.1:31415")
-			return nil
-		}
-	}
-	return r.serverCurrent(store)
 }
 
 func defaultSRServerStore(store accounts.CodexStore) srServerStore {
@@ -458,14 +396,14 @@ func (r srRunner) serverList(store srServerStore) error {
 		if server.TailscaleNodeID != "" {
 			tailscaleIdentity = "tailscale:" + server.TailscaleNodeID
 		}
-		fmt.Fprintf(r.out, "%s\t%s\t%s\t%s\t%s%s\n", server.Name, redactedServerURL(server.URL), server.GCPInstance, server.GCPZone, tailscaleIdentity, suffix)
+		fmt.Fprintf(r.out, "%s\t%s\t%s%s\n", server.Name, redactedServerURL(server.URL), tailscaleIdentity, suffix)
 	}
 	return nil
 }
 
 func (r srRunner) serverAdd(store srServerStore, args []string) error {
 	command := r.serverCommand()
-	usage := fmt.Errorf("usage: %s add <name> --url <url> [--default] [--tailscale-node-id <id>] [--admin-token <token>] [--account-import-token <token>] [--ssh-host <user@host>] [--gcp-instance <name> --gcp-zone <zone> --gcp-project <project>] [--no-codex-config]", command)
+	usage := fmt.Errorf("usage: %s add <name> --url <url> [--default] [--tailscale-node-id <id>] [--admin-token <token>] [--account-import-token <token>]", command)
 	if len(args) == 0 {
 		return usage
 	}
@@ -473,15 +411,11 @@ func (r srRunner) serverAdd(store srServerStore, args []string) error {
 	flags.SetOutput(r.errOut)
 	serverURL := flags.String("url", "", "subrouter base URL, such as http://100.64.0.1:31415")
 	tailscaleNodeID := flags.String("tailscale-node-id", "", "stable Tailscale node ID used to repair renamed MagicDNS hosts")
-	gcpProject := flags.String("gcp-project", "", "GCP project; defaults to current gcloud project")
-	gcpZone := flags.String("gcp-zone", "", "GCP zone")
-	gcpInstance := flags.String("gcp-instance", "", "GCP instance name")
-	sshHost := flags.String("ssh-host", "", "legacy SSH host metadata")
 	adminToken := flags.String("admin-token", "", "admin token for non-loopback _subrouter endpoints")
 	accountImportToken := flags.String("account-import-token", "", "token limited to protected HTTP account import")
 	tenantKey := flags.String("tenant-key", "", "tenant key (srt_...) scoping this entry to one tenant on a multi-tenant server")
-	makeDefault := flags.Bool("default", false, "make this the default server for sr codex")
-	writeCodexConfig, noCodexConfig := addCodexConfigSwitchFlags(flags)
+	makeDefault := flags.Bool("default", false, "make this the default Subrouter server")
+	flags.Bool("no-codex-config", false, "deprecated compatibility flag")
 	name, err := parseFlagsOneName(flags, args, usage)
 	if err != nil {
 		return err
@@ -492,12 +426,8 @@ func (r srRunner) serverAdd(store srServerStore, args []string) error {
 	adminTokenSet := false
 	accountImportTokenSet := false
 	tenantKeySet := false
-	sshHostSet := false
 	tailscaleNodeIDSet := false
 	flags.Visit(func(flag *flag.Flag) {
-		if flag.Name == "ssh-host" {
-			sshHostSet = true
-		}
 		if flag.Name == "admin-token" {
 			adminTokenSet = true
 		}
@@ -523,20 +453,18 @@ func (r srRunner) serverAdd(store srServerStore, args []string) error {
 	if _, err := url.ParseRequestURI(*serverURL); err != nil || *serverURL == "" {
 		return fmt.Errorf("--url must be a valid URL")
 	}
-	if (*gcpInstance == "") != (*gcpZone == "") {
-		return fmt.Errorf("--gcp-instance and --gcp-zone must be set together")
-	}
 	next := srServerConfig{
 		Name:               name,
 		URL:                strings.TrimRight(*serverURL, "/"),
 		TailscaleNodeID:    strings.TrimSpace(*tailscaleNodeID),
-		GCPProject:         *gcpProject,
-		GCPZone:            *gcpZone,
-		GCPInstance:        *gcpInstance,
-		SSHHost:            strings.TrimSpace(*sshHost),
 		AdminToken:         *adminToken,
 		AccountImportToken: strings.TrimSpace(*accountImportToken),
 		TenantKey:          strings.TrimSpace(*tenantKey),
+	}
+	if *makeDefault {
+		if _, err := loadRoutingConfig(); err != nil && !errors.Is(err, errRetiredTeamRouting) {
+			return fmt.Errorf("load credential storage: %w", err)
+		}
 	}
 	replaced := false
 	if err := store.update(func(file *srServerFile) error {
@@ -551,9 +479,6 @@ func (r srRunner) serverAdd(store srServerStore, args []string) error {
 				}
 				if !tenantKeySet {
 					next.TenantKey = file.Servers[i].TenantKey
-				}
-				if !sshHostSet {
-					next.SSHHost = file.Servers[i].SSHHost
 				}
 				if !tailscaleNodeIDSet && next.URL == previousURL {
 					next.TailscaleNodeID = file.Servers[i].TailscaleNodeID
@@ -585,15 +510,8 @@ func (r srRunner) serverAdd(store srServerStore, args []string) error {
 		fmt.Fprintf(r.out, "Added server: %s\n", name)
 	}
 	if *makeDefault {
-		fmt.Fprintf(r.out, "Default Codex server: %s\n", name)
-		if shouldWriteCodexConfig(*writeCodexConfig, *noCodexConfig) {
-			path, err := writeCodexConfigForServer(next)
-			if err != nil {
-				return err
-			}
-			fmt.Fprintf(r.out, "Codex config: %s\n", path)
-		}
-		if err := r.cloudStorage([]string{"legacy"}); err != nil {
+		fmt.Fprintf(r.out, "Default Subrouter server: %s\n", name)
+		if err := r.storage([]string{"legacy"}); err != nil {
 			return err
 		}
 	}
@@ -602,23 +520,26 @@ func (r srRunner) serverAdd(store srServerStore, args []string) error {
 
 func (r srRunner) serverUse(store srServerStore, args []string) error {
 	command := r.serverCommand()
-	usage := fmt.Errorf("usage: %s use <name|local> [--no-codex-config]", command)
+	usage := fmt.Errorf("usage: %s use <name|local>", command)
 	if len(args) == 0 {
 		return usage
 	}
 	flags := flag.NewFlagSet(command+" use", flag.ContinueOnError)
 	flags.SetOutput(r.errOut)
-	writeCodexConfig, noCodexConfig := addCodexConfigSwitchFlags(flags)
+	flags.Bool("no-codex-config", false, "deprecated compatibility flag")
 	name, err := parseFlagsOneName(flags, args, usage)
 	if err != nil {
 		return err
 	}
 	name = strings.TrimSpace(name)
+	if isRetiredServerName(name) {
+		return errRetiredTeamRouting
+	}
 	if isLocalServerName(name) {
-		return r.clearDefaultServer(
-			store,
-			shouldWriteCodexConfig(*writeCodexConfig, *noCodexConfig),
-		)
+		return r.clearDefaultServer(store)
+	}
+	if _, err := loadRoutingConfig(); err != nil && !errors.Is(err, errRetiredTeamRouting) {
+		return fmt.Errorf("load credential storage: %w", err)
 	}
 	server, previousDefault, err := selectSRServerDefault(store, name)
 	if err != nil {
@@ -627,129 +548,31 @@ func (r srRunner) serverUse(store srServerStore, args []string) error {
 	rollbackSelection := func(cause error) error {
 		return rollbackSRServerDefault(store, name, previousDefault, cause)
 	}
-	server, err = r.healRemoteServer(store, server)
-	if err != nil {
+	if _, err := r.healRemoteServer(store, server); err != nil {
 		return rollbackSelection(err)
 	}
-	var (
-		hostedConfigPath string
-		previousHosted   broker.Config
-		hostedSaved      bool
-	)
-	if server.Name == "cmux" && strings.TrimSpace(server.TenantKey) != "" {
-		hostedConfigPath, err = broker.DefaultConfigPath()
-		if err != nil {
-			return rollbackSelection(err)
-		}
-		previousHosted, err = broker.LoadConfig(hostedConfigPath)
-		if err != nil {
-			return rollbackSelection(err)
-		}
-		nextHosted := previousHosted
-		nextHosted.CredentialSource = broker.CredentialSourceHosted
-		nextHosted.HostedURL = server.URL
-		nextHosted.TenantKey = server.TenantKey
-		if !nextHosted.HostedReady() {
-			return rollbackSelection(fmt.Errorf("cmux hosted requires login and a selected team; run 'sr login'"))
-		}
-		if err := broker.SaveConfig(hostedConfigPath, nextHosted); err != nil {
-			return rollbackSelection(err)
-		}
-		hostedSaved = true
-	}
-	rollbackHosted := func(cause error) error {
-		if !hostedSaved {
-			return cause
-		}
-		if rollbackErr := broker.SaveConfig(hostedConfigPath, previousHosted); rollbackErr != nil {
-			return errors.Join(cause, fmt.Errorf("restore hosted configuration: %w", rollbackErr))
-		}
-		return cause
-	}
-	if shouldWriteCodexConfig(*writeCodexConfig, *noCodexConfig) {
-		path, err := writeCodexConfigForServer(server)
-		if err != nil {
-			return rollbackHosted(rollbackSelection(err))
-		}
-		fmt.Fprintf(r.out, "Default Codex server: %s\n", name)
-		fmt.Fprintf(r.out, "Codex config: %s\n", path)
-	} else {
-		fmt.Fprintf(r.out, "Default Codex server: %s\n", name)
-	}
-	if hostedSaved {
-		return nil
-	}
-	if err := r.cloudStorage([]string{"legacy"}); err != nil {
+	if err := r.storage([]string{"legacy"}); err != nil {
 		return rollbackSelection(err)
 	}
+	fmt.Fprintf(r.out, "Default Subrouter server: %s\n", name)
 	return nil
 }
 
-func (r srRunner) useCMUXLocal(store srServerStore, args []string) error {
-	command := r.remoteCommand()
-	flags := flag.NewFlagSet(command+" use", flag.ContinueOnError)
-	flags.SetOutput(r.errOut)
-	writeCodexConfig, noCodexConfig := addCodexConfigSwitchFlags(flags)
-	if err := flags.Parse(args); err != nil {
-		return err
-	}
-	if flags.NArg() != 0 {
-		return fmt.Errorf("unexpected arguments: %s", strings.Join(flags.Args(), " "))
-	}
-	configPath, err := broker.DefaultConfigPath()
-	if err != nil {
-		return err
-	}
-	previousConfig, err := broker.LoadConfig(configPath)
-	if err != nil {
-		return err
-	}
-	nextConfig := previousConfig
-	nextConfig.CredentialSource = broker.CredentialSourceTeam
-	if !nextConfig.TeamModeReady() {
-		return fmt.Errorf("cmux local egress requires login and a hosted tenant; run 'sr login'")
-	}
-	if err := broker.SaveConfig(configPath, nextConfig); err != nil {
-		return err
-	}
-	rollbackConfig := func(cause error) error {
-		if rollbackErr := broker.SaveConfig(configPath, previousConfig); rollbackErr != nil {
-			return errors.Join(cause, fmt.Errorf("restore credential storage: %w", rollbackErr))
-		}
-		return cause
-	}
-	previousDefault := ""
-	if err := store.update(func(file *srServerFile) error {
-		previousDefault = file.Default
-		file.Default = ""
-		return nil
-	}); err != nil {
-		return rollbackConfig(err)
-	}
-	rollbackAll := func(cause error) error {
-		cause = rollbackSRServerDefault(store, "", previousDefault, cause)
-		return rollbackConfig(cause)
-	}
-	if shouldWriteCodexConfig(*writeCodexConfig, *noCodexConfig) {
-		path, err := writeCodexConfigForLocal()
-		if err != nil {
-			return rollbackAll(err)
-		}
-		fmt.Fprintf(r.out, "Codex config: %s\n", path)
-	}
-	fmt.Fprintln(r.out, "Default Codex server: cmux-local")
-	fmt.Fprintf(r.out, "Credential storage: team (%s, %s)\n", nextConfig.TeamName, nextConfig.TeamID)
-	return restartInstalledDaemon()
-}
-
 func (r srRunner) serverCurrent(store srServerStore) error {
+	config, err := loadRoutingConfig()
+	if err != nil {
+		return err
+	}
 	file, err := store.load()
 	if err != nil {
 		return err
 	}
-	if strings.TrimSpace(file.Default) == "" {
+	if strings.TrimSpace(file.Default) == "" || config.EffectiveCredentialSource() == credentialSourceLocal {
 		fmt.Fprintln(r.out, "Default Codex server: local")
 		return nil
+	}
+	if isRetiredServerName(file.Default) {
+		return errRetiredTeamRouting
 	}
 	server, ok := file.find(file.Default)
 	if !ok {
@@ -763,42 +586,28 @@ func (r srRunner) serverClearDefault(store srServerStore, args []string) error {
 	command := r.serverCommand()
 	flags := flag.NewFlagSet(command+" clear-default", flag.ContinueOnError)
 	flags.SetOutput(r.errOut)
-	writeCodexConfig, noCodexConfig := addCodexConfigSwitchFlags(flags)
+	flags.Bool("no-codex-config", false, "deprecated compatibility flag")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
 	if flags.NArg() != 0 {
 		return fmt.Errorf("unexpected arguments: %s", strings.Join(flags.Args(), " "))
 	}
-	return r.clearDefaultServer(store, shouldWriteCodexConfig(*writeCodexConfig, *noCodexConfig))
+	return r.clearDefaultServer(store)
 }
 
-func (r srRunner) clearDefaultServer(store srServerStore, updateCodexConfig bool) error {
+func (r srRunner) clearDefaultServer(store srServerStore) error {
+	if _, err := loadRoutingConfig(); err != nil && !errors.Is(err, errRetiredTeamRouting) {
+		return fmt.Errorf("load credential storage: %w", err)
+	}
 	if err := store.update(func(file *srServerFile) error {
 		file.Default = ""
 		return nil
 	}); err != nil {
 		return err
 	}
-	fmt.Fprintln(r.out, "Default Codex server: local")
-	if updateCodexConfig {
-		path, err := writeCodexConfigForLocal()
-		if err != nil {
-			return err
-		}
-		fmt.Fprintf(r.out, "Codex config: %s\n", path)
-	}
-	return r.cloudStorage([]string{"local"})
-}
-
-func addCodexConfigSwitchFlags(flags *flag.FlagSet) (*bool, *bool) {
-	writeCodexConfig := flags.Bool("codex-config", true, "write CODEX_HOME/config.toml routing defaults")
-	noCodexConfig := flags.Bool("no-codex-config", false, "do not modify CODEX_HOME/config.toml")
-	return writeCodexConfig, noCodexConfig
-}
-
-func shouldWriteCodexConfig(writeCodexConfig, noCodexConfig bool) bool {
-	return writeCodexConfig && !noCodexConfig
+	fmt.Fprintln(r.out, "Default Subrouter server: local")
+	return r.storage([]string{"local"})
 }
 
 func isLocalServerName(name string) bool {
@@ -810,9 +619,9 @@ func isLocalServerName(name string) bool {
 	}
 }
 
-func isCMUXLocalServerName(name string) bool {
+func isRetiredServerName(name string) bool {
 	switch strings.ToLower(strings.TrimSpace(name)) {
-	case "cmux-local", "local-egress":
+	case "cmux", "cmux-local", "local-egress":
 		return true
 	default:
 		return false
@@ -820,26 +629,15 @@ func isCMUXLocalServerName(name string) bool {
 }
 
 func isBuiltInRemoteName(name string) bool {
-	return isLocalServerName(name) ||
-		strings.EqualFold(strings.TrimSpace(name), "cmux") ||
-		isCMUXLocalServerName(name)
+	return isLocalServerName(name) || isRetiredServerName(name)
 }
 
 func (r srRunner) defaultRemoteServer() (srServerConfig, bool, error) {
 	return r.selectedRemoteServer()
 }
 
-// explicitServerTarget returns the one-command server target named in the
-// environment, or "" when none is set. It is the only place that reads these
-// variables, so sr account commands, native launchers and the Codex launcher
-// agree on the target. Precedence:
-//
-//  1. SUBROUTER_SERVER: provider-neutral, preferred.
-//  2. SUBROUTER_CODEX_SERVER: older Codex-named alias kept for existing shell
-//     integrations; consulted only when SUBROUTER_SERVER is unset or blank.
-//
-// A local name (see isLocalServerName) pins the local daemon and store.
-// SUBROUTER_CODEX_BASE_URL, where honored, still overrides both for Codex.
+// explicitServerTarget reads SUBROUTER_SERVER, falling back to the older
+// SUBROUTER_CODEX_SERVER alias. A local name selects the local daemon and store.
 func explicitServerTarget() string {
 	if name := strings.TrimSpace(os.Getenv("SUBROUTER_SERVER")); name != "" {
 		return name
@@ -873,6 +671,9 @@ func (r srRunner) selectedRemoteServer() (srServerConfig, bool, error) {
 	if strings.TrimSpace(file.Default) == "" {
 		return srServerConfig{}, false, nil
 	}
+	if isRetiredServerName(file.Default) {
+		return srServerConfig{}, false, errRetiredTeamRouting
+	}
 	server, ok := file.find(file.Default)
 	if !ok {
 		return srServerConfig{}, false, fmt.Errorf("default server %q not found; run %s server use local or %s server clear-default", file.Default, r.programOrSubrouter(), r.programOrSubrouter())
@@ -899,6 +700,9 @@ func (r srRunner) selectedAccountAdminServer() (srServerConfig, bool, error) {
 	}
 	if strings.TrimSpace(file.Default) == "" {
 		return r.selectedRemoteServer()
+	}
+	if isRetiredServerName(file.Default) {
+		return srServerConfig{}, false, errRetiredTeamRouting
 	}
 	server, ok := file.find(file.Default)
 	if !ok {
@@ -943,14 +747,14 @@ func (r srRunner) localServingServer() (srServerConfig, error) {
 	return server, nil
 }
 
-func (r srRunner) readyLocalServingServer(ctx context.Context, start daemonStarter) (srServerConfig, error) {
-	server, _, err := r.readyLocalServingServerWithAuthority(ctx, start)
+func (r srRunner) readyLocalServingServer(ctx context.Context) (srServerConfig, error) {
+	server, _, err := r.readyLocalServingServerWithAuthority(ctx)
 	return server, err
 }
 
-func (r srRunner) readyLocalServingServerWithAuthority(ctx context.Context, start daemonStarter) (srServerConfig, localServingStoreAuthority, error) {
-	if !ensureLocalHealthy(ctx, fallbackHTTPClient(), localBaseURL(), start, r.errOut) {
-		return srServerConfig{}, localServingStoreAuthority{}, fmt.Errorf("local proxy is unavailable; run '%s doctor'", r.programOrSubrouter())
+func (r srRunner) readyLocalServingServerWithAuthority(ctx context.Context) (srServerConfig, localServingStoreAuthority, error) {
+	if !serverHealthy(ctx, fallbackHTTPClient(), localBaseURL()) {
+		return srServerConfig{}, localServingStoreAuthority{}, fmt.Errorf("local proxy is unavailable; start it with 'subrouter serve'")
 	}
 	// Bind every new connection to a listener that proves this CLI's private
 	// account store before loading any credential that could later be attached
@@ -1006,14 +810,6 @@ type localServingStoreAuthority struct {
 	accountImportEnabled bool
 }
 
-func (r srRunner) localServingStoreAuthority(ctx context.Context, server srServerConfig) (localServingStoreAuthority, error) {
-	servingStore, err := localServingStore(r.store)
-	if err != nil {
-		return localServingStoreAuthority{}, err
-	}
-	return r.localServingStoreAuthorityForStore(ctx, server, servingStore)
-}
-
 func (r srRunner) localServingStoreAuthorityForStore(ctx context.Context, server srServerConfig, servingStore accounts.CodexStore) (localServingStoreAuthority, error) {
 	healthURL, err := healthURLFor(server.URL)
 	if err != nil {
@@ -1051,6 +847,9 @@ func (r srRunner) localServingStoreAuthorityForStore(ctx context.Context, server
 }
 
 func (r srRunner) namedRemoteServer(ctx context.Context, store srServerStore, name string) (srServerConfig, error) {
+	if isRetiredServerName(name) {
+		return srServerConfig{}, errRetiredTeamRouting
+	}
 	server, ok, err := store.find(name)
 	if err != nil {
 		return srServerConfig{}, err
@@ -1149,8 +948,6 @@ func (r srRunner) serverStatusFor(ctx context.Context, server srServerConfig) er
 	// of adding one round trip each after the table prints.
 	sections := r.startServerStatusSections(ctx, server,
 		srRunner.printDeploymentVisibilityStatus,
-		srRunner.printBedrockStatus,
-		srRunner.printAzureCodexStatus,
 		srRunner.printCodexCapacityStatus,
 		srRunner.printTokenUsageStatus,
 	)
@@ -1164,7 +961,6 @@ func (r srRunner) serverStatusFor(ctx context.Context, server srServerConfig) er
 		fmt.Fprintln(r.out, r.serverHeading(server))
 		displayUsageRowsPerGroup(r.out, rows)
 		printAccountCountSummary(r.out, rows)
-		printKimiCLIOnlyStatusHint(r.out, rows)
 		for _, section := range sections {
 			<-section.done
 			_, _ = r.out.Write(section.out.Bytes())
@@ -1482,42 +1278,35 @@ func subscriptionEnded(endsAt time.Time, enabled, available *bool, now time.Time
 
 func (r srRunner) account(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return r.cloudAccount(ctx, args)
+		args = []string{"list"}
 	}
-
-	remotePolicyCommand := func() error {
-		server, ok, err := r.selectedAccountAdminServer()
-		if err != nil {
-			return err
-		}
-		if !ok {
-			return fmt.Errorf("account policy commands require a selected self-hosted server; run %s remote use <name>", r.programOrSubrouter())
-		}
-		return r.accountPolicyCommand(ctx, server, args)
-	}
-
 	switch args[0] {
-	case "disable", "enable", "priority", "ends-at", "renews-at", "rename":
-		return remotePolicyCommand()
-	case "remove", "rm":
-		server, ok, err := r.selectedAccountAdminServer()
-		if err != nil {
+	case "list", "ls", "disable", "enable", "priority", "ends-at", "renews-at", "rename", "remove", "rm":
+	default:
+		return fmt.Errorf("usage: %s account <list|enable|disable|priority|ends-at|renews-at|remove|rename>", r.programOrSubrouter())
+	}
+	if strings.TrimSpace(os.Getenv("SUBROUTER_SERVER")) == "" {
+		if _, err := loadRoutingConfig(); err != nil {
 			return err
 		}
-		if ok {
-			return r.accountPolicyCommand(ctx, server, args)
-		}
-		return r.cloudAccount(ctx, args)
-	case "list", "ls":
-		server, ok, err := r.selectedAccountAdminServer()
-		if err != nil {
-			return err
-		}
+	}
+	server, ok, err := r.selectedAccountAdminServer()
+	if err != nil {
+		return err
+	}
+	if args[0] == "list" || args[0] == "ls" {
 		if ok {
 			return r.listServerAccounts(ctx, server, args[1:])
 		}
+		if _, err := loadRoutingConfig(); err != nil {
+			return err
+		}
+		return r.list(args[1:])
 	}
-	return r.cloudAccount(ctx, args)
+	if !ok {
+		return fmt.Errorf("account policy commands require a selected self-hosted server; run %s remote use <name>", r.programOrSubrouter())
+	}
+	return r.accountPolicyCommand(ctx, server, args)
 }
 
 func (r srRunner) accountPolicyCommand(ctx context.Context, server srServerConfig, args []string) error {

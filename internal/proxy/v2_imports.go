@@ -58,7 +58,7 @@ func (s Server) v2Imports(w http.ResponseWriter, r *http.Request) {
 		s.v2ClaudeWebBalance(w, r)
 		return
 	}
-	if s.AccountRef == nil || s.CredentialBroker != nil {
+	if s.AccountRef == nil {
 		piError(w, "", http.StatusServiceUnavailable, "import_unavailable", "Account import is unavailable")
 		return
 	}

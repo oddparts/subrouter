@@ -137,15 +137,11 @@ func TestGrokSignInAuthorizesThenPublishesWithoutPrintingIdentityOrTokens(t *tes
 	}
 }
 
-func TestRemoteAndHostedGrokAddAreExplicitlyUnsupported(t *testing.T) {
+func TestRemoteGrokAddIsExplicitlyUnsupported(t *testing.T) {
 	runner := srRunner{program: "sr", out: io.Discard}
 	remoteErr := runner.runRemoteAccountCommand(t.Context(), srServerConfig{Name: "test", URL: "https://example.invalid"}, []string{"add", "grok"})
 	if remoteErr == nil || !strings.Contains(remoteErr.Error(), "Grok subscription import is not available yet") || !strings.Contains(remoteErr.Error(), "sr remote use local") {
 		t.Fatalf("remote Grok error = %v", remoteErr)
-	}
-	hostedErr := runner.hostedAccountAdd(t.Context(), nil, []string{"grok"})
-	if hostedErr == nil || !strings.Contains(hostedErr.Error(), "hosted Grok subscription accounts are not supported yet") || !strings.Contains(hostedErr.Error(), "sr remote use local") {
-		t.Fatalf("hosted Grok error = %v", hostedErr)
 	}
 }
 
@@ -206,10 +202,6 @@ func TestAccountListRejectsUnsupportedOptionsInEveryMode(t *testing.T) {
 	for name, call := range map[string]func() error{
 		"local":  func() error { return runner.list(args) },
 		"remote": func() error { return runner.listServerAccounts(t.Context(), srServerConfig{}, args) },
-		"hosted": func() error {
-			_, err := runner.runTeamCredentialCommand(t.Context(), append([]string{"list"}, args...))
-			return err
-		},
 	} {
 		if err := call(); err == nil || !strings.Contains(err.Error(), "usage: sr list [--ids]") {
 			t.Fatalf("%s: got %v, want list usage error before reading accounts", name, err)
@@ -864,25 +856,6 @@ func TestFetchUsageRowsExcludesKimiCLICredentialWithoutRefreshingIt(t *testing.T
 	if !bytes.Equal(after, before) {
 		t.Fatal("status changed the interactive Kimi CLI credential bytes")
 	}
-	var out bytes.Buffer
-	printKimiCLIOnlyStatusHint(&out, nil)
-	if !strings.Contains(out.String(), "plain 'kimi' login is direct") || !strings.Contains(out.String(), "sr kimi") {
-		t.Fatalf("status hint is not actionable: %q", out.String())
-	}
-	out.Reset()
-	printKimiCLIOnlyStatusHint(&out, []srUsageRow{{
-		email: "kimi-code", provider: accounts.ProviderKimi, authMode: accounts.AuthModeOAuth,
-	}})
-	if !strings.Contains(out.String(), "Plain 'kimi' uses the local direct login") || !strings.Contains(out.String(), "sr kimi") || strings.Contains(out.String(), "sr kimi login") {
-		t.Fatalf("status did not distinguish direct and managed Kimi launchers: %q", out.String())
-	}
-	out.Reset()
-	printKimiCLIOnlyStatusHint(&out, []srUsageRow{{
-		email: "kimi:key", provider: accounts.ProviderKimi, authMode: accounts.AuthModeAPIKey,
-	}})
-	if !strings.Contains(out.String(), "routed Subrouter Kimi key pool") || !strings.Contains(out.String(), "sr kimi") || strings.Contains(out.String(), "sr kimi login") {
-		t.Fatalf("status did not recognize an API-key-only Kimi pool: %q", out.String())
-	}
 }
 
 func (fakeKimiUsageStore) Provider() accounts.Provider { return accounts.ProviderKimi }
@@ -932,93 +905,6 @@ func TestFetchUsageRowsDoesNotSendKimiAPIKeyToUnconfiguredVendorQuota(t *testing
 	}
 	if fetches != 0 {
 		t.Fatalf("standalone status sent Kimi API key to vendor quota endpoint %d time(s)", fetches)
-	}
-}
-
-func TestAutoImportIfEmptySkipsProviderOnlyOAuthInstallations(t *testing.T) {
-	for _, test := range []struct {
-		name string
-		kimi srKimiUsageStore
-		grok srGrokStore
-	}{
-		{
-			name: "Kimi",
-			kimi: fakeKimiUsageStore{accounts: []baseaccount.Account{{
-				ID: "kimi-subscription:work", Provider: baseaccount.ProviderKimi, AuthMode: baseaccount.AuthModeOAuth,
-			}}},
-		},
-		{
-			name: "Grok",
-			grok: &fakeGrokStore{account: baseaccount.Account{
-				ID: "grok-subscription", Provider: baseaccount.ProviderGrok, AuthMode: baseaccount.AuthModeOAuth,
-			}},
-		},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			root := t.TempDir()
-			t.Setenv("HOME", filepath.Join(root, "home"))
-			t.Setenv("SUBROUTER_STATE_DIR", filepath.Join(root, "state"))
-			store := accounts.CodexStore{Dir: filepath.Join(root, "codex", "accounts")}
-			var out bytes.Buffer
-			runner := srRunner{store: store, out: &out, kimi: test.kimi, grok: test.grok}
-			if err := runner.autoImportIfEmpty(t.Context()); err != nil {
-				t.Fatal(err)
-			}
-			if out.Len() != 0 {
-				t.Fatalf("provider-only status printed Codex import output: %q", out.String())
-			}
-			if _, err := os.Stat(filepath.Join(store.StoreDir(), ".account-generation")); !os.IsNotExist(err) {
-				t.Fatalf("provider-only status published a Codex mutation: %v", err)
-			}
-		})
-	}
-}
-
-func TestAutoImportIfEmptyDoesNotPublishMissingActiveCodexAuth(t *testing.T) {
-	root := t.TempDir()
-	t.Setenv("HOME", filepath.Join(root, "home"))
-	t.Setenv("CODEX_HOME", filepath.Join(root, "codex-home"))
-	t.Setenv("SUBROUTER_STATE_DIR", filepath.Join(root, "state"))
-	store := accounts.CodexStore{Dir: filepath.Join(root, "codex", "accounts")}
-	var out bytes.Buffer
-	runner := srRunner{
-		store: store, out: &out,
-		kimi: fakeKimiUsageStore{},
-		grok: &fakeGrokStore{},
-	}
-	if err := runner.autoImportIfEmpty(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if out.Len() != 0 {
-		t.Fatalf("missing active auth printed false import success: %q", out.String())
-	}
-	if _, err := os.Stat(filepath.Join(store.StoreDir(), ".account-generation")); !os.IsNotExist(err) {
-		t.Fatalf("missing active auth published a mutation: %v", err)
-	}
-}
-
-func TestAutoImportIfEmptyDoesNotPublishNonOAuthActiveCodexAuth(t *testing.T) {
-	root := t.TempDir()
-	t.Setenv("HOME", filepath.Join(root, "home"))
-	t.Setenv("SUBROUTER_STATE_DIR", filepath.Join(root, "state"))
-	if err := accounts.WriteActiveCodexAuth(accounts.CodexAuthFile{OpenAIAPIKey: "sk-test"}); err != nil {
-		t.Fatal(err)
-	}
-	store := accounts.CodexStore{Dir: filepath.Join(root, "codex", "accounts")}
-	var out bytes.Buffer
-	runner := srRunner{
-		store: store, out: &out,
-		kimi: fakeKimiUsageStore{},
-		grok: &fakeGrokStore{},
-	}
-	if err := runner.autoImportIfEmpty(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if out.Len() != 0 {
-		t.Fatalf("non-OAuth auth printed false import success: %q", out.String())
-	}
-	if _, err := os.Stat(filepath.Join(store.StoreDir(), ".account-generation")); !os.IsNotExist(err) {
-		t.Fatalf("non-OAuth auth published a mutation: %v", err)
 	}
 }
 
@@ -1786,50 +1672,6 @@ func TestLocalServingAPIIgnoresMalformedOptionalServerRegistry(t *testing.T) {
 	}
 }
 
-func TestReadyLocalServingServerStartsColdDaemon(t *testing.T) {
-	var healthy atomic.Bool
-	store := accounts.CodexStore{Dir: filepath.Join(t.TempDir(), "cli-state")}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
-		if request.URL.Path != "/_subrouter/health" {
-			http.NotFound(w, request)
-			return
-		}
-		if !healthy.Load() {
-			http.Error(w, "cold", http.StatusServiceUnavailable)
-			return
-		}
-		authorityID, err := accounts.StoreAuthorityID(store.Dir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		proof := ""
-		if challenge := request.Header.Get(accounts.StoreAuthorityChallengeHeader); challenge != "" {
-			proof, err = accounts.StoreAuthorityProof(store.Dir, challenge)
-			if err != nil {
-				t.Fatal(err)
-			}
-		}
-		_, _ = fmt.Fprintf(w, `{"ok":true,"account_store_id":%q,"account_store_proof":%q}`, authorityID, proof)
-	}))
-	defer server.Close()
-	attachPrivateLocalTestListener(t, server, store)
-	t.Setenv("SUBROUTER_LOCAL_BASE_URL", server.URL)
-
-	var starts atomic.Int32
-	runner := srRunner{store: store, errOut: io.Discard, client: server.Client()}
-	resolved, err := runner.readyLocalServingServer(t.Context(), func() error {
-		starts.Add(1)
-		healthy.Store(true)
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if starts.Load() != 1 || !sameEndpoint(resolved.URL, server.URL) {
-		t.Fatalf("ready local server = %+v starts=%d", resolved, starts.Load())
-	}
-}
-
 func TestLocalServingCommandsRejectUnattestedListenerBeforeAdminCredential(t *testing.T) {
 	for _, args := range [][]string{nil, {"list"}, {"status"}, {"reset"}} {
 		t.Run(fmt.Sprint(args), func(t *testing.T) {
@@ -1929,7 +1771,7 @@ func TestServingAPIAccountCommandDoesNotCaptureLocalOnlyCommands(t *testing.T) {
 			t.Fatalf("serving account command %q was not routed", command)
 		}
 	}
-	for _, command := range []string{"switch", "use", "g", "gui", "gui-switch", "gui-use", "pick", "import", "usage", "trace", "breadcrumbs", "why", "add-admin-key", "list-admin-keys", "remove-admin-key", "attach-project"} {
+	for _, command := range []string{"pick", "import", "usage", "trace", "breadcrumbs", "why", "add-admin-key", "list-admin-keys", "remove-admin-key", "attach-project"} {
 		if servingAPIAccountCommand(command) {
 			t.Fatalf("local-only command %q was captured by the serving API", command)
 		}
@@ -2107,29 +1949,7 @@ func TestSRAddKeyRejectsUnknownLocalProviderBeforePrompting(t *testing.T) {
 	}
 }
 
-func TestHostedAddKeyRejectsRegistryProviderInsteadOfReclassifyingIt(t *testing.T) {
-	var out bytes.Buffer
-	runner := srRunner{in: strings.NewReader(""), out: &out, errOut: &out}
-
-	handled, err := runner.runTeamCredentialCommand(context.Background(), []string{"add-key", "--provider", "openrouter"})
-	if !handled {
-		t.Fatal("hosted add-key command was not handled")
-	}
-	if err == nil || !strings.Contains(err.Error(), "hosted credential storage does not support openrouter API keys") {
-		t.Fatalf("error = %v, want explicit hosted OpenRouter rejection", err)
-	}
-}
-
-func TestHostedAntigravityManagementFailsClosed(t *testing.T) {
-	for _, command := range []string{"agy", "antigravity"} {
-		handled, err := (srRunner{}).runTeamCredentialCommand(context.Background(), []string{command, "add", "work"})
-		if !handled || err == nil || !strings.Contains(err.Error(), "hosted Antigravity profile management is not available") {
-			t.Fatalf("%s handled=%v err=%v", command, handled, err)
-		}
-	}
-}
-
-func TestUsageRowsKeepProviderAPIKeysOutOfCodexSwitching(t *testing.T) {
+func TestUsageRowsKeepProviderAPIKeysInTheirOwnProvider(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	store := accounts.DefaultCodexStore()
@@ -2148,9 +1968,6 @@ func TestUsageRowsKeepProviderAPIKeysOutOfCodexSwitching(t *testing.T) {
 	}
 	if len(rows) != 1 || rows[0].provider != accounts.ProviderOpenRouter {
 		t.Fatalf("usage rows = %+v, want one OpenRouter row", rows)
-	}
-	if err := ensureUsageRowSwitchable(rows[0]); err == nil {
-		t.Fatal("OpenRouter API key was switchable as an active Codex credential")
 	}
 }
 
@@ -2377,7 +2194,6 @@ func TestSRQwenHelpDocumentsGenericAccountLifecycle(t *testing.T) {
 		"sr remove <account>",
 		"sr qwen login [--console-account <email-or-label>] <account>",
 		"sr qwen label <account> <email-or-label>",
-		"sr qwen proxy [qwen args...]",
 		"console plan/quota metadata",
 	} {
 		if !strings.Contains(out.String(), want) {
@@ -2389,15 +2205,20 @@ func TestSRQwenHelpDocumentsGenericAccountLifecycle(t *testing.T) {
 	}
 }
 
-func TestKimiHelpSeparatesLocalLauncherFromRemoteManagement(t *testing.T) {
+func TestKimiHelpDocumentsManagement(t *testing.T) {
 	var out bytes.Buffer
 	runner := srRunner{out: &out}
 	if err := runner.kimiCommand(t.Context(), []string{"--help"}); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"sr kimi [--account", "sr kimi proxy"} {
+	for _, want := range []string{"sr kimi login", "sr kimi list", "sr kimi remove"} {
 		if !strings.Contains(out.String(), want) {
-			t.Fatalf("local Kimi help missing %q:\n%s", want, out.String())
+			t.Fatalf("Kimi help missing %q", want)
+		}
+	}
+	for _, retired := range []string{"--account", "sr kimi proxy"} {
+		if strings.Contains(out.String(), retired) {
+			t.Fatalf("Kimi help still advertises %q", retired)
 		}
 	}
 
@@ -2405,32 +2226,48 @@ func TestKimiHelpSeparatesLocalLauncherFromRemoteManagement(t *testing.T) {
 	if err := runner.kimiRemote(t.Context(), srServerConfig{Name: "remote"}, []string{"--help"}); err != nil {
 		t.Fatal(err)
 	}
-	for _, localOnly := range []string{"--account", "sr kimi proxy"} {
-		if strings.Contains(out.String(), localOnly) {
-			t.Fatalf("remote Kimi help advertises local-only %q:\n%s", localOnly, out.String())
-		}
-	}
 	if !strings.Contains(out.String(), "Managed profiles are stored on server remote") {
-		t.Fatalf("remote Kimi help omits server-scoped management:\n%s", out.String())
+		t.Fatalf("remote Kimi help omits server-scoped management")
 	}
 }
 
-func TestHelpDistinguishesNativeProxyLaunchersFromDirectCLIs(t *testing.T) {
+func TestRetiredKimiAndQwenLaunchers(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("SUBROUTER_SERVER", "local")
+
+	for provider, helpCommand := range map[string]string{
+		"kimi": "sr kimi list",
+		"qwen": "sr qwen subscription login",
+	} {
+		t.Run(provider, func(t *testing.T) {
+			var out bytes.Buffer
+			runner := srRunner{out: &out, errOut: &out}
+			if err := runner.run(t.Context(), []string{provider}); err != nil {
+				t.Fatalf("bare provider namespace: %v", err)
+			}
+			if !strings.Contains(out.String(), helpCommand) || strings.Contains(out.String(), "sr "+provider+" proxy") {
+				t.Fatalf("bare provider namespace did not show management help")
+			}
+			for _, retired := range []string{"proxy", "--account"} {
+				err := runner.run(t.Context(), []string{provider, retired})
+				if err == nil || !strings.Contains(err.Error(), "unknown") {
+					t.Fatalf("retired launcher form %q: %v", retired, err)
+				}
+			}
+		})
+	}
+}
+
+func TestHelpOmitsRetiredNativeProxyLaunchers(t *testing.T) {
 	for name, help := range map[string]string{
 		"sr":        srHelp,
 		"subrouter": usageText("subrouter"),
 	} {
-		for _, command := range []string{"qwen proxy", "kimi proxy"} {
-			if !strings.Contains(help, command) {
-				t.Errorf("%s help omits %q", name, command)
+		for _, command := range []string{"qwen proxy", "kimi proxy", "agy proxy"} {
+			if strings.Contains(help, command) {
+				t.Errorf("%s help still advertises %q", name, command)
 			}
-		}
-		nativeCommand := name + " agy"
-		if strings.Contains(help, "agy proxy") || !strings.Contains(help, nativeCommand) || !strings.Contains(strings.ToLower(help), "pooled") {
-			t.Errorf("%s help does not describe pooled AGY routing", name)
-		}
-		if !strings.Contains(help, "Gemini profiles (routing scaffold only)") {
-			t.Errorf("%s help does not disclose Gemini's scaffold-only state", name)
 		}
 	}
 }
@@ -2846,414 +2683,6 @@ func TestSRTraceShowsOAuthBreadcrumbs(t *testing.T) {
 	}
 }
 
-func TestSRSwitchAPIKeyWritesCodexAuthJSON(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("CODEX_HOME", filepath.Join(home, ".codex"))
-	store := accounts.DefaultCodexStore()
-	if err := store.SaveStored(accounts.StoredCodexAccount{
-		Email:   "apikey:paid",
-		AddedAt: time.Now().UTC().Format(time.RFC3339),
-		Auth: accounts.CodexAuthFile{
-			AuthMode:     "apikey",
-			OpenAIAPIKey: "sk-test",
-			Tokens:       &accounts.CodexTokens{IDToken: ""},
-		},
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	var out bytes.Buffer
-	runner := srRunner{store: store, in: strings.NewReader(""), out: &out, errOut: &out}
-	if err := runner.run(context.Background(), []string{"switch", "paid"}); err != nil {
-		t.Fatal(err)
-	}
-
-	body, err := os.ReadFile(filepath.Join(home, ".codex", "auth.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var active map[string]any
-	if err := json.Unmarshal(body, &active); err != nil {
-		t.Fatal(err)
-	}
-	if active["auth_mode"] != "apikey" {
-		t.Fatalf("auth_mode = %v, want apikey", active["auth_mode"])
-	}
-	if active["OPENAI_API_KEY"] != "sk-test" {
-		t.Fatalf("OPENAI_API_KEY = %v, want sk-test", active["OPENAI_API_KEY"])
-	}
-	if _, ok := active["tokens"]; ok {
-		t.Fatal("tokens should be stripped for API-key auth")
-	}
-	var openCodeAuth map[string]map[string]any
-	readJSONFile(t, filepath.Join(home, ".local", "share", "opencode", "auth.json"), &openCodeAuth)
-	if got := openCodeAuth["openai"]["type"]; got != "api" {
-		t.Fatalf("opencode API-key type = %v, want api", got)
-	}
-	if got := openCodeAuth["openai"]["key"]; got != "sk-test" {
-		t.Fatalf("opencode API key was not synced")
-	}
-	var piAuth map[string]map[string]any
-	readJSONFile(t, filepath.Join(home, ".pi", "agent", "auth.json"), &piAuth)
-	if got := piAuth["openai"]["type"]; got != "api_key" {
-		t.Fatalf("pi API-key type = %v, want api_key", got)
-	}
-	if got := piAuth["openai"]["key"]; got != "sk-test" {
-		t.Fatalf("pi API key was not synced")
-	}
-	if !strings.Contains(out.String(), "Switched to apikey:paid") {
-		t.Fatalf("missing switch confirmation:\n%s", out.String())
-	}
-}
-
-func TestSRSwitchPublishesOAuthIsolationDowngradeToRunningServer(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	store := accounts.DefaultCodexStore()
-	auth := testCodexAuth("isolated@example.test", "acct_isolated")
-	if err := store.SaveStored(accounts.StoredCodexAccount{
-		Email:                 "isolated@example.test",
-		AddedAt:               time.Now().UTC().Format(time.RFC3339),
-		OAuthCredentialOrigin: accounts.CodexOAuthOriginIsolatedServerLogin,
-		Auth:                  auth,
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	servingStore := store
-	servingStore.DisableActiveAuthSync = true
-	servingStore.RequireIsolatedOAuth = true
-	ref, err := proxy.OpenAccountRef(servingStore, agentclaude.Store{Dir: filepath.Join(home, "claude-store")}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	beforeGeneration := ref.Generation()
-	handler := (proxy.Server{AccountRef: ref}).Handler()
-
-	var out bytes.Buffer
-	runner := srRunner{store: store, in: strings.NewReader(""), out: &out, errOut: &out}
-	if err := runner.switchAccount(context.Background(), "isolated@example.test", srSwitchOptions{}); err != nil {
-		t.Fatal(err)
-	}
-
-	request := httptest.NewRequest(http.MethodGet, "http://subrouter.local/_subrouter/accounts", nil)
-	request.RemoteAddr = "127.0.0.1:12345"
-	request.Host = "127.0.0.1:31415"
-	response := httptest.NewRecorder()
-	handler.ServeHTTP(response, request)
-	if response.Code != http.StatusOK {
-		t.Fatalf("account reload status = %d, want 200: %s", response.Code, response.Body.String())
-	}
-	if got := ref.Generation(); got <= beforeGeneration {
-		t.Fatalf("running server generation = %d, want > %d after switch", got, beforeGeneration)
-	}
-
-	stored, ok, err := store.FindStored("isolated@example.test")
-	if err != nil || !ok {
-		t.Fatalf("stored account found = %v, err = %v", ok, err)
-	}
-	if stored.OAuthCredentialOrigin != accounts.CodexOAuthOriginInteractiveImport {
-		t.Fatalf("stored OAuth origin = %q, want interactive import", stored.OAuthCredentialOrigin)
-	}
-	active, ok, err := accounts.ReadActiveCodexAuth()
-	if err != nil || !ok {
-		t.Fatalf("active auth found = %v, err = %v", ok, err)
-	}
-	if active.Tokens == nil || active.Tokens.RefreshToken != auth.Tokens.RefreshToken {
-		t.Fatal("active auth does not contain switched credential")
-	}
-
-	loaded := ref.All()
-	if len(loaded) != 1 {
-		t.Fatalf("running server account count = %d, want one", len(loaded))
-	}
-	_, refreshErr := ref.Refresh(context.Background(), loaded[0])
-	var unisolated *accounts.CodexUnisolatedCredentialError
-	if !errors.As(refreshErr, &unisolated) {
-		t.Fatalf("running server refresh error = %v, want isolation rejection", refreshErr)
-	}
-}
-
-func TestSRSwitchDoesNotWriteActiveAuthOrDowngradeWhenPublicationFails(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("CODEX_HOME", filepath.Join(home, ".codex"))
-	store := accounts.DefaultCodexStore()
-	account := accounts.StoredCodexAccount{
-		Email:                 "isolated@example.test",
-		AddedAt:               time.Now().UTC().Format(time.RFC3339),
-		OAuthCredentialOrigin: accounts.CodexOAuthOriginIsolatedServerLogin,
-		Auth:                  testCodexAuth("isolated@example.test", "acct_isolated"),
-	}
-	if err := store.SaveStored(account); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Mkdir(filepath.Join(store.StoreDir(), ".account-generation"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-
-	var out bytes.Buffer
-	runner := srRunner{store: store, in: strings.NewReader(""), out: &out, errOut: &out}
-	if err := runner.switchAccount(context.Background(), account.Email, srSwitchOptions{}); err == nil {
-		t.Fatal("switch unexpectedly succeeded when generation publication failed")
-	}
-	stored, ok, err := store.FindStored(account.Email)
-	if err != nil || !ok {
-		t.Fatalf("stored account found = %v, err = %v", ok, err)
-	}
-	if stored.OAuthCredentialOrigin != accounts.CodexOAuthOriginIsolatedServerLogin {
-		t.Fatalf("stored OAuth origin = %q, want isolated server login", stored.OAuthCredentialOrigin)
-	}
-	if _, err := os.Stat(accounts.DefaultCodexAuthPath()); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("active auth was written despite publication failure: %v", err)
-	}
-}
-
-func TestSRSwitchDoesNotSyncActiveAuthWhenPublicationFails(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	store := accounts.DefaultCodexStore()
-	account := accounts.StoredCodexAccount{
-		Email:                 "isolated@example.test",
-		AddedAt:               time.Now().UTC().Format(time.RFC3339),
-		OAuthCredentialOrigin: accounts.CodexOAuthOriginIsolatedServerLogin,
-		Auth:                  testCodexAuth("isolated@example.test", "acct_isolated"),
-	}
-	if err := store.SaveStored(account); err != nil {
-		t.Fatal(err)
-	}
-	interactive := testCodexAuth("isolated@example.test", "acct_interactive")
-	if err := accounts.WriteActiveCodexAuth(interactive); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Mkdir(filepath.Join(store.StoreDir(), ".account-generation"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-
-	runner := srRunner{store: store, in: strings.NewReader(""), out: io.Discard, errOut: io.Discard}
-	if err := runner.switchAccount(context.Background(), account.Email, srSwitchOptions{}); err == nil {
-		t.Fatal("switch unexpectedly succeeded when active-sync publication failed")
-	}
-	stored, ok, err := store.FindStored(account.Email)
-	if err != nil || !ok {
-		t.Fatalf("stored account found = %v, err = %v", ok, err)
-	}
-	if stored.OAuthCredentialOrigin != accounts.CodexOAuthOriginIsolatedServerLogin {
-		t.Fatalf("stored OAuth origin = %q, want isolated server login", stored.OAuthCredentialOrigin)
-	}
-	if stored.Auth.Tokens == nil || stored.Auth.Tokens.RefreshToken != account.Auth.Tokens.RefreshToken {
-		t.Fatal("active auth was imported despite publication failure")
-	}
-	active, ok, err := accounts.ReadActiveCodexAuth()
-	if err != nil || !ok || active.Tokens == nil || active.Tokens.RefreshToken != interactive.Tokens.RefreshToken {
-		t.Fatal("publication failure changed the pre-existing active auth")
-	}
-}
-
-func TestSRSwitchDoesNotRefreshStoredAuthWhenPublicationFails(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	store := accounts.DefaultCodexStore()
-	auth := testCodexAuth("expired@example.test", "acct_expired")
-	auth.Tokens.AccessToken = testJWT(map[string]any{
-		"exp": time.Now().Add(-time.Hour).Unix(),
-		"https://api.openai.com/auth": map[string]any{
-			"chatgpt_account_id": "acct_expired",
-		},
-	})
-	account := accounts.StoredCodexAccount{
-		Email:   "expired@example.test",
-		AddedAt: time.Now().UTC().Format(time.RFC3339),
-		Auth:    auth,
-	}
-	if err := store.SaveStored(account); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Mkdir(filepath.Join(store.StoreDir(), ".account-generation"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	refreshRequests := 0
-	client := &http.Client{Transport: srRoundTripFunc(func(request *http.Request) (*http.Response, error) {
-		if request.URL.Host == "auth.openai.com" && request.URL.Path == "/oauth/token" {
-			refreshRequests++
-		}
-		return nil, errors.New("refresh endpoint should not be called")
-	})}
-
-	runner := srRunner{store: store, client: client, in: strings.NewReader(""), out: io.Discard, errOut: io.Discard}
-	if err := runner.switchAccount(context.Background(), account.Email, srSwitchOptions{}); err == nil {
-		t.Fatal("switch unexpectedly succeeded when refresh publication failed")
-	}
-	if refreshRequests != 0 {
-		t.Fatalf("refresh endpoint requests = %d, want zero", refreshRequests)
-	}
-	stored, ok, err := store.FindStored(account.Email)
-	if err != nil || !ok {
-		t.Fatalf("stored account found = %v, err = %v", ok, err)
-	}
-	if stored.Auth.Tokens == nil || stored.Auth.Tokens.RefreshToken != account.Auth.Tokens.RefreshToken {
-		t.Fatal("stored credential changed despite publication failure")
-	}
-}
-
-func TestSRSwitchDoesNotActivateStaleAuthAfterCommittedRefreshTeardownFails(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	store := accounts.DefaultCodexStore()
-
-	activeAccount := accounts.StoredCodexAccount{
-		Email:   "active@example.test",
-		AddedAt: time.Now().UTC().Format(time.RFC3339),
-		Auth:    testCodexAuth("active@example.test", "acct_active"),
-	}
-	if err := store.SaveStored(activeAccount); err != nil {
-		t.Fatal(err)
-	}
-	if err := accounts.WriteActiveCodexAuth(activeAccount.Auth); err != nil {
-		t.Fatal(err)
-	}
-
-	staleAuth := testCodexAuth("target@example.test", "acct_target")
-	staleAuth.Tokens.AccessToken = testJWT(map[string]any{
-		"exp": time.Now().Add(-time.Hour).Unix(),
-		"https://api.openai.com/auth": map[string]any{
-			"chatgpt_account_id": "acct_target",
-		},
-	})
-	target := accounts.StoredCodexAccount{
-		Email:   "target@example.test",
-		AddedAt: time.Now().UTC().Format(time.RFC3339),
-		Auth:    staleAuth,
-	}
-	if err := store.SaveStored(target); err != nil {
-		t.Fatal(err)
-	}
-
-	freshAccess := testJWT(map[string]any{
-		"exp": time.Now().Add(time.Hour).Unix(),
-		"https://api.openai.com/auth": map[string]any{
-			"chatgpt_account_id": "acct_target",
-		},
-	})
-	freshID := testJWT(map[string]any{
-		"exp":                         time.Now().Add(time.Hour).Unix(),
-		"email":                       target.Email,
-		"https://api.openai.com/auth": map[string]any{"chatgpt_user_id": "user:" + target.Email, "chatgpt_account_id": "acct_target"},
-	})
-	client := &http.Client{Transport: srRoundTripFunc(func(request *http.Request) (*http.Response, error) {
-		if request.URL.Host == "auth.openai.com" && request.URL.Path == "/oauth/token" {
-			return srJSONResponse(request, http.StatusOK, fmt.Sprintf(
-				`{"access_token":%q,"refresh_token":%q,"id_token":%q}`,
-				freshAccess, "fresh-refresh", freshID,
-			)), nil
-		}
-		return nil, errors.New("usage unavailable")
-	})}
-
-	teardownErr := errors.New("close account publication transaction")
-	var out bytes.Buffer
-	runner := srRunner{
-		store: store, client: client, in: strings.NewReader(""), out: &out, errOut: &out,
-		withCodexRefreshPublication: func(
-			ctx context.Context,
-			storeDir string,
-			mutate func(func() error) error,
-		) error {
-			if err := proxy.WithAccountDiskMutationPublication(ctx, storeDir, mutate); err != nil {
-				return err
-			}
-			return teardownErr
-		},
-	}
-
-	err := runner.switchAccount(context.Background(), target.Email, srSwitchOptions{})
-	if !errors.Is(err, teardownErr) {
-		t.Fatalf("switch error = %v, want committed-refresh teardown error", err)
-	}
-	stored, ok, err := store.FindStored(target.Email)
-	if err != nil || !ok {
-		t.Fatalf("stored target found = %v, err = %v", ok, err)
-	}
-	if stored.Auth.Tokens == nil || stored.Auth.Tokens.RefreshToken != "fresh-refresh" {
-		t.Fatalf("stored refresh token = %v, want committed fresh credential", stored.Auth.Tokens)
-	}
-	active, ok, err := accounts.ReadActiveCodexAuth()
-	if err != nil || !ok {
-		t.Fatalf("active auth found = %v, err = %v", ok, err)
-	}
-	if active.Tokens == nil || active.Tokens.RefreshToken != activeAccount.Auth.Tokens.RefreshToken {
-		t.Fatal("failed switch replaced active auth after refresh transaction teardown")
-	}
-	if _, err := os.Stat(filepath.Join(store.StoreDir(), ".account-generation")); err != nil {
-		t.Fatalf("committed refresh generation was not published: %v", err)
-	}
-	if strings.Contains(out.String(), "Switched to") {
-		t.Fatalf("failed switch reported success:\n%s", out.String())
-	}
-}
-func TestSRSwitchSyncsOpenCodeAndPiAuth(t *testing.T) {
-	home := t.TempDir()
-	xdgData := t.TempDir()
-	piDir := filepath.Join(home, "pi-agent")
-	t.Setenv("HOME", home)
-	t.Setenv("XDG_DATA_HOME", xdgData)
-	t.Setenv("PI_CODING_AGENT_DIR", piDir)
-
-	access := testJWT(map[string]any{
-		"exp": time.Now().Add(time.Hour).Unix(),
-		"https://api.openai.com/auth": map[string]any{
-			"chatgpt_account_id": "acct_test",
-		},
-	})
-	id := testJWT(map[string]any{
-		"exp":   time.Now().Add(time.Hour).Unix(),
-		"email": "sync@example.com",
-	})
-	store := accounts.DefaultCodexStore()
-	if err := store.SaveStored(accounts.StoredCodexAccount{
-		Email:   "sync@example.com",
-		AddedAt: time.Now().UTC().Format(time.RFC3339),
-		Auth: accounts.CodexAuthFile{Tokens: &accounts.CodexTokens{
-			AccessToken:  access,
-			RefreshToken: "refresh-test",
-			IDToken:      id,
-		}},
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	var out bytes.Buffer
-	runner := srRunner{store: store, in: strings.NewReader(""), out: &out, errOut: &out}
-	if err := runner.run(context.Background(), []string{"switch", "sync@example.com"}); err != nil {
-		t.Fatal(err)
-	}
-
-	var openCodeAuth map[string]map[string]any
-	readJSONFile(t, filepath.Join(xdgData, "opencode", "auth.json"), &openCodeAuth)
-	if got := openCodeAuth["openai"]["type"]; got != "oauth" {
-		t.Fatalf("opencode openai type = %v, want oauth", got)
-	}
-	if got := openCodeAuth["openai"]["access"]; got != access {
-		t.Fatalf("opencode access was not synced")
-	}
-	if got := openCodeAuth["openai"]["accountId"]; got != "acct_test" {
-		t.Fatalf("opencode accountId = %v, want acct_test", got)
-	}
-
-	var piAuth map[string]map[string]any
-	readJSONFile(t, filepath.Join(piDir, "auth.json"), &piAuth)
-	if got := piAuth["openai-codex"]["type"]; got != "oauth" {
-		t.Fatalf("pi openai-codex type = %v, want oauth", got)
-	}
-	if got := piAuth["openai-codex"]["access"]; got != access {
-		t.Fatalf("pi access was not synced")
-	}
-	if got := piAuth["openai-codex"]["accountId"]; got != "acct_test" {
-		t.Fatalf("pi accountId = %v, want acct_test", got)
-	}
-}
-
 func TestSRAddUsesIsolatedLoginAndLeavesActiveAccountUnchanged(t *testing.T) {
 	home := t.TempDir()
 	xdgData := t.TempDir()
@@ -3331,7 +2760,7 @@ func primeUsageRowsSnapshot(t *testing.T, runner srRunner) {
 	}
 }
 
-func TestSRAutoSwitchesWhenActiveAccountIsExhausted(t *testing.T) {
+func TestSRDefaultStatusDoesNotChangeActiveAuth(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 
@@ -3387,18 +2816,26 @@ func TestSRAutoSwitchesWhenActiveAccountIsExhausted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if email != "bob@example.com" {
-		t.Fatalf("active email = %q, want bob@example.com", email)
+	if email != "alice@example.com" {
+		t.Fatalf("active email = %q, want alice@example.com", email)
 	}
-	if !strings.Contains(out.String(), "Auto-switched to bob@example.com") {
-		t.Fatalf("missing auto-switch confirmation:\n%s", out.String())
+	if !strings.Contains(out.String(), "bob@example.com") {
+		t.Fatalf("missing account status:\n%s", out.String())
 	}
 	if strings.Contains(out.String(), "Switch to (#):") {
-		t.Fatalf("prompt should be skipped after auto-switch:\n%s", out.String())
+		t.Fatalf("status prompted for an account:\n%s", out.String())
+	}
+	bare := out.String()
+	out.Reset()
+	if err := runner.run(t.Context(), []string{"status"}); err != nil {
+		t.Fatal(err)
+	}
+	if out.String() != bare {
+		t.Fatalf("bare sr output:\n%s\nsr status output:\n%s", bare, out.String())
 	}
 }
 
-func TestSRPickSwitchesToRecommendedAccount(t *testing.T) {
+func TestSRPickReportsRecommendationWithoutChangingActiveAuth(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 
@@ -3454,18 +2891,18 @@ func TestSRPickSwitchesToRecommendedAccount(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if email != "bob@example.com" {
-		t.Fatalf("active email = %q, want bob@example.com", email)
+	if email != "alice@example.com" {
+		t.Fatalf("active email = %q, want alice@example.com", email)
 	}
-	if !strings.Contains(out.String(), "Picked recommended account: bob@example.com") {
-		t.Fatalf("missing pick confirmation:\n%s", out.String())
+	if !strings.Contains(out.String(), "Recommended account: bob@example.com") {
+		t.Fatalf("missing recommendation:\n%s", out.String())
 	}
 	if strings.Contains(out.String(), "alice@example.com") {
-		t.Fatalf("successful pick should only display the picked row:\n%s", out.String())
+		t.Fatalf("pick should only display the recommended account:\n%s", out.String())
 	}
 }
 
-func TestSRPickSucceedsWhenRecommendedActiveHasQuota(t *testing.T) {
+func TestSRPickReportsActiveAccountWhenItHasQuota(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 
@@ -3498,8 +2935,8 @@ func TestSRPickSucceedsWhenRecommendedActiveHasQuota(t *testing.T) {
 	if err := runner.run(context.Background(), []string{"pick"}); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "Already using recommended account: alice@example.com") {
-		t.Fatalf("missing already using confirmation:\n%s", out.String())
+	if !strings.Contains(out.String(), "Recommended account: alice@example.com") {
+		t.Fatalf("missing active account recommendation:\n%s", out.String())
 	}
 }
 
@@ -3553,7 +2990,7 @@ func TestSRPickFailsWhenNoRecommendedAccountHasQuota(t *testing.T) {
 	}
 }
 
-func TestSRDefaultShowsCookedAccountAndDoesNotPromptWhenAllCooked(t *testing.T) {
+func TestSRDefaultShowsCookedAccountWhenAllCooked(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 
@@ -3592,14 +3029,8 @@ func TestSRDefaultShowsCookedAccountAndDoesNotPromptWhenAllCooked(t *testing.T) 
 	}
 
 	got := out.String()
-	if !strings.Contains(got, "All of your OAuth accounts are cooked") {
-		t.Fatalf("missing all-cooked warning:\n%s", got)
-	}
 	if !strings.Contains(got, "active, cooked") || !strings.Contains(got, "cooked, canno") {
 		t.Fatalf("missing cooked row state:\n%s", got)
-	}
-	if strings.Contains(got, "Switch to (#):") {
-		t.Fatalf("should not prompt when all OAuth accounts are cooked:\n%s", got)
 	}
 }
 
@@ -3648,14 +3079,11 @@ func TestSRDefaultShowsTemporarilyCookedAccountWhenShortWindowConsumed(t *testin
 	if !strings.Contains(got, "temp cooked") {
 		t.Fatalf("missing temporarily cooked reason:\n%s", got)
 	}
-	if strings.Contains(got, "active, cooked") || strings.Contains(got, "All of your OAuth accounts are cooked") {
+	if strings.Contains(got, "active, cooked") {
 		t.Fatalf("short-window saturation should not be treated as permanently cooked:\n%s", got)
 	}
 	if strings.Contains(got, "recommended") {
 		t.Fatalf("temporarily cooked account should not be recommended:\n%s", got)
-	}
-	if strings.Contains(got, "Switch to (#):") {
-		t.Fatalf("should not prompt when every OAuth account is unavailable for new sessions:\n%s", got)
 	}
 }
 
@@ -3679,180 +3107,7 @@ func TestModelScopedShortWindowDoesNotTemporarilyCookWholeAccount(t *testing.T) 
 
 	tempCooked, reason := tempCookedFromWindows(windows)
 	if tempCooked {
-		t.Fatalf("account should remain switchable when only a model-scoped short window is exhausted (reason=%q)", reason)
-	}
-}
-
-func TestSRInteractiveRefusesTemporarilyCookedSelection(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-
-	store := accounts.DefaultCodexStore()
-	activeAuth := testCodexAuth("active@example.com", "acct_active")
-	tempCookedAuth := testCodexAuth("temp@example.com", "acct_temp")
-	for email, auth := range map[string]accounts.CodexAuthFile{
-		"active@example.com": activeAuth,
-		"temp@example.com":   tempCookedAuth,
-	} {
-		if err := store.SaveStored(accounts.StoredCodexAccount{
-			Email:   email,
-			AddedAt: time.Now().UTC().Format(time.RFC3339),
-			Auth:    auth,
-		}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := accounts.WriteActiveCodexAuth(activeAuth); err != nil {
-		t.Fatal(err)
-	}
-
-	var out bytes.Buffer
-	runner := srRunner{
-		store:  store,
-		in:     strings.NewReader("2\n"),
-		out:    &out,
-		errOut: &out,
-		client: &http.Client{Transport: srRoundTripFunc(func(req *http.Request) (*http.Response, error) {
-			token := strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer ")
-			if token == tempCookedAuth.Tokens.AccessToken {
-				return usageResponseWindows(100, 20), nil
-			}
-			return usageResponseWindows(0, 20), nil
-		})},
-	}
-
-	err := runner.run(context.Background(), nil)
-	if err == nil || !strings.Contains(err.Error(), "account is temporarily cooked") {
-		t.Fatalf("err = %v, want temporarily cooked refusal", err)
-	}
-
-	active, ok, err := accounts.ReadActiveCodexAuth()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !ok {
-		t.Fatal("missing active auth")
-	}
-	email, err := accounts.ExtractEmailFromJWT(active.Tokens.IDToken)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if email != "active@example.com" {
-		t.Fatalf("active email = %q, want active@example.com", email)
-	}
-}
-
-func TestSRInteractiveRefusesCookedSelection(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-
-	store := accounts.DefaultCodexStore()
-	activeAuth := testCodexAuth("active@example.com", "acct_active")
-	cookedAuth := testCodexAuth("cooked@example.com", "acct_cooked")
-	for email, auth := range map[string]accounts.CodexAuthFile{
-		"active@example.com": activeAuth,
-		"cooked@example.com": cookedAuth,
-	} {
-		if err := store.SaveStored(accounts.StoredCodexAccount{
-			Email:   email,
-			AddedAt: time.Now().UTC().Format(time.RFC3339),
-			Auth:    auth,
-		}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := accounts.WriteActiveCodexAuth(activeAuth); err != nil {
-		t.Fatal(err)
-	}
-
-	var out bytes.Buffer
-	runner := srRunner{
-		store:  store,
-		in:     strings.NewReader("2\n"),
-		out:    &out,
-		errOut: &out,
-		client: &http.Client{Transport: srRoundTripFunc(func(req *http.Request) (*http.Response, error) {
-			token := strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer ")
-			if token == cookedAuth.Tokens.AccessToken {
-				return usageResponseWindows(0, 100), nil
-			}
-			return usageResponseWindows(0, 0), nil
-		})},
-	}
-
-	err := runner.run(context.Background(), nil)
-	if err == nil || !strings.Contains(err.Error(), "account is cooked") {
-		t.Fatalf("err = %v, want cooked refusal", err)
-	}
-
-	active, ok, err := accounts.ReadActiveCodexAuth()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !ok {
-		t.Fatal("missing active auth")
-	}
-	email, err := accounts.ExtractEmailFromJWT(active.Tokens.IDToken)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if email != "active@example.com" {
-		t.Fatalf("active email = %q, want active@example.com", email)
-	}
-}
-
-func TestSRSwitchRefusesCookedAccount(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-
-	store := accounts.DefaultCodexStore()
-	activeAuth := testCodexAuth("active@example.com", "acct_active")
-	cookedAuth := testCodexAuth("cooked@example.com", "acct_cooked")
-	for email, auth := range map[string]accounts.CodexAuthFile{
-		"active@example.com": activeAuth,
-		"cooked@example.com": cookedAuth,
-	} {
-		if err := store.SaveStored(accounts.StoredCodexAccount{
-			Email:   email,
-			AddedAt: time.Now().UTC().Format(time.RFC3339),
-			Auth:    auth,
-		}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := accounts.WriteActiveCodexAuth(activeAuth); err != nil {
-		t.Fatal(err)
-	}
-
-	var out bytes.Buffer
-	runner := srRunner{
-		store:  store,
-		in:     strings.NewReader(""),
-		out:    &out,
-		errOut: &out,
-		client: &http.Client{Transport: srRoundTripFunc(func(req *http.Request) (*http.Response, error) {
-			return usageResponseWindows(0, 100), nil
-		})},
-	}
-
-	err := runner.run(context.Background(), []string{"switch", "cooked@example.com"})
-	if err == nil || !strings.Contains(err.Error(), "account is cooked") {
-		t.Fatalf("err = %v, want cooked refusal", err)
-	}
-
-	active, ok, err := accounts.ReadActiveCodexAuth()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !ok {
-		t.Fatal("missing active auth")
-	}
-	email, err := accounts.ExtractEmailFromJWT(active.Tokens.IDToken)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if email != "active@example.com" {
-		t.Fatalf("active email = %q, want active@example.com", email)
+		t.Fatalf("account should remain available when only a model-scoped short window is exhausted (reason=%q)", reason)
 	}
 }
 
@@ -4954,30 +4209,6 @@ func TestDisplayUsageRowsIgnoresDetailedModeEnv(t *testing.T) {
 	}
 }
 
-func TestParseSRSwitchArgs(t *testing.T) {
-	selector, opts, err := parseSRSwitchArgs([]string{"a@example.com", "--restart-gui"}, srSwitchOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if selector != "a@example.com" {
-		t.Fatalf("selector = %q", selector)
-	}
-	if !opts.restartCodexGUI {
-		t.Fatal("restartCodexGUI should be true")
-	}
-}
-
-func readJSONFile(t *testing.T, path string, out any) {
-	t.Helper()
-	body, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := json.Unmarshal(body, out); err != nil {
-		t.Fatal(err)
-	}
-}
-
 func testJWT(claims map[string]any) string {
 	header, _ := json.Marshal(map[string]string{"alg": "none", "typ": "JWT"})
 	payload, _ := json.Marshal(claims)
@@ -5500,7 +4731,7 @@ func TestColdSnapshotDoesNotRecommendUnknownOAuthAccount(t *testing.T) {
 	var out bytes.Buffer
 	runner.out = &out
 	runner.errOut = &out
-	if err := runner.pick(t.Context(), srSwitchOptions{}); err == nil || !strings.Contains(err.Error(), "usage measurements are pending") {
+	if err := runner.pick(t.Context()); err == nil || !strings.Contains(err.Error(), "usage measurements are pending") {
 		t.Fatalf("cold pick error=%v, want pending measurements", err)
 	}
 	if _, active, err := accounts.ReadActiveCodexAuth(); err != nil || active {

@@ -47,7 +47,7 @@ func piResponseAccounting(w http.ResponseWriter, account, kind string) piAccount
 
 func (a *piAccounting) estimateClaude(usage *tokenUsageAccumulator) {
 	tokens, model, ok := usage.result()
-	if !ok || bedrockPriceFor(model).input == 0 {
+	if !ok || claudeAPIListPrices(model).input == 0 {
 		return
 	}
 	a.Cost = piCost{Kind: "estimated", Debits: []piDebit{{

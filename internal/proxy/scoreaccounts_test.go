@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"oddparts.dev/subrouter/internal/accounts"
+	agentclaude "oddparts.dev/subrouter/internal/agents/claude"
 	"oddparts.dev/subrouter/selectacct"
 )
 
@@ -134,7 +135,7 @@ func TestAntigravityFamilyQuotaRoutesWithoutCollapsingOtherFamily(t *testing.T) 
 	}
 }
 
-func TestAntigravityPoolModelAndTenantLeaseUseSameFamilies(t *testing.T) {
+func TestAntigravityPoolModelUsesProviderFamilies(t *testing.T) {
 	for _, test := range []struct{ model, want string }{
 		{"gemini-3.1-pro", "gemini"},
 		{"claude-sonnet-4.5", "claude-gpt"},
@@ -143,10 +144,6 @@ func TestAntigravityPoolModelAndTenantLeaseUseSameFamilies(t *testing.T) {
 	} {
 		if got := antigravityFamilyPoolModel(test.model); got != test.want {
 			t.Fatalf("antigravityFamilyPoolModel(%q) = %q, want %q", test.model, got, test.want)
-		}
-		wantLease := selectacct.ModelKey(test.want)
-		if got := tenantCredentialLeasePoolModel(accounts.ProviderAntigravity, test.model); got != wantLease {
-			t.Fatalf("tenant pool(%q) = %q, want %q", test.model, got, wantLease)
 		}
 	}
 }
@@ -209,9 +206,6 @@ func TestAntigravityLegacyModelsUseExactPoolsWithinOneFamily(t *testing.T) {
 	if scheduler.ForModel("claude-opus-4.1").Exhausted(accounts.ProviderAntigravity, "mixed") {
 		t.Fatal("Sonnet exhaustion collapsed healthy exact Opus pool")
 	}
-	if got := tenantCredentialLeasePoolModel(accounts.ProviderAntigravity, "claude-opus-4.1", scheduler); got != selectacct.ModelKey("claude-opus-4.1") {
-		t.Fatalf("tenant exact pool = %q", got)
-	}
 }
 
 func TestAntigravityLegacyModelMissingOnOneAccountRemainsUnknown(t *testing.T) {
@@ -255,9 +249,6 @@ func TestAntigravityPoolMappingIgnoresClaudeExactPoolCollision(t *testing.T) {
 	})
 	if err != nil || picked.ID != "agy-healthy" {
 		t.Fatalf("picked %+v err=%v, want healthy family account", picked, err)
-	}
-	if got := tenantCredentialLeasePoolModel(accounts.ProviderAntigravity, "claude-sonnet-4.5", scheduler); got != selectacct.ModelKey("claude-gpt") {
-		t.Fatalf("tenant pool = %q, want AGY family", got)
 	}
 }
 
@@ -449,5 +440,37 @@ func TestAccountRefReplaceDoesNotClobberAcrossProviders(t *testing.T) {
 	}
 	if claude == nil || claude.Token != "claude-tok-2" {
 		t.Fatalf("Claude entry not updated: %+v", claude)
+	}
+}
+
+func TestReloadAccountsRefreshesLocalScores(t *testing.T) {
+	store := accounts.CodexStore{Dir: t.TempDir()}
+	stored := proxyStoredOAuthAccount("local@example.com", "local", time.Now().Add(time.Hour))
+	if err := store.SaveStored(stored); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := store.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return usageOKResponse(), nil
+	})}
+	ref := NewAccountRef(store, loaded, client)
+	ref.claudeStore = agentclaude.Store{Dir: t.TempDir()}
+	refreshes := 0
+	server := Server{
+		AccountRef:   ref,
+		SchedulerRef: selectacct.NewSchedulerRef(selectacct.NewScheduler(nil)),
+		RefreshAccountFn: func(_ context.Context, account accounts.Account) (accounts.Account, error) {
+			refreshes++
+			return account, nil
+		},
+	}
+	if _, _, err := server.reloadAccounts(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if refreshes != 1 {
+		t.Fatalf("local account refreshes = %d, want 1", refreshes)
 	}
 }

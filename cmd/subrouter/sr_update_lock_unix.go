@@ -11,9 +11,7 @@ import (
 // errUpdateLockBusy reports that another update or deployment holds the lease.
 var errUpdateLockBusy = errors.New("lock is held")
 
-// tryLockUpdateLease takes a non-blocking BSD flock on path, the same kernel
-// lease the macOS deploy scripts take through mutation-lease-lib.sh, so an
-// update never interleaves with a migration, a rollback or another update.
+// tryLockUpdateLease keeps concurrent client updates from replacing the same binary.
 func tryLockUpdateLease(path string) (func(), error) {
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {

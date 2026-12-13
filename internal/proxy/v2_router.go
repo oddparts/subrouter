@@ -66,8 +66,6 @@ func init() {
 		{"POST", "/p/{provider}/chat/completions", "pool", claudeCodeAPIChat, Server.v2Native},
 		{"GET", "/usage", "read", "", Server.v2Native},
 
-		{"POST", "/p/bedrock/native/model/{model}/invoke", "pool", "", Server.v2Compat},
-		{"POST", "/p/bedrock/native/model/{model}/invoke-with-response-stream", "pool", "", Server.v2Compat},
 		{"POST", "/p/antigravity/native/v1internal:generateContent", "pool", "", Server.v2Compat},
 		{"POST", "/p/antigravity/native/v1internal:streamGenerateContent", "pool", "", Server.v2Compat},
 		{"GET", "/c/claude-code/v1/models", "pool", "", Server.v2Compat},
@@ -79,7 +77,6 @@ func init() {
 		{"GET", "/accounts/{id}/usage", "read", "", Server.v2Accounts},
 
 		{"GET", "/usage/tokens", "operator", "", Server.v2Reports},
-		{"GET", "/usage/costs", "operator", "", Server.v2Reports},
 		{"GET", "/usage/devices", "operator", "", Server.v2Reports},
 		{"GET", "/sessions", "manage", "", Server.v2Reports},
 		{"GET", "/sessions/{agent}/{session_id}", "read", "", Server.v2Reports},
@@ -105,8 +102,6 @@ func init() {
 		{"POST", "/admin/tenants", "operator", "", nil},
 		{"POST", "/admin/tenants/{tenant}/keys", "operator", "", nil},
 		{"DELETE", "/admin/tenants/{tenant}/keys/{key}", "operator", "", nil},
-		{"POST", "/auth/stack", "stack", "", nil},
-		{"DELETE", "/auth/stack/tenant", "stack", "", nil},
 
 		{"GET", "/diagnostics/errors", "operator", "", Server.v2Diagnostics},
 		{"GET", "/diagnostics/account-state", "operator", "", Server.v2Diagnostics},
@@ -335,6 +330,10 @@ func (s Server) serveV2(w http.ResponseWriter, r *http.Request, op v2Route) {
 	}
 	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("X-Subrouter-Request-ID", rand.Text())
+	if retiredLeaseCredential(r) {
+		piError(w, op.api, http.StatusUnauthorized, "authentication_error", "Session lease credentials have been removed")
+		return
+	}
 	if !s.v2Allowed(r, op) {
 		status := 401
 		if s.localProxyAuthorized(r) {
@@ -345,10 +344,6 @@ func (s Server) serveV2(w http.ResponseWriter, r *http.Request, op v2Route) {
 	}
 	if op.global() {
 		v2Unknown(w, r)
-		return
-	}
-	if _, presented := presentedSessionLeaseToken(r); (presented || s.RequireSessionLease) && !strings.HasPrefix(op.path, "/c/claude-code/") {
-		s.v2Lease(w, r, op)
 		return
 	}
 	if op.idempotent() {

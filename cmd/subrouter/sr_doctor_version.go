@@ -3,7 +3,10 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,51 +18,41 @@ import (
 // doctorTeamPlistGlob finds team LaunchDaemons; tests point it at a temp dir.
 var doctorTeamPlistGlob = teamLaunchDaemonGlob
 
-// doctorVersionChecks compares this CLI's build with the daemon's (from
-// /_subrouter/health) and, on a team host, reports whether worker autoupdate
-// is pinned. Neither is blocking: a skewed or pinned host still routes.
-func doctorVersionChecks(ctx context.Context, baseURL string) []doctorCheck {
+func doctorVersionChecks(health doctorHealthView, ok, local bool) []doctorCheck {
 	program := programBase()
 	cli := buildversion.Version()
-	teamPlists, _ := filepath.Glob(doctorTeamPlistGlob)
-	fix := fmt.Sprintf("run '%s update'", program)
-	if len(teamPlists) > 0 {
-		fix = "migrate this team host to an Ansible-managed container"
+	fix := fmt.Sprintf("update the CLI with '%s update' or update the server", program)
+	var teamPlists []string
+	if local {
+		teamPlists, _ = filepath.Glob(doctorTeamPlistGlob)
+		if len(teamPlists) > 0 {
+			fix = "migrate this team host to an Ansible-managed container"
+		}
 	}
-
 	var checks []doctorCheck
-	probe := &updater{healthBaseURL: baseURL}
-	health, ok := probe.daemonHealth(ctx)
-	daemon := health.Version
+	server := health.Version
 	switch {
 	case !ok:
-		checks = append(checks, doctorCheck{"ok", "version", fmt.Sprintf("CLI %s (daemon not answering)", displayVersion(cli))})
-	case daemon == "":
-		checks = append(checks, doctorCheck{"warn", "version", fmt.Sprintf("CLI %s; the daemon predates version reporting; %s", displayVersion(cli), fix)})
-	case sameVersion(cli, daemon):
-		checks = append(checks, doctorCheck{"ok", "version", fmt.Sprintf("%s (CLI and daemon)", displayVersion(cli))})
+		checks = append(checks, doctorCheck{"ok", "version", fmt.Sprintf("CLI %s (server unreachable)", displayVersion(cli))})
+	case server == "":
+		checks = append(checks, doctorCheck{"warn", "version", fmt.Sprintf("CLI %s; the server predates version reporting; %s", displayVersion(cli), fix)})
+	case sameVersion(cli, server):
+		checks = append(checks, doctorCheck{"ok", "version", fmt.Sprintf("%s (CLI and server)", displayVersion(cli))})
 	default:
-		checks = append(checks, doctorCheck{"warn", "version", fmt.Sprintf("CLI %s, daemon %s; %s", displayVersion(cli), displayVersion(daemon), fix)})
+		checks = append(checks, doctorCheck{"warn", "version", fmt.Sprintf("CLI %s, server %s; %s", displayVersion(cli), displayVersion(server), fix)})
 	}
 	clientInfo := buildversion.Get()
 	if strings.Contains(clientInfo.Mainline, "local") || clientInfo.Mainline == "unknown" {
 		checks = append(checks, doctorCheck{"warn", "client build provenance", fmt.Sprintf("CLI %s (%s); run '%s update'", displayVersion(cli), clientInfo.Mainline, program)})
 	}
 	if ok && (health.Build.Mainline == "unknown" || strings.Contains(health.Build.Mainline, "local")) {
-		checks = append(checks, doctorCheck{"warn", "build provenance", fmt.Sprintf("server %s (%s); deploy a stamped release before promoting it", displayVersion(daemon), health.Build.Mainline)})
+		checks = append(checks, doctorCheck{"warn", "build provenance", fmt.Sprintf("server %s (%s); deploy a stamped release before promoting it", displayVersion(server), health.Build.Mainline)})
 	} else if ok && health.Build.Mainline != "" {
-		checks = append(checks, doctorCheck{"ok", "build provenance", fmt.Sprintf("%s at %s", displayVersion(daemon), health.Build.Mainline)})
+		checks = append(checks, doctorCheck{"ok", "build provenance", fmt.Sprintf("%s at %s", displayVersion(server), health.Build.Mainline)})
 	}
 	if text := releaseStatusText(health.Release, time.Now()); ok && text != "" {
-		// A supervised team host reports its post-upgrade bake. A rollback
-		// is the one state a human should look at.
 		status := "ok"
-		if health.Release.State == "rolled_back" {
-			status = "warn"
-			text += ""
-		}
-		if health.Release.State == "aborted" {
-			// A canary the supervisor's gate stopped; the incumbent serves.
+		if health.Release.State == "rolled_back" || health.Release.State == "aborted" {
 			status = "warn"
 		}
 		checks = append(checks, doctorCheck{status, "release", text})
@@ -83,6 +76,32 @@ func doctorVersionChecks(ctx context.Context, baseURL string) []doctorCheck {
 		}
 	}
 	return checks
+}
+
+type doctorHealthView struct {
+	Version string              `json:"version"`
+	Release *releaseStateView   `json:"release"`
+	Build   buildVisibilityView `json:"build"`
+}
+
+func readDoctorHealth(ctx context.Context, client *http.Client, baseURL string) (health doctorHealthView, ok bool) {
+	healthURL, err := healthURLFor(baseURL)
+	if err != nil {
+		return health, false
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, healthURL, nil)
+	if err != nil {
+		return health, false
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return health, false
+	}
+	defer resp.Body.Close()
+	_ = json.NewDecoder(io.LimitReader(resp.Body, 256<<10)).Decode(&health)
+	return health, resp.StatusCode == http.StatusOK
 }
 
 // firstLine returns the first line of path, or "" when it cannot be read (the

@@ -231,7 +231,7 @@ func TestCodexWebSocketOverloadRerouteIgnoresConversationSize(t *testing.T) {
 			}))
 			defer upstream.Close()
 			upstreamURL, _ := url.Parse(upstream.URL)
-			server := codexEgressServer(t, upstreamURL, nil, 2)
+			server := codexPoolTestServer(t, upstreamURL, 2)
 			server.CodexOverloadFailover = &CodexOverloadFailoverConfig{Enabled: tc.failover}
 			server.codexWebSocketTurnRetryDelay = noTurnRetryDelay
 			server.SchedulerRef = selectacct.NewSchedulerRef(server.Scheduler)

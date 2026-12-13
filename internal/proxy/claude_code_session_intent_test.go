@@ -13,7 +13,7 @@ import (
 	"oddparts.dev/subrouter/internal/accounts"
 )
 
-func ccSessionIntentTestServer(t *testing.T, required bool) (http.Handler, *AccountRef, accounts.Account, *sessionLeaseStore, *atomic.Int32, *atomic.Int32) {
+func ccSessionIntentTestServer(t *testing.T) (http.Handler, *AccountRef, accounts.Account, *atomic.Int32, *atomic.Int32) {
 	t.Helper()
 	coded, claude := &atomic.Int32{}, &atomic.Int32{}
 
@@ -41,15 +41,14 @@ func ccSessionIntentTestServer(t *testing.T, required bool) (http.Handler, *Acco
 	account := accounts.Account{ID: "oauth", Provider: accounts.ProviderCodex, AuthMode: accounts.AuthModeOAuth, Token: "fake-oauth-old", CredentialVersion: "grant-old", AccountID: "chatgpt-fake"}
 	ref := &AccountRef{store: accounts.CodexStore{Dir: t.TempDir()}, accounts: []accounts.Account{account, {ID: "claude-key", Provider: accounts.ProviderClaude, AuthMode: accounts.AuthModeAPIKey, Token: "fake-claude-key"}}}
 	joinCCFixtureHealthWrites(t, ref)
-	leases := newSessionLeaseStore()
-	s := Server{ClaudeCodeClassifyWithSessionModel: true, AccountRef: ref, RequireSessionLease: required, sessionLeases: leases, CodexUpstream: mustParseURL(t, up.URL+"/coded"), ClaudeUpstream: mustParseURL(t, up.URL+"/claude"), Sessions: newSessionStore(t), RefreshAccountFn: func(_ context.Context, a accounts.Account) (accounts.Account, error) { return a, nil }}
+	s := Server{ClaudeCodeClassifyWithSessionModel: true, AccountRef: ref, CodexUpstream: mustParseURL(t, up.URL+"/coded"), ClaudeUpstream: mustParseURL(t, up.URL+"/claude"), Sessions: newSessionStore(t), RefreshAccountFn: func(_ context.Context, a accounts.Account) (accounts.Account, error) { return a, nil }}
 	h := s.Handler()
 	t.Cleanup(claudeCodeBackground.Wait)
-	return h, ref, account, leases, coded, claude
+	return h, ref, account, coded, claude
 }
 
 func TestClaudeCodeClassifierKeepsIntentAcrossCredentialRotation(t *testing.T) {
-	h, ref, account, _, coded, claude := ccSessionIntentTestServer(t, false)
+	h, ref, account, coded, claude := ccSessionIntentTestServer(t)
 	headers := map[string]string{"X-Claude-Code-Session-Id": "review-session"}
 	first := ccPost(t, h, `{"model":"claude-sr.codex.gpt-test","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, headers)
 	if first.Code != 200 {
@@ -64,26 +63,8 @@ func TestClaudeCodeClassifierKeepsIntentAcrossCredentialRotation(t *testing.T) {
 	}
 }
 
-func TestClaudeCodeClassifierResolvesMainModelBeforeLeaseModelCheck(t *testing.T) {
-	h, _, account, leases, coded, claude := ccSessionIntentTestServer(t, true)
-	lease, err := leases.put(sessionLease{ScopeKey: "scope", AccountID: account.ID, Provider: account.Provider, AuthMode: account.AuthMode, Model: "gpt-test", Agent: "pi", SessionKey: "bound-session"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	headers := map[string]string{"X-Claude-Code-Session-Id": "review-session", "X-Subrouter-Lease": lease.Token}
-	first := ccPost(t, h, `{"model":"claude-sr.codex.gpt-test","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, headers)
-	if first.Code != 200 {
-		t.Fatalf("leased main request=%d: %s", first.Code, first.Body.String())
-	}
-	classifier := `{"model":"claude-haiku-5-5","max_tokens":64,"system":[{"type":"text","text":"` + classifierPreamble + `. Rules."}],"messages":[{"role":"user","content":"judge"}]}`
-	second := ccPost(t, h, classifier, headers)
-	if second.Code != 200 || coded.Load() != 2 || claude.Load() != 0 {
-		t.Fatalf("leased classifier rejected before effective-model resolution: status=%d coded=%d defaultClaude=%d body=%s", second.Code, coded.Load(), claude.Load(), strings.TrimSpace(second.Body.String()))
-	}
-}
-
 func TestClaudeCodeRememberedIntentCannotBypassAccountRemoval(t *testing.T) {
-	h, ref, _, _, coded, claude := ccSessionIntentTestServer(t, false)
+	h, ref, _, coded, claude := ccSessionIntentTestServer(t)
 	headers := map[string]string{"X-Claude-Code-Session-Id": "review-session"}
 	first := ccPost(t, h, `{"model":"claude-sr.codex.gpt-test","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, headers)
 	if first.Code != 200 {
@@ -106,33 +87,8 @@ func TestClaudeCodeRememberedIntentCannotBypassAccountRemoval(t *testing.T) {
 	}
 }
 
-func TestClaudeCodeClassifierIntentSurvivesLeaseRenewal(t *testing.T) {
-	h, _, account, leases, coded, claude := ccSessionIntentTestServer(t, true)
-	lease, err := leases.put(sessionLease{ScopeKey: "scope", AccountID: account.ID, Provider: account.Provider, AuthMode: account.AuthMode, Model: "gpt-test", Agent: "pi", SessionKey: "bound-session"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	headers := map[string]string{"X-Claude-Code-Session-Id": "session", "X-Subrouter-Lease": lease.Token}
-	first := ccPost(t, h, `{"model":"claude-sr.codex.gpt-test","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, headers)
-	if first.Code != 200 {
-		t.Fatalf("main=%d %s", first.Code, first.Body.String())
-	}
-	renewed, err := leases.renew(lease.ID, lease.Token)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if renewed.Token == lease.Token {
-		t.Fatal("fixture did not rotate lease token")
-	}
-	headers["X-Subrouter-Lease"] = renewed.Token
-	second := ccPost(t, h, `{"model":"claude-haiku-5-5","max_tokens":64,"system":[{"type":"text","text":"`+classifierPreamble+`. Rules."}],"messages":[{"role":"user","content":"judge"}]}`, headers)
-	if second.Code != 200 || coded.Load() != 2 || claude.Load() != 0 {
-		t.Fatalf("lease renewal changed intent: status=%d codex=%d claude=%d body=%s", second.Code, coded.Load(), claude.Load(), second.Body.String())
-	}
-}
-
 func TestClaudeCodeClassifierIntentDoesNotCrossCallerAuthority(t *testing.T) {
-	h, _, _, _, coded, claude := ccSessionIntentTestServer(t, false)
+	h, _, _, coded, claude := ccSessionIntentTestServer(t)
 	headers := map[string]string{"X-Claude-Code-Session-Id": "same-session", "Authorization": "Bearer fake-caller-one"}
 	first := ccPost(t, h, `{"model":"claude-sr.codex.gpt-test","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, headers)
 	if first.Code != 200 {
@@ -145,30 +101,8 @@ func TestClaudeCodeClassifierIntentDoesNotCrossCallerAuthority(t *testing.T) {
 	}
 }
 
-func TestClaudeCodeClassifierIntentDoesNotAuthorizeAnotherLease(t *testing.T) {
-	h, _, account, leases, coded, claude := ccSessionIntentTestServer(t, true)
-	lease, err := leases.put(sessionLease{ScopeKey: "one", AccountID: account.ID, Provider: account.Provider, AuthMode: account.AuthMode, Model: "gpt-test", Agent: "pi", SessionKey: "bound-one"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	headers := map[string]string{"X-Claude-Code-Session-Id": "same-session", "X-Subrouter-Lease": lease.Token}
-	first := ccPost(t, h, `{"model":"claude-sr.codex.gpt-test","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, headers)
-	if first.Code != 200 {
-		t.Fatalf("main=%d", first.Code)
-	}
-	other, err := leases.put(sessionLease{ScopeKey: "two", AccountID: account.ID, Provider: account.Provider, AuthMode: account.AuthMode, Model: "gpt-test", Agent: "pi", SessionKey: "bound-two"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	headers["X-Subrouter-Lease"] = other.Token
-	second := ccPost(t, h, `{"model":"claude-haiku-5-5","max_tokens":64,"system":[{"type":"text","text":"`+classifierPreamble+`. Rules."}],"messages":[{"role":"user","content":"judge"}]}`, headers)
-	if second.Code != 403 || coded.Load() != 1 || claude.Load() != 0 {
-		t.Fatalf("lease authority shared intent: status=%d codex=%d claude=%d", second.Code, coded.Load(), claude.Load())
-	}
-}
-
 func TestClaudeCodeClassifierIntentDoesNotChangeBackendMode(t *testing.T) {
-	h, ref, account, _, coded, claude := ccSessionIntentTestServer(t, false)
+	h, ref, account, coded, claude := ccSessionIntentTestServer(t)
 	headers := map[string]string{"X-Claude-Code-Session-Id": "same-session"}
 	first := ccPost(t, h, `{"model":"claude-sr.codex.gpt-test","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, headers)
 	if first.Code != 200 {

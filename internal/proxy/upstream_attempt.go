@@ -49,7 +49,6 @@ type upstreamAttempt struct {
 	// addressed to, or zero when no layer has named one (the initial account).
 	addressed            accounts.Account
 	capacityRetryStarted time.Time
-	capacityPolicy       *codexCapacityRetryPolicy
 	// reserved is an admission slot a spill already holds on the account it
 	// moved the request to. The next physical attempt on that account uses
 	// it instead of acquiring (and possibly queueing for) another.
@@ -58,10 +57,6 @@ type upstreamAttempt struct {
 	weeklyDrainExpected string
 	weeklyDrainTarget   string
 	weeklyDrainRelease  func()
-	// region is where the request's physical attempts went (codex_regions.go).
-	region codexRegionAttemptState
-	// capacityFailures counts this request's capacity-failed attempts.
-	capacityFailures int
 }
 
 // reserve hands lease to the next physical attempt on its account,
@@ -246,8 +241,7 @@ func (t inflightAttemptTransport) RoundTrip(req *http.Request) (*http.Response, 
 		// a retried request is recorded against the account that answered.
 		base = errorRecordingTransport{base: base, attempt: t.attempt, account: account}
 	}
-	if t.attempt.server.CredentialBroker != nil ||
-		(t.attempt.server.SchedulerRef == nil && t.attempt.server.admission == nil) {
+	if t.attempt.server.SchedulerRef == nil && t.attempt.server.admission == nil {
 		if _, err := t.attempt.server.accountPolicyForAttempt(req.Context(), account, time.Now()); err != nil {
 			return nil, err
 		}
@@ -350,7 +344,7 @@ func (b *inflightResponseBody) Close() error {
 }
 
 // body reads the buffered client body, for layers that hand it to a
-// different client (Azure) or need its bytes (the Fable fallback).
+// Fable fallback needs the buffered body.
 func (a *upstreamAttempt) body() ([]byte, bool) {
 	if a.getBody == nil {
 		return nil, false
@@ -418,14 +412,6 @@ type upstreamLayers struct {
 	usageLimit     *usageLimitRetryTransport
 	replayablePost *replayablePostRetryTransport
 	codexOverload  *codexOverloadFailoverTransport
-	codexEgress    *codexEgressFallbackTransport
-	azureCodex     *azureCodexFallbackTransport
-	// codexRegional sends each physical attempt out of the region the
-	// request's region state picks. codexOutcome asks the handler to record
-	// what the client got, outside every retry layer including autonomous
-	// agent retry.
-	codexRegional bool
-	codexOutcome  bool
 }
 
 // build composes the layers around base, innermost first. The order is the
@@ -438,11 +424,6 @@ func (l upstreamLayers) build(base http.RoundTripper, a *upstreamAttempt) http.R
 	// upstream attempt exactly once after the nearest send() has named the
 	// account whose credentials the request carries.
 	transport := http.RoundTripper(inflightAttemptTransport{base: base, attempt: a})
-	if l.codexRegional {
-		// Below every retry layer: each physical attempt picks its region.
-		// It wraps the in-flight accounting itself (see the type).
-		transport = codexRegionalTransport{base: base, attempt: a}
-	}
 	// Usage-limit and auth failover sits closest to the pool: quota, auth and
 	// model-capability answers belong to the account that produced them, so
 	// they are handled (marked, and failed over) before any layer above can
@@ -477,24 +458,6 @@ func (l upstreamLayers) build(base http.RoundTripper, a *upstreamAttempt) http.R
 		layer.server = a.server
 		layer.agent, layer.session, layer.userEmail = a.agent, a.session, a.userEmail
 		layer.account, layer.poolModel = a.account.ID, a.poolModel
-		a.capacityPolicy = &layer.policy
-		transport = layer
-	}
-	// Regional egress only after every tried account failed the same way: a
-	// regional retry is the same model on the same account, so it must come
-	// before paying a second provider.
-	if l.codexEgress != nil {
-		layer := *l.codexEgress
-		layer.base, layer.attempt = transport, a
-		layer.server, layer.agent = a.server, a.agent
-		transport = layer
-	}
-	// Azure is outermost: it is a different provider, the answer of last
-	// resort once the pool has spent its retry budget or cannot start.
-	if l.azureCodex != nil {
-		layer := *l.azureCodex
-		layer.base, layer.attempt = transport, a
-		layer.server, layer.accountID = a.server, a.account.ID
 		transport = layer
 	}
 	return transport

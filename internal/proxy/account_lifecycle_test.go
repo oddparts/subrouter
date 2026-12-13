@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"oddparts.dev/subrouter/internal/accounts"
-	"oddparts.dev/subrouter/internal/tenant"
 	"oddparts.dev/subrouter/selectacct"
 )
 
@@ -301,31 +300,6 @@ func TestAccountLifecycleAttemptMembership(t *testing.T) {
 				t.Fatalf("membership error=%v", err)
 			}
 		})
-	}
-}
-
-func TestAccountLifecycleLeaseNeverOutlivesEnd(t *testing.T) {
-	s := lifecycleFixture(t)
-	deadline := time.Now().Add(time.Minute).UTC().Truncate(time.Second)
-	if err := s.AccountRef.policyStore.Update(accounts.ProviderClaude, "later", accounts.AccountPolicy{Enabled: true, EndsAt: deadline}); err != nil {
-		t.Fatal(err)
-	}
-	request := httptest.NewRequest(http.MethodPost, "/_subrouter/leases", strings.NewReader(`{"provider":"claude","sessionId":"lease-session","forceAccountId":"later"}`))
-	response := httptest.NewRecorder()
-	newTenantCredentialLeaseStore().handleIssue(s, tenant.Tenant{ID: "team"}, response, request)
-	if response.Code != 200 {
-		t.Fatalf("status=%d: %s", response.Code, response.Body.String())
-	}
-	var body struct {
-		Lease struct {
-			ExpiresAt time.Time `json:"expiresAt"`
-		} `json:"lease"`
-	}
-	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
-		t.Fatal(err)
-	}
-	if !body.Lease.ExpiresAt.Equal(deadline) {
-		t.Fatalf("lease expires %s after account deadline %s", body.Lease.ExpiresAt, deadline)
 	}
 }
 

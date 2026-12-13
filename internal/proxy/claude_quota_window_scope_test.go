@@ -66,7 +66,7 @@ func TestClaudeQuotaExpiryUsesLatestBindingWindowReset(t *testing.T) {
 	header.Set("Anthropic-Ratelimit-Unified-5h-Reset", strconv.FormatInt(now.Add(30*time.Minute).Unix(), 10))
 	header.Set("Anthropic-Ratelimit-Unified-7d-Status", "rejected")
 	header.Set("Anthropic-Ratelimit-Unified-7d-Reset", strconv.FormatInt(now.Add(4*time.Hour).Unix(), 10))
-	if got, want := claudeExhaustionExpiry(header, now), now.Add(4*time.Hour); !got.Equal(want) {
+	if got, want := claudeExhaustionExpiryForPool(header, now, ""), now.Add(4*time.Hour); !got.Equal(want) {
 		t.Fatalf("both binding windows: got %v, want latest %v", got, want)
 	}
 

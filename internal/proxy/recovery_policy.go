@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -78,18 +77,11 @@ func recoveryAuthorityFrom(ctx context.Context) recoveryAuthority {
 	}
 	return authority
 }
-func captureRecoveryAuthority(ctx context.Context, noRetry, forced, leased, broker bool) context.Context {
+func captureRecoveryAuthority(ctx context.Context, noRetry, forced bool) context.Context {
 	authority := recoveryAuthorityFrom(ctx)
 	authority.noRetry = authority.noRetry || noRetry
-	if authority.blocked == "" {
-		switch {
-		case forced:
-			authority.blocked = "account_pinned"
-		case leased:
-			authority.blocked = "credential_lease"
-		case broker:
-			authority.blocked = "broker_owned"
-		}
+	if authority.blocked == "" && forced {
+		authority.blocked = "account_pinned"
 	}
 	if state := recoveryState(ctx); state != nil {
 		state.mu.Lock()
@@ -104,8 +96,8 @@ func captureRecoveryAuthority(ctx context.Context, noRetry, forced, leased, brok
 }
 
 // recoveryEligibilityFor keeps authority separate from provider failures. An
-// alternate account cannot expand a hard pin, lease or broker-owned capability.
-func recoveryEligibilityFor(provider accounts.Provider, mode accounts.AuthMode, req *http.Request, replayable, forced, leased, broker bool) recoveryEligibility {
+// alternate account cannot expand a hard pin.
+func recoveryEligibilityFor(provider accounts.Provider, mode accounts.AuthMode, req *http.Request, replayable, forced bool) recoveryEligibility {
 	authority := recoveryAuthority{}
 	if req != nil {
 		authority = recoveryAuthorityFrom(req.Context())
@@ -119,10 +111,6 @@ func recoveryEligibilityFor(provider accounts.Provider, mode accounts.AuthMode, 
 		return recoveryEligibility{Reason: authority.blocked}
 	case forced:
 		return recoveryEligibility{Reason: "account_pinned"}
-	case leased:
-		return recoveryEligibility{Reason: "credential_lease"}
-	case broker:
-		return recoveryEligibility{Reason: "broker_owned"}
 	case !recoveryOperationSupported(provider, mode, req):
 		return recoveryEligibility{Reason: "operation_not_replayable"}
 	case !replayable:
@@ -135,7 +123,14 @@ func recoveryEligibilityFor(provider accounts.Provider, mode accounts.AuthMode, 
 	return recoveryEligibility{Reason: "credential_mode_not_supported"}
 }
 
-type codexPlatformChatContextKey struct{}
+type codexPlatformContextKey struct{}
+
+func requestBackendMode(ctx context.Context, provider accounts.Provider) accounts.AuthMode {
+	if provider == accounts.ProviderCodex && ctx.Value(codexPlatformContextKey{}) == true {
+		return accounts.AuthModeAPIKey
+	}
+	return claudeCodeBackendMode(ctx)
+}
 
 func codexChatCompletionsPath(path string) bool {
 	return path == "/chat/completions" || path == "/v1/chat/completions"
@@ -227,7 +222,7 @@ func noteRecoveryOutcome(ctx context.Context, decision recoveryDecision) {
 	}
 }
 func recoveryMaySwitchRoute(r *http.Request) bool {
-	if r == nil || subrouterNoRetryRequest(r) || strings.TrimSpace(r.Header.Get("X-Subrouter-Lease")) != "" {
+	if r == nil || subrouterNoRetryRequest(r) {
 		return false
 	}
 	if authority := recoveryAuthorityFrom(r.Context()); authority.noRetry || authority.blocked != "" {
@@ -326,9 +321,6 @@ func (t recoveryPhysicalTransport) RoundTrip(req *http.Request) (*http.Response,
 	decision, inspectErr := inspectProviderFailure(account.Provider, mode, a.poolModel, response)
 	if inspectErr != nil {
 		decision = recoveryDecision{Kind: recoveryUnknown, Scope: recoveryUnknownScope, Action: recoveryPass, Evidence: "error_body_unreadable"}
-	}
-	if a.server != nil && a.server.CredentialBroker != nil {
-		decision.Action = recoveryPass
 	}
 	noteRecoveryOutcome(req.Context(), decision)
 	return response, err

@@ -87,6 +87,26 @@ func validTailscaleNodeID(value string) bool {
 	return true
 }
 
+// envWithout returns environ with the named keys removed (case-insensitive).
+func envWithout(environ []string, keys []string) []string {
+	drop := make(map[string]bool, len(keys))
+	for _, k := range keys {
+		drop[strings.ToLower(k)] = true
+	}
+	out := make([]string, 0, len(environ))
+	for _, kv := range environ {
+		name := kv
+		if i := strings.IndexByte(kv, '='); i >= 0 {
+			name = kv[:i]
+		}
+		if drop[strings.ToLower(name)] {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
 func defaultTailscaleStatusLoader(ctx context.Context) ([]byte, error) {
 	statusCtx, cancel := context.WithTimeout(ctx, tailscaleStatusTimeout)
 	defer cancel()

@@ -32,7 +32,7 @@ func TestQwenUnifiedStatusSeparatesBackendPlans(t *testing.T) {
 	}
 }
 
-func TestQwenBackendEnrollmentAndNativePins(t *testing.T) {
+func TestQwenBackendEnrollmentFlags(t *testing.T) {
 	for _, tt := range []struct {
 		args []string
 		want accounts.Provider
@@ -45,13 +45,6 @@ func TestQwenBackendEnrollmentAndNativePins(t *testing.T) {
 	for _, args := range [][]string{{"--provider", "codex", "--backend", "token-plan"}, {"--provider", "qwen", "--backend", "unknown"}} {
 		if _, err := parseAddKeyProviderArgs("test", io.Discard, args); err == nil {
 			t.Fatalf("accepted invalid backend: %v", args)
-		}
-	}
-	inventory := []remoteServerAccount{{ID: "qwen-subscription:member", Provider: accounts.ProviderQwenOAuth, AuthMode: accounts.AuthModeOAuth}, {ID: "qwen-token:plan", Provider: accounts.ProviderQwenToken, AuthMode: accounts.AuthModeAPIKey}}
-	for _, selector := range []string{"member", "plan"} {
-		id, err := resolveNativeProxyAccountSelector(qwenNativeProxy, inventory, selector)
-		if err != nil || !strings.HasSuffix(id, ":"+selector) {
-			t.Fatalf("selector=%s id=%s err=%v", selector, id, err)
 		}
 	}
 }

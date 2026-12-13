@@ -198,25 +198,8 @@ func (t *codexSheddingTracker) snapshot(now time.Time, budget time.Duration, shr
 	return out
 }
 
-// codexFallbackConfigured reports whether an egress or Azure fallback runs
-// after the capacity retry gives up.
-func (s *Server) codexFallbackConfigured() bool {
-	return s.CodexEgress.configured() || s.AzureCodex.configured()
-}
-
-// codexCapacityRetryBudget is the operator's default budget before shedding:
-// the configured one, with the same-account ladder capped at ~10s when an
-// egress or Azure fallback is configured to take over after it. Zero means
-// unbounded.
 func (s *Server) codexCapacityRetryBudget() time.Duration {
-	budget := s.CodexOverloadFailover.retryBudget()
-	if !s.CodexOverloadFailover.enabled() && s.codexFallbackConfigured() {
-		if budget <= 0 {
-			return codexCapacityFallbackStayRetryBudget
-		}
-		budget = min(budget, codexCapacityFallbackStayRetryBudget)
-	}
-	return budget
+	return s.CodexOverloadFailover.retryBudget()
 }
 
 // codexDefaultRetryBudget is the failover ladder's budget for this request:
@@ -229,22 +212,12 @@ func (s *Server) codexDefaultRetryBudget(model, tier string) time.Duration {
 	return budget
 }
 
-// codexStayBudget is the same-account ladder's wall-clock budget for a
-// request's stay policy, or unbounded. A configured fallback caps the
-// operator default at ~10s, but not an explicit choice (persist mode). It is
-// not shortened while the pool is shedding: its steady gaps are already slow.
-func (s *Server) codexStayBudget(policy overloadRetryPolicy, explicit bool) (time.Duration, bool) {
+// Keep the same-account budget steady while the pool is shedding.
+func (s *Server) codexStayBudget(policy overloadRetryPolicy) (time.Duration, bool) {
 	if c := s.CodexOverloadFailover; c != nil && c.RetryBudget > 0 {
 		return c.RetryBudget, false
 	}
-	budget := policy.maxWaitOr(codexCapacityDefaultStayMaxWait)
-	if !explicit && s.codexFallbackConfigured() {
-		if policy.unbounded {
-			return codexCapacityFallbackStayRetryBudget, false
-		}
-		return min(budget, codexCapacityFallbackStayRetryBudget), false
-	}
-	return budget, policy.unbounded
+	return policy.maxWaitOr(codexCapacityDefaultStayMaxWait), policy.unbounded
 }
 
 // recordCodexCapacityOutcome feeds the shedding signal.

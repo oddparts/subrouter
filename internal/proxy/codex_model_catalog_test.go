@@ -9,11 +9,8 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"testing"
-	"time"
 
-	"oddparts.dev/subrouter/account"
 	"oddparts.dev/subrouter/internal/accounts"
-	"oddparts.dev/subrouter/internal/broker"
 	"oddparts.dev/subrouter/selectacct"
 	"oddparts.dev/subrouter/session"
 )
@@ -298,144 +295,6 @@ func TestOpenAIModelListWithoutClientVersionKeepsForcedAPIKey(t *testing.T) {
 	}
 	if got := codexHits.Load(); got != 0 {
 		t.Fatalf("Codex upstream hits = %d, want 0", got)
-	}
-}
-
-func TestCodexModelCatalogBrokerLeaseRequiresOAuth(t *testing.T) {
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
-		if got := request.Header.Get("Authorization"); got != "Bearer leased-oauth-token" {
-			t.Errorf("upstream authorization = %q, want leased OAuth token", got)
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"models":[]}`)
-	}))
-	defer upstream.Close()
-	upstreamURL, err := url.Parse(upstream.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	leased := &fakeCredentialBroker{
-		lease: broker.Lease{
-			ID: "catalog-lease",
-			Account: account.Account{
-				ID:        "oauth@example.com",
-				Provider:  account.ProviderCodex,
-				AuthMode:  account.AuthModeOAuth,
-				Token:     "leased-oauth-token",
-				AccountID: "chatgpt-account",
-			},
-			ExpiresAt: time.Now().Add(5 * time.Minute),
-		},
-		leaseInputs: make(chan broker.LeaseRequest, 1),
-		reports:     make(chan broker.LeaseOutcome, 1),
-	}
-	handler := Server{
-		CodexUpstream:    upstreamURL,
-		APIUpstream:      upstreamURL,
-		CredentialBroker: leased,
-		RefreshAccountFn: func(context.Context, accounts.Account) (accounts.Account, error) {
-			t.Fatal("brokered catalog request attempted a local credential refresh")
-			return accounts.Account{}, nil
-		},
-		MaxBodyBytes: 1024,
-	}.Handler()
-
-	request := httptest.NewRequest(http.MethodGet, "/v1/models?client_version=0.146.1", nil)
-	request.Header.Set("X-Subrouter-Agent", "codex")
-	request.Header.Set("X-Subrouter-Session", "response-session")
-	request.Header.Set("X-Subrouter-Account-ID", "apikey:paid")
-	request.Header.Set("X-Subrouter-Model", "gpt-5.6-sol")
-	response := httptest.NewRecorder()
-	handler.ServeHTTP(response, request)
-
-	if response.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200; body = %s", response.Code, response.Body.String())
-	}
-	select {
-	case input := <-leased.leaseInputs:
-		if input.RequiredAuthMode != account.AuthModeOAuth {
-			t.Fatalf("required auth mode = %q, want OAuth", input.RequiredAuthMode)
-		}
-		if input.PreferAccountID != "" {
-			t.Fatalf("preferred account = %q, want empty", input.PreferAccountID)
-		}
-		if input.Model != "" {
-			t.Fatalf("lease model = %q, want empty", input.Model)
-		}
-		if input.SessionID != codexModelCatalogSessionID {
-			t.Fatalf("lease session = %q, want %q", input.SessionID, codexModelCatalogSessionID)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("catalog request did not obtain a broker lease")
-	}
-}
-
-func TestCodexModelCatalogBoundLeaseRequiresOAuth(t *testing.T) {
-	for _, test := range []struct {
-		name       string
-		authMode   accounts.AuthMode
-		wantStatus int
-		wantHits   int32
-	}{
-		{name: "OAuth lease", authMode: accounts.AuthModeOAuth, wantStatus: http.StatusOK, wantHits: 1},
-		{name: "API-key lease", authMode: accounts.AuthModeAPIKey, wantStatus: http.StatusForbidden, wantHits: 0},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			var upstreamHits atomic.Int32
-			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
-				upstreamHits.Add(1)
-				if got := request.Header.Get("Authorization"); got != "Bearer provider-token" {
-					t.Errorf("upstream authorization = %q, want provider token", got)
-				}
-				w.Header().Set("Content-Type", "application/json")
-				_, _ = io.WriteString(w, `{"models":[]}`)
-			}))
-			defer upstream.Close()
-			upstreamURL, err := url.Parse(upstream.URL)
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			leaseStore := newSessionLeaseStore()
-			lease, err := leaseStore.put(sessionLease{
-				ScopeKey:   "catalog-" + test.name,
-				SessionKey: "leased-response-session",
-				Agent:      "codex",
-				Provider:   accounts.ProviderCodex,
-				AccountID:  "selected-account",
-				AuthMode:   test.authMode,
-				Model:      "gpt-5.6-sol",
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			handler := Server{
-				CodexUpstream: upstreamURL,
-				APIUpstream:   upstreamURL,
-				Accounts: []accounts.Account{{
-					ID: "selected-account", Provider: accounts.ProviderCodex,
-					AuthMode: test.authMode, Token: "provider-token",
-				}},
-				Sessions:            newSessionStore(t),
-				Scheduler:           selectacct.NewScheduler(nil),
-				sessionLeases:       leaseStore,
-				RequireSessionLease: true,
-				MaxBodyBytes:        1024,
-			}.Handler()
-
-			request := httptest.NewRequest(http.MethodGet, "/v1/models?client_version=0.146.1", nil)
-			request.Header.Set("Authorization", "Bearer "+lease.Token)
-			response := httptest.NewRecorder()
-			handler.ServeHTTP(response, request)
-
-			if response.Code != test.wantStatus {
-				t.Fatalf("status = %d, want %d; body = %s", response.Code, test.wantStatus, response.Body.String())
-			}
-			if got := upstreamHits.Load(); got != test.wantHits {
-				t.Fatalf("upstream hits = %d, want %d", got, test.wantHits)
-			}
-		})
 	}
 }
 

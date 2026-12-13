@@ -12,7 +12,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -23,7 +22,6 @@ import (
 	agentkimi "oddparts.dev/subrouter/internal/agents/kimi"
 	agentqwen "oddparts.dev/subrouter/internal/agents/qwen"
 	"oddparts.dev/subrouter/internal/agents/qwensubscription"
-	"oddparts.dev/subrouter/internal/stackauth"
 	"oddparts.dev/subrouter/internal/tenant"
 	"oddparts.dev/subrouter/internal/transcript"
 	"oddparts.dev/subrouter/selectacct"
@@ -50,21 +48,11 @@ type MultiTenant struct {
 	// Enabled is retained for --multi-tenant CLI compatibility. Tenant-shaped
 	// credentials now always fail closed when they do not resolve.
 	Enabled bool
-	// StackVerifier enables normal-user tenant exchange at
-	// /_subrouter/auth/stack. StackTenantKeySecret deterministically derives
-	// the tenant path key after the verifier binds the request to a Stack team.
-	StackVerifier interface {
-		Verify(context.Context, string) (stackauth.Claims, error)
-	}
-	StackTeams interface {
-		ListTeams(context.Context, string) ([]stackauth.Team, error)
-	}
-	StackProjectID         string
-	StackTenantKeySecret   []byte
-	StackTenantDeleteToken []byte
-	StackLegacyKeyCutoff   time.Time
-	PublicURL              string
-	Now                    func() time.Time
+	// Match previously issued full-access keys to enforce their saved deadline.
+	StackProjectID       string
+	StackTenantKeySecret []byte
+	StackLegacyKeyCutoff time.Time
+	Now                  func() time.Time
 
 	mu       sync.Mutex
 	servers  map[string]*Server
@@ -82,6 +70,10 @@ func (m *MultiTenant) Handler(fallback http.Handler) http.Handler {
 	registry := m.v2RegistryHandler()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if v2Path(r.URL.Path) {
+			if retiredLeaseCredential(r) {
+				tenantRequestError(w, r, "session lease credentials have been removed", http.StatusUnauthorized)
+				return
+			}
 			if v2Lookup(r).global() {
 				registry.ServeHTTP(w, r)
 				return
@@ -89,14 +81,6 @@ func (m *MultiTenant) Handler(fallback http.Handler) http.Handler {
 			if m.Registry != nil {
 				r = r.WithContext(context.WithValue(r.Context(), v2GlobalKey{}, true))
 			}
-		}
-		if r.URL.Path == "/_subrouter/auth/stack/tenant" {
-			m.handleStackTenantDelete(w, r)
-			return
-		}
-		if r.URL.Path == "/_subrouter/auth/stack" {
-			m.handleStackAuth(w, r)
-			return
 		}
 		if r.URL.Path == "/_subrouter/tenants" || strings.HasPrefix(r.URL.Path, "/_subrouter/tenants/") {
 			m.handleTenantAdmin(w, r)
@@ -201,8 +185,18 @@ func (m *MultiTenant) serveResolvedTenant(
 		tenantRequestError(w, r, "unknown tenant key", http.StatusUnauthorized)
 		return
 	}
-	if freshCredential.Hash != credential.Hash ||
-		!tenantCredentialAllowsRequest(freshCredential, path, r) {
+	if freshCredential.Hash != credential.Hash {
+		tenantRequestError(w, r, "tenant key lacks required capability", http.StatusForbidden)
+		return
+	}
+	if v2Path(path) && retiredLeaseCredential(r) {
+		tenantRequestError(w, r, "session lease credentials have been removed", http.StatusUnauthorized)
+		return
+	}
+	if rejectRetiredLease(w, r, path) {
+		return
+	}
+	if !tenantCredentialAllowsRequest(freshCredential, path, r) {
 		tenantRequestError(w, r, "tenant key lacks required capability", http.StatusForbidden)
 		return
 	}
@@ -323,10 +317,6 @@ func tenantCredentialAllows(key tenant.Key, path, method string) bool {
 	if path == "/_subrouter/sessions" {
 		return key.Allows(tenant.CapabilityManageAccounts)
 	}
-	if path == "/_subrouter/leases" ||
-		strings.HasPrefix(path, "/_subrouter/leases/") {
-		return key.Allows(tenant.CapabilityUse)
-	}
 	if strings.HasPrefix(path, "/_subrouter/") {
 		return false
 	}
@@ -406,7 +396,7 @@ func (m *MultiTenant) newTenantServer(ctx context.Context, t tenant.Tenant) (*Se
 		KimiHome:   kimiDir,
 		ManagedDir: kimiDir,
 	}
-	agyStore := (&agentantigravity.Store{ManagedDir: filepath.Join(dir, "antigravity")}).ForServing()
+	agyStore := &agentantigravity.Store{ManagedDir: filepath.Join(dir, "antigravity")}
 	ref, err := OpenAccountRefWithSources(ctx, codexStore, claudeStore, client, []OAuthAccountSource{kimiStore, agyStore, qwensubscription.Store{Dir: filepath.Join(dir, "qwen-subscription")}})
 	if err != nil {
 		return nil, err
@@ -431,10 +421,8 @@ func (m *MultiTenant) newTenantServer(ctx context.Context, t tenant.Tenant) (*Se
 		ReadyCheck:      m.Base.ReadyCheck, Lifecycle: m.Base.Lifecycle,
 		RefreshAccountFn: m.Base.RefreshAccountFn,
 		PublicURL:        m.Base.PublicURL, ForwardSessionHeaders: m.Base.ForwardSessionHeaders,
-		RequireSessionLease:   m.Base.RequireSessionLease,
 		CodexOverloadFailover: m.Base.CodexOverloadFailover,
 		ClaudeOverloadReroute: m.Base.ClaudeOverloadReroute, ClaudeOverloadRetry: m.Base.ClaudeOverloadRetry,
-		ClaudeFableCacheTTLUpgradeOff:  m.Base.ClaudeFableCacheTTLUpgradeOff,
 		antigravityImportAttestForTest: m.Base.antigravityImportAttestForTest,
 		AccountRef:                     ref, Sessions: sessions,
 		SchedulerRef:                  selectacct.NewSchedulerRef(selectacct.NewScheduler(tenantFallbackScores(initial))),
@@ -443,12 +431,6 @@ func (m *MultiTenant) newTenantServer(ctx context.Context, t tenant.Tenant) (*Se
 		ActiveSessions:                NewActiveSessions(),
 		CacheFlight:                   newSingleFlight(),
 		tenantAccountImportAuthorized: true,
-	}
-	if m.Base.CodexEgress != nil {
-		egress := *m.Base.CodexEgress
-		egress.Proxies = append([]*url.URL(nil), m.Base.CodexEgress.Proxies...)
-		egress.PinStorePath = filepath.Join(dir, "codex-egress-sessions.json")
-		server.CodexEgress = &egress
 	}
 	server.SchedulerRef.AdvanceAccountGenerationWithAccounts(accountGeneration, credentialRevision, SchedulerAccounts(initial))
 	if shared := server.admission.shared; shared != nil && shared.layout == tenantAdmissionLayout {
@@ -496,7 +478,6 @@ var tenantControlPaths = map[string]bool{
 
 func tenantScopedHandler(server Server, t tenant.Tenant) http.Handler {
 	inner := server.Handler()
-	credentialLeases := newTenantCredentialLeaseStore()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/_subrouter/whoami" {
 			writeJSON(w, map[string]any{"tenant_id": t.ID, "name": t.Name})
@@ -537,208 +518,12 @@ func tenantScopedHandler(server Server, t tenant.Tenant) http.Handler {
 			handleTenantAccountDelete(&server, w, r)
 			return
 		}
-		if r.URL.Path == "/_subrouter/leases" && r.Method == http.MethodPost {
-			credentialLeases.handleIssue(&server, t, w, r)
-			return
-		}
-		if strings.HasPrefix(r.URL.Path, "/_subrouter/leases/") &&
-			strings.HasSuffix(r.URL.Path, "/events") &&
-			r.Method == http.MethodPost {
-			credentialLeases.handleReport(&server, w, r)
-			return
-		}
 		if strings.HasPrefix(r.URL.Path, "/_subrouter/") && !tenantControlPaths[r.URL.Path] {
 			http.NotFound(w, r)
 			return
 		}
 		inner.ServeHTTP(w, r)
 	})
-}
-
-func (m *MultiTenant) handleStackAuth(w http.ResponseWriter, r *http.Request) {
-	m.stackAuth(w, r, false)
-}
-
-func (m *MultiTenant) stackAuth(w http.ResponseWriter, r *http.Request, v2 bool) {
-	fail := func(status int, message string) { stackTenantError(w, v2, status, message) }
-	if r.Method != http.MethodPost {
-		fail(http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
-	if m.StackVerifier == nil || len(m.StackTenantKeySecret) < 32 || v2 && m.StackProjectID == "" {
-		fail(http.StatusNotFound, "404 page not found")
-		return
-	}
-	controlToken := strings.TrimSpace(r.Header.Get("X-Subrouter-Stack-Control-Token"))
-	trusted := len(m.StackTenantDeleteToken) >= 32 &&
-		subtle.ConstantTimeCompare([]byte(controlToken), m.StackTenantDeleteToken) == 1
-	if v2 && !trusted {
-		fail(http.StatusUnauthorized, "trusted service credential required")
-		return
-	}
-	token := bearerToken(r.Header.Get("Authorization"))
-	if token == "" {
-		fail(http.StatusUnauthorized, "Stack access token required")
-		return
-	}
-	claims, err := m.StackVerifier.Verify(r.Context(), token)
-	if err != nil || v2 && claims.ProjectID != m.StackProjectID {
-		if !v2 && m.Base.Logger != nil {
-			m.Base.Logger.Warn("Stack tenant exchange rejected", "error", err)
-		}
-		fail(http.StatusUnauthorized, "invalid Stack access token")
-		return
-	}
-	var input struct {
-		TeamID       string   `json:"teamId"`
-		TeamName     string   `json:"teamName"`
-		Capabilities []string `json:"capabilities"`
-	}
-	if v2 {
-		var body struct {
-			TeamID       string   `json:"team_id"`
-			TeamName     string   `json:"team_name"`
-			Capabilities []string `json:"capabilities"`
-		}
-		if !v2DecodeTenantBody(w, r, &body, true) {
-			return
-		}
-		input.TeamID, input.TeamName, input.Capabilities = body.TeamID, body.TeamName, body.Capabilities
-	} else if err := json.NewDecoder(io.LimitReader(r.Body, tenantAdminMaxBodyBytes)).Decode(&input); err != nil && !errors.Is(err, io.EOF) {
-		fail(http.StatusBadRequest, "invalid JSON body")
-		return
-	}
-	teamID := strings.TrimSpace(input.TeamID)
-	teamName := strings.TrimSpace(input.TeamName)
-	if !validStackTeamName(teamName) {
-		fail(http.StatusBadRequest, "team name is invalid")
-		return
-	}
-	if teamID == "" {
-		teamID = claims.SelectedTeamID
-	}
-	if v2 && !tenant.ValidExternalID(teamID) {
-		fail(http.StatusBadRequest, "team ID is invalid")
-		return
-	}
-	if subtle.ConstantTimeCompare([]byte(teamID), []byte(claims.SelectedTeamID)) != 1 &&
-		subtle.ConstantTimeCompare([]byte(teamID), []byte(claims.Subject)) != 1 {
-		if m.StackTeams == nil {
-			fail(http.StatusServiceUnavailable, "Stack team membership cannot be verified")
-			return
-		}
-		teams, err := m.StackTeams.ListTeams(r.Context(), token)
-		if err != nil {
-			if !v2 && m.Base.Logger != nil {
-				m.Base.Logger.Warn("Stack team membership lookup failed", "error", err)
-			}
-			fail(http.StatusServiceUnavailable, "Stack team membership unavailable")
-			return
-		}
-		matched := false
-		for _, team := range teams {
-			if subtle.ConstantTimeCompare([]byte(team.ID), []byte(teamID)) != 1 {
-				continue
-			}
-			matched = true
-			if teamName == "" {
-				teamName = strings.TrimSpace(team.DisplayName)
-			}
-			break
-		}
-		if !matched {
-			fail(http.StatusForbidden, "Stack access token does not belong to that team")
-			return
-		}
-	}
-	if !trusted {
-		fail(http.StatusUnauthorized, "trusted service credential required")
-		return
-	}
-	capabilities, err := stackTenantCapabilities(input.Capabilities)
-	if err != nil {
-		fail(http.StatusBadRequest, "tenant capabilities are invalid")
-		return
-	}
-	base := strings.TrimRight(strings.TrimSpace(m.PublicURL), "/")
-	if base == "" {
-		fail(http.StatusInternalServerError, "hosted proxy URL is not configured")
-		return
-	}
-	key, err := tenant.DeriveKey(
-		m.StackTenantKeySecret,
-		stackTenantKeyNamespace(claims.ProjectID, capabilities),
-		teamID,
-	)
-	if err != nil {
-		fail(http.StatusInternalServerError, "tenant key unavailable")
-		return
-	}
-	if teamName == "" {
-		teamName = teamID
-	}
-	if !validStackTeamName(teamName) {
-		fail(http.StatusBadRequest, "team name is invalid")
-		return
-	}
-	created, err := m.Registry.EnsureExternalRestricted(
-		teamID,
-		teamName,
-		key,
-		capabilities,
-	)
-	if err != nil {
-		if errors.Is(err, tenant.ErrTenantRetired) {
-			fail(http.StatusGone, "tenant is retired")
-			return
-		}
-		fail(http.StatusInternalServerError, "tenant unavailable")
-		return
-	}
-	w.Header().Set("Cache-Control", "no-store")
-	if v2 {
-		writeJSON(w, map[string]any{
-			"tenant_id": created.ID, "tenant_name": created.Name,
-			"tenant_key": key, "proxy_url": base + v2Base,
-			"capabilities": capabilities,
-		})
-		return
-	}
-	writeJSON(w, map[string]any{
-		"tenantId": created.ID, "tenantName": created.Name,
-		"tenantKey": key, "proxyUrl": base + "/t/" + key,
-		"capabilities": capabilities,
-	})
-}
-
-func stackTenantCapabilities(raw []string) ([]tenant.Capability, error) {
-	// The first trusted cmux.com exchange broker predates capability-scoped
-	// tenant keys. Preserve that authenticated service boundary during the
-	// rollout; untrusted direct callers are rejected before this fallback.
-	if len(raw) == 0 {
-		return []tenant.Capability{
-			tenant.CapabilityManageAccounts,
-			tenant.CapabilityUse,
-		}, nil
-	}
-	seen := map[tenant.Capability]bool{}
-	capabilities := make([]tenant.Capability, 0, len(raw))
-	for _, value := range raw {
-		capability := tenant.Capability(strings.TrimSpace(value))
-		if capability != tenant.CapabilityUse &&
-			capability != tenant.CapabilityManageAccounts {
-			return nil, errors.New("unknown capability")
-		}
-		if !seen[capability] {
-			seen[capability] = true
-			capabilities = append(capabilities, capability)
-		}
-	}
-	if len(capabilities) == 0 {
-		return nil, errors.New("capabilities are required")
-	}
-	slices.Sort(capabilities)
-	return capabilities, nil
 }
 
 func stackTenantKeyNamespace(
@@ -750,122 +535,6 @@ func stackTenantKeyNamespace(
 		values[i] = string(capability)
 	}
 	return strings.TrimSpace(projectID) + "\x00scoped-v1:" + strings.Join(values, ",")
-}
-
-func (m *MultiTenant) handleStackTenantDelete(w http.ResponseWriter, r *http.Request) {
-	m.stackTenantDelete(w, r, false)
-}
-
-func (m *MultiTenant) stackTenantDelete(w http.ResponseWriter, r *http.Request, v2 bool) {
-	fail := func(status int, message string) { stackTenantError(w, v2, status, message) }
-	if r.Method != http.MethodDelete {
-		fail(http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
-	if m.StackVerifier == nil || len(m.StackTenantKeySecret) < 32 || len(m.StackTenantDeleteToken) < 32 || v2 && m.StackProjectID == "" {
-		fail(http.StatusNotFound, "404 page not found")
-		return
-	}
-	deleteToken := strings.TrimSpace(r.Header.Get("X-Subrouter-Tenant-Delete-Token"))
-	if subtle.ConstantTimeCompare([]byte(deleteToken), m.StackTenantDeleteToken) != 1 {
-		fail(http.StatusUnauthorized, "trusted tenant deletion credential required")
-		return
-	}
-	token := bearerToken(r.Header.Get("Authorization"))
-	if token == "" {
-		fail(http.StatusUnauthorized, "Stack access token required")
-		return
-	}
-	claims, err := m.StackVerifier.Verify(r.Context(), token)
-	if err != nil || v2 && claims.ProjectID != m.StackProjectID {
-		if !v2 && m.Base.Logger != nil {
-			m.Base.Logger.Warn("Stack tenant deletion rejected", "error", err)
-		}
-		fail(http.StatusUnauthorized, "invalid Stack access token")
-		return
-	}
-	var input struct {
-		TeamID string `json:"teamId"`
-	}
-	if v2 {
-		var body struct {
-			TeamID string `json:"team_id"`
-		}
-		if !v2DecodeTenantBody(w, r, &body, true) {
-			return
-		}
-		input.TeamID = body.TeamID
-	} else if err := json.NewDecoder(io.LimitReader(r.Body, tenantAdminMaxBodyBytes)).Decode(&input); err != nil && !errors.Is(err, io.EOF) {
-		fail(http.StatusBadRequest, "invalid JSON body")
-		return
-	}
-	teamID := strings.TrimSpace(input.TeamID)
-	if teamID == "" {
-		teamID = claims.SelectedTeamID
-	}
-	if !tenant.ValidExternalID(teamID) {
-		fail(http.StatusBadRequest, "team ID is invalid")
-		return
-	}
-	authorized := subtle.ConstantTimeCompare([]byte(teamID), []byte(claims.SelectedTeamID)) == 1 ||
-		subtle.ConstantTimeCompare([]byte(teamID), []byte(claims.Subject)) == 1
-	if !authorized {
-		if m.StackTeams == nil {
-			fail(http.StatusServiceUnavailable, "Stack team membership cannot be verified")
-			return
-		}
-		teams, err := m.StackTeams.ListTeams(r.Context(), token)
-		if err != nil {
-			if !v2 && m.Base.Logger != nil {
-				m.Base.Logger.Warn("Stack tenant deletion membership lookup failed", "error", err)
-			}
-			fail(http.StatusServiceUnavailable, "Stack team membership unavailable")
-			return
-		}
-		for _, candidate := range teams {
-			if subtle.ConstantTimeCompare([]byte(candidate.ID), []byte(teamID)) == 1 {
-				authorized = true
-				break
-			}
-		}
-	}
-	if !authorized {
-		fail(http.StatusForbidden, "Stack access token does not belong to that team")
-		return
-	}
-	retired, err := m.Registry.RetireExternal(teamID)
-	if err != nil {
-		m.scheduleTenantDeletion(teamID)
-		fail(http.StatusInternalServerError, "tenant retirement failed")
-		return
-	}
-	useLock, acquired, err := m.Registry.TryAcquireExclusiveUse(teamID)
-	if err != nil {
-		m.scheduleTenantDeletion(teamID)
-		fail(http.StatusInternalServerError, "tenant retirement failed")
-		return
-	}
-	w.Header().Set("Cache-Control", "no-store")
-	if !acquired {
-		m.scheduleTenantDeletion(teamID)
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusAccepted)
-		pendingField := "deletionPending"
-		if v2 {
-			pendingField = "deletion_pending"
-		}
-		writeJSON(w, map[string]any{"ok": false, pendingField: true})
-		return
-	}
-	defer useLock.Close()
-	deleted, err := m.deleteRetiredTenant(teamID)
-	if err != nil {
-		m.scheduleTenantDeletion(teamID)
-		fail(http.StatusInternalServerError, "tenant deletion failed")
-		return
-	}
-	m.forgetTenant(teamID)
-	writeJSON(w, map[string]any{"ok": true, "deleted": retired || deleted})
 }
 
 func (m *MultiTenant) resumeTenantDeletions() {
@@ -1011,10 +680,6 @@ func (m *MultiTenant) forgetTenant(id string) {
 	delete(m.servers, id)
 	delete(m.handlers, id)
 	m.mu.Unlock()
-}
-
-func validStackTeamName(name string) bool {
-	return len(name) <= 320 && !containsTerminalControl(name)
 }
 
 type tenantAccountUpload struct {

@@ -1,44 +1,58 @@
 package main
 
 import (
-	"context"
-	"runtime"
+	"bytes"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 
-	baseaccount "oddparts.dev/subrouter/account"
+	"oddparts.dev/subrouter/internal/accounts"
 )
 
-func TestParseAntigravityNativeArgsSeparatesProfileSelection(t *testing.T) {
-	selector, picker, vendor, err := parseAntigravityNativeArgs([]string{"--account", "daniel@example.com", "--", "--model", "gemini"})
-	if err != nil {
+func TestSRAGYShowsManagementHelpAndRejectsLaunch(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("SUBROUTER_CLOUD_CONFIG", filepath.Join(home, "cloud.json"))
+	t.Setenv("SUBROUTER_LOCAL_BASE_URL", "http://127.0.0.1:1/v1")
+	var out bytes.Buffer
+	runner := srRunner{program: "sr", out: &out, errOut: &out}
+	if err := runner.run(t.Context(), []string{"agy"}); err != nil {
 		t.Fatal(err)
 	}
-	if selector != "daniel@example.com" || picker || strings.Join(vendor, " ") != "-- --model gemini" {
-		t.Fatalf("selector=%q picker=%v vendor=%v", selector, picker, vendor)
+	if !strings.Contains(out.String(), "sr agy add <label>") {
+		t.Fatalf("AGY management help missing enrollment:\n%s", out.String())
 	}
-	selector, picker, vendor, err = parseAntigravityNativeArgs([]string{"--account", "--model", "gemini"})
-	if err != nil || selector != "" || !picker || strings.Join(vendor, " ") != "--model gemini" {
-		t.Fatalf("bare picker selector=%q picker=%v vendor=%v err=%v", selector, picker, vendor, err)
+	if err := runner.run(t.Context(), []string{"agy", "proxy"}); err == nil || !strings.Contains(err.Error(), "use plain agy") {
+		t.Fatalf("launch command error = %v", err)
 	}
 }
 
-func TestChooseAntigravityProfileAcceptsLabelEmailAndID(t *testing.T) {
-	profiles := []baseaccount.Account{{ID: "antigravity-subscription:work", Label: "work", Email: "work@example.com"}}
-	for _, selector := range []string{"work", "work@example.com", "antigravity-subscription:work"} {
-		got, err := chooseAntigravityProfile(strings.NewReader(""), &strings.Builder{}, profiles, selector, false)
-		if err != nil || got.Label != "work" {
-			t.Fatalf("selector %q -> %+v, err=%v", selector, got, err)
+func TestSRAGYListsAccountsOnSelectedServer(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path != "/_subrouter/accounts" || req.Method != http.MethodGet {
+			t.Errorf("request = %s %s, want GET /_subrouter/accounts", req.Method, req.URL.Path)
+			http.NotFound(w, req)
+			return
 		}
+		_, _ = io.WriteString(w, `[{"id":"antigravity-subscription:google","label":"google","provider":"antigravity","auth_mode":"oauth"}]`)
+	}))
+	t.Cleanup(server.Close)
+	t.Setenv("SUBROUTER_SERVER", "fixture")
+	store := accounts.CodexStore{Dir: t.TempDir()}
+	if err := defaultSRServerStore(store).save(srServerFile{
+		Servers: []srServerConfig{{Name: "fixture", URL: server.URL}},
+	}); err != nil {
+		t.Fatal(err)
 	}
-}
-
-func TestAntigravityNativeLaunchRequiresMacOSProfiles(t *testing.T) {
-	if runtime.GOOS == "darwin" {
-		t.Skip("covered by the macOS Keychain integration boundary")
+	var out bytes.Buffer
+	runner := srRunner{program: "sr", store: store, client: server.Client(), out: &out, errOut: &out}
+	if err := runner.run(t.Context(), []string{"agy", "list"}); err != nil {
+		t.Fatal(err)
 	}
-	err := (srRunner{}).launchAntigravityNative(context.Background(), nil)
-	if err == nil || !strings.Contains(err.Error(), "requires macOS Keychain") {
-		t.Fatalf("error=%v", err)
+	if got := out.String(); got != "google (antigravity-subscription:google)\n" {
+		t.Fatalf("AGY account list = %q", got)
 	}
 }

@@ -29,14 +29,6 @@ type v2TenantView struct {
 	Keys      []v2TenantKey `json:"keys"`
 }
 
-func stackTenantError(w http.ResponseWriter, v2 bool, status int, message string) {
-	if v2 {
-		piError(w, "", status, piErrorType(status), message)
-		return
-	}
-	http.Error(w, message, status)
-}
-
 func v2ViewTenant(t tenant.Tenant) v2TenantView {
 	keys := make([]v2TenantKey, 0, len(t.Keys))
 	for _, key := range t.Keys {
@@ -58,14 +50,6 @@ func (m *MultiTenant) v2Tenants(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if m.Registry == nil {
 		piError(w, "", http.StatusServiceUnavailable, "tenant_registry_unavailable", "Tenant registry unavailable")
-		return
-	}
-	switch r.URL.Path {
-	case v2Base + "/auth/stack":
-		m.stackAuth(w, r, true)
-		return
-	case v2Base + "/auth/stack/tenant":
-		m.stackTenantDelete(w, r, true)
 		return
 	}
 	switch r.Method {
@@ -98,7 +82,7 @@ func (m *MultiTenant) v2IssueTenantKey(w http.ResponseWriter, r *http.Request) {
 		var input struct {
 			Capabilities []tenant.Capability `json:"capabilities"`
 		}
-		if !v2DecodeTenantBody(w, r, &input, false) {
+		if !v2DecodeTenantBody(w, r, &input) {
 			return
 		}
 		created, key, err = m.Registry.CreateRestrictedKey(id, input.Capabilities)
@@ -106,7 +90,7 @@ func (m *MultiTenant) v2IssueTenantKey(w http.ResponseWriter, r *http.Request) {
 		var input struct {
 			Name string `json:"name"`
 		}
-		if !v2DecodeTenantBody(w, r, &input, false) {
+		if !v2DecodeTenantBody(w, r, &input) {
 			return
 		}
 		if strings.TrimSpace(input.Name) == "" {
@@ -184,9 +168,9 @@ func v2TenantError(w http.ResponseWriter, err error) {
 	}
 }
 
-func v2DecodeTenantBody(w http.ResponseWriter, r *http.Request, dst any, optional bool) bool {
+func v2DecodeTenantBody(w http.ResponseWriter, r *http.Request, dst any) bool {
 	err := v2Decode(r, dst, tenantAdminMaxBodyBytes)
-	if err == nil || optional && errors.Is(err, io.EOF) {
+	if err == nil {
 		return true
 	}
 	var tooLarge *http.MaxBytesError

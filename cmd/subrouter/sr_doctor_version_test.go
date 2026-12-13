@@ -43,7 +43,7 @@ func runDoctorForTest(t *testing.T, baseURL string) string {
 	isolateCloudConfig(t)
 	t.Setenv("SUBROUTER_LOCAL_BASE_URL", baseURL+"/v1")
 	var out bytes.Buffer
-	_ = runDoctorWith(context.Background(), &fakeController{present: true}, nil, emptyStore(t), &out)
+	_ = runDoctor(context.Background(), emptyStore(t), &out)
 	return out.String()
 }
 
@@ -51,7 +51,7 @@ func TestDoctorReportsMatchingVersions(t *testing.T) {
 	noTeamPlists(t)
 	server := versionHealthServer(t, buildversion.Version())
 	out := runDoctorForTest(t, server.URL)
-	if !strings.Contains(out, "version") || !strings.Contains(out, "(CLI and daemon)") {
+	if !strings.Contains(out, "version") || !strings.Contains(out, "(CLI and server)") {
 		t.Fatalf("doctor did not report matching versions:\n%s", out)
 	}
 }
@@ -60,7 +60,7 @@ func TestDoctorSuggestsUpdateOnVersionSkew(t *testing.T) {
 	noTeamPlists(t)
 	server := versionHealthServer(t, "v0.0.1-old")
 	out := runDoctorForTest(t, server.URL)
-	if !strings.Contains(out, "daemon v0.0.1-old") || !strings.Contains(out, "update'") {
+	if !strings.Contains(out, "server v0.0.1-old") || !strings.Contains(out, "update'") {
 		t.Fatalf("doctor did not flag the skew with an update hint:\n%s", out)
 	}
 }

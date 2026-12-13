@@ -20,10 +20,6 @@ func (r srRunner) kimiCommand(ctx context.Context, args []string) error {
 		fmt.Fprintln(r.out, "Usage: sr kimi login <label>")
 		fmt.Fprintln(r.out, "       sr kimi list")
 		fmt.Fprintln(r.out, "       sr kimi remove <label>")
-		fmt.Fprintln(r.out, "       sr kimi [--account [account]] [-- kimi args...]")
-		fmt.Fprintln(r.out, "       sr kimi proxy [--account [account]] [-- kimi args...]  (explicit alias)")
-		fmt.Fprintln(r.out, "Omit --account for pooled failover; a pinned account has no account failover.")
-		fmt.Fprintln(r.out, "Plain 'kimi' remains direct.")
 		return nil
 	}
 	switch args[0] {
@@ -83,7 +79,7 @@ func (r srRunner) kimiCommand(ctx context.Context, args []string) error {
 		fmt.Fprintf(r.out, "Removed Kimi account: %s\n", acct.ID)
 		return nil
 	default:
-		return fmt.Errorf("unknown Kimi command %q; use proxy, login, list, or remove", args[0])
+		return fmt.Errorf("unknown Kimi command %q. Use login, list, or remove", args[0])
 	}
 }
 
@@ -165,7 +161,7 @@ func (r srRunner) kimiRemote(ctx context.Context, server srServerConfig, args []
 		fmt.Fprintf(r.out, "Removed Kimi account %q from server %s.\n", strings.TrimSpace(args[1]), server.Name)
 		return nil
 	default:
-		return fmt.Errorf("unknown Kimi command %q; use login, list, or remove", args[0])
+		return fmt.Errorf("unknown Kimi command %q. Use login, list, or remove", args[0])
 	}
 }
 

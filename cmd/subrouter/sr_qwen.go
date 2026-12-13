@@ -10,20 +10,16 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
+	"runtime"
 	"strings"
 	"time"
 
 	"oddparts.dev/subrouter/internal/accounts"
 	agentqwen "oddparts.dev/subrouter/internal/agents/qwen"
-	"oddparts.dev/subrouter/internal/broker"
 )
 
-func (r srRunner) qwen(ctx context.Context, args []string) error {
-	if len(args) > 0 && args[0] == "subscription" {
-		return r.qwenSubscription(ctx, args[1:], nil)
-	}
-	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
-		fmt.Fprint(r.out, `Qwen.ai Plus/Pro: sr qwen subscription login <label>
+const qwenManagementHelp = `Qwen.ai Plus/Pro: sr qwen subscription login <label>
 
 Qwen accounts use one routed pool with separate backend credentials:
   sr add-key --provider qwen --backend token-plan
@@ -41,30 +37,30 @@ Qwen console commands attach plan and quota metadata to an existing account:
                            Enable headless console-token renewal (AK/SK)
   sr qwen label <account> <email-or-label>
                            Set the saved sign-in label shown by sr status
-  sr qwen [--account [account]] [-- qwen args...]
-                           Launch Qwen Code through the selected Qwen pool
-                           Omit --account for failover; a pin has no account failover
-  sr qwen proxy [qwen args...]
-                           Backward-compatible explicit launcher alias
-                           (plain qwen remains direct)
-  Qwen serve/ACP, review, model-bearing channel-service, and container sandbox modes intentionally remain direct.
-`)
+`
+
+func (r srRunner) qwen(ctx context.Context, args []string) error {
+	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
+		fmt.Fprint(r.out, qwenManagementHelp)
 		return nil
 	}
-	if args[0] == "proxy" {
-		return r.launchQwenProxy(ctx, args[1:])
-	}
-	if args[0] != "login" {
-		if args[0] == "label" && len(args) == 3 {
-			return r.qwenLabel(ctx, args[1], args[2])
+	switch args[0] {
+	case "subscription":
+		return r.qwenSubscription(ctx, args[1:], nil)
+	case "label":
+		if len(args) != 3 {
+			return fmt.Errorf("usage: sr qwen label <account> <email-or-label>")
 		}
-		return fmt.Errorf("usage: sr qwen login [--console-account <email-or-label>] <qwen-token-account>")
+		return r.qwenLabel(ctx, args[1], args[2])
+	case "login":
+		selector, consoleAccount, accessKeyFile, err := parseQwenLoginArgs(args[1:], r.errOut)
+		if err != nil {
+			return err
+		}
+		return r.qwenLogin(ctx, selector, consoleAccount, accessKeyFile)
+	default:
+		return fmt.Errorf("unknown Qwen command %q. Use subscription, login, or label", args[0])
 	}
-	selector, consoleAccount, accessKeyFile, err := parseQwenLoginArgs(args[1:], r.errOut)
-	if err != nil {
-		return err
-	}
-	return r.qwenLogin(ctx, selector, consoleAccount, accessKeyFile)
 }
 
 func parseQwenLoginArgs(args []string, errOut io.Writer) (string, string, string, error) {
@@ -122,10 +118,17 @@ func (r srRunner) qwenLogin(ctx context.Context, selector, consoleAccount, acces
 }
 
 func (r srRunner) qwenRemote(ctx context.Context, server srServerConfig, args []string) error {
-	if len(args) > 0 && args[0] == "subscription" {
+	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
+		fmt.Fprint(r.out, qwenManagementHelp)
+		return nil
+	}
+	if args[0] == "subscription" {
 		return r.qwenSubscription(ctx, args[1:], &server)
 	}
-	if len(args) == 3 && args[0] == "label" {
+	if args[0] == "label" {
+		if len(args) != 3 {
+			return fmt.Errorf("usage: sr qwen label <account> <email-or-label>")
+		}
 		remoteAccounts, err := r.fetchServerAccounts(ctx, server)
 		if err != nil {
 			return err
@@ -140,8 +143,8 @@ func (r srRunner) qwenRemote(ctx context.Context, server srServerConfig, args []
 		}
 		return r.syncQwenConsoleToServer(ctx, root, server, accountID)
 	}
-	if len(args) == 0 || args[0] != "login" {
-		return fmt.Errorf("remote Qwen setup supports: sr qwen login [--console-account <email-or-label>] <qwen-token-account>")
+	if args[0] != "login" {
+		return fmt.Errorf("unknown Qwen command %q. Use subscription, login, or label", args[0])
 	}
 	selector, consoleAccount, accessKeyFile, err := parseQwenLoginArgs(args[1:], r.errOut)
 	if err != nil {
@@ -182,107 +185,8 @@ func matchRemoteQwenAccount(all []remoteServerAccount, selector string) (string,
 	return matches[0], nil
 }
 
-func (r srRunner) cloudQwen(ctx context.Context, args []string) error {
-	if len(args) > 0 && args[0] == "subscription" {
-		config, _, _, err := loadCloudClient(true)
-		if err != nil {
-			return err
-		}
-		if !config.HostedTenantReady() {
-			return fmt.Errorf("Qwen subscriptions require a hosted tenant endpoint; run 'sr login' to refresh this machine's team configuration")
-		}
-		server := srServerConfig{Name: "cmux", URL: strings.TrimRight(config.HostedURL, "/"), TenantKey: config.TenantKey}
-		return r.qwenSubscription(ctx, args[1:], &server)
-	}
-	if len(args) == 3 && args[0] == "label" {
-		config, _, client, err := loadCloudClient(true)
-		if err != nil {
-			return err
-		}
-		if !config.HostedTenantReady() {
-			return fmt.Errorf("Qwen quota authorization requires a hosted tenant endpoint; run 'sr login' to refresh this machine's team configuration")
-		}
-		shared, err := client.ListAccounts(ctx)
-		if err != nil {
-			return err
-		}
-		accountID, err := matchSharedQwenAccount(shared, args[1])
-		if err != nil {
-			return err
-		}
-		root := qwenHostedConsoleRoot(config)
-		if err := agentqwen.SetConsoleAccountIn(root, accountID, args[2]); err != nil {
-			return err
-		}
-		credential, err := agentqwen.ExportConsoleCredentialIn(root, accountID)
-		if err != nil {
-			return err
-		}
-		return client.UploadQwenConsoleCredential(ctx, accountID, credential)
-	}
-	if len(args) == 0 || args[0] != "login" {
-		return fmt.Errorf("hosted Qwen setup supports: sr qwen login [--console-account <email-or-label>] <qwen-token-account>")
-	}
-	selector, consoleAccount, accessKeyFile, err := parseQwenLoginArgs(args[1:], r.errOut)
-	if err != nil {
-		return err
-	}
-	config, _, client, err := loadCloudClient(true)
-	if err != nil {
-		return err
-	}
-	if !config.HostedTenantReady() {
-		return fmt.Errorf("Qwen quota authorization requires a hosted tenant endpoint; run 'sr login' to refresh this machine's team configuration")
-	}
-	shared, err := client.ListAccounts(ctx)
-	if err != nil {
-		return err
-	}
-	accountID, err := matchSharedQwenAccount(shared, selector)
-	if err != nil {
-		return err
-	}
-	stored := accounts.StoredCodexAccount{Email: accountID, Provider: accounts.ProviderQwenToken}
-	root := qwenHostedConsoleRoot(config)
-	return r.qwenLoginStored(ctx, root, stored, consoleAccount, accessKeyFile, func(ctx context.Context, accountID string) error {
-		credential, err := agentqwen.ExportConsoleCredentialIn(root, accountID)
-		if err != nil {
-			return err
-		}
-		if err := client.UploadQwenConsoleCredential(ctx, accountID, credential); err != nil {
-			return err
-		}
-		fmt.Fprintln(r.out, "Synced Qwen quota authorization to the selected hosted account pool.")
-		return nil
-	})
-}
-
 func qwenRemoteConsoleRoot(server srServerConfig) string {
 	return agentqwen.ConsoleRootForScope("remote\x00" + server.Name + "\x00" + server.URL + "\x00" + server.TenantKey)
-}
-
-func qwenHostedConsoleRoot(config broker.Config) string {
-	return agentqwen.ConsoleRootForScope("hosted\x00" + config.HostedURL + "\x00" + config.TeamID + "\x00" + config.TenantKey)
-}
-
-func matchSharedQwenAccount(all []broker.SharedAccount, selector string) (string, error) {
-	selector = strings.TrimSpace(selector)
-	matches := make([]string, 0, 1)
-	for _, item := range all {
-		if item.Kind != string(accounts.ProviderQwenToken) {
-			continue
-		}
-		if strings.EqualFold(item.ID, selector) || strings.EqualFold(item.Label, selector) || strings.EqualFold(strings.TrimPrefix(item.ID, "qwen-token:"), selector) {
-			matches = append(matches, item.ID)
-		}
-	}
-	if len(matches) == 0 {
-		return "", fmt.Errorf("no hosted Qwen Token Plan account found matching %q", selector)
-	}
-	if len(matches) > 1 {
-		return "", fmt.Errorf("multiple hosted Qwen Token Plan accounts match %q: %s", selector, strings.Join(matches, ", "))
-	}
-	return matches[0], nil
 }
 
 func (r srRunner) qwenLoginStored(ctx context.Context, root string, stored accounts.StoredCodexAccount, consoleAccount, accessKeyFile string, syncCredential func(context.Context, string) error) error {
@@ -362,11 +266,11 @@ func (r srRunner) syncQwenConsoleToSelectedRemote(ctx context.Context, accountID
 func (r srRunner) syncQwenConsoleToSelectedRemoteIn(ctx context.Context, root, accountID string) error {
 	explicitRemote := explicitServerTarget() != ""
 	if !explicitRemote {
-		config, err := cloudModeConfig()
+		config, err := loadRoutingConfig()
 		if err != nil {
 			return err
 		}
-		if config.EffectiveCredentialSource() != broker.CredentialSourceLegacy {
+		if config.EffectiveCredentialSource() != credentialSourceNamedServer {
 			return nil
 		}
 	}
@@ -434,4 +338,17 @@ func (r srRunner) syncQwenConsoleToServer(ctx context.Context, root string, serv
 	}
 	fmt.Fprintf(r.out, "Synced Qwen quota authorization to server: %s\n", server.Name)
 	return nil
+}
+
+func openBrowser(target string) {
+	var command *exec.Cmd
+	switch runtime.GOOS {
+	case "darwin":
+		command = exec.Command("open", target)
+	case "linux":
+		command = exec.Command("xdg-open", target)
+	default:
+		return
+	}
+	_ = command.Start()
 }

@@ -62,35 +62,6 @@ services:
       - admin_token
       - account_import_token
 
-  subrouter-team:
-    <<: *subrouter
-    profiles: ["team"]
-    command:
-      - serve
-      - --addr
-      - 0.0.0.0:31415
-      - --sessions
-      - /var/lib/subrouter/sessions.json
-      - --cloud-base-url
-      - ${SUBROUTER_CLOUD_BASE_URL:-https://cmux.com}
-      - --cloud-credential-source
-      - team
-    environment:
-      HOME: /var/lib/subrouter
-      SUBROUTER_STATE_DIR: /var/lib/subrouter
-      GOMEMLIMIT: 192MiB
-      GOMAXPROCS: "2"
-      SUBROUTER_PROXY_TOKEN_FILE: ""
-      SUBROUTER_CLOUD_CONFIG: /run/secrets/team_cloud_config
-      SUBROUTER_ADMIN_TOKEN_FILE: /run/secrets/admin_token
-      SUBROUTER_ACCOUNT_IMPORT_TOKEN_FILE: /run/secrets/account_import_token
-    volumes:
-      - ${SUBROUTER_DOCKER_STATE_DIR:?run through deploy/docker/compose.sh}/team:/var/lib/subrouter
-    secrets:
-      - team_cloud_config
-      - admin_token
-      - account_import_token
-
 secrets:
   proxy_token:
     file: ${SUBROUTER_DOCKER_SECRET_DIR:?run through deploy/docker/compose.sh}/proxy-token
@@ -98,5 +69,3 @@ secrets:
     file: ${SUBROUTER_DOCKER_SECRET_DIR:?run through deploy/docker/compose.sh}/admin-token
   account_import_token:
     file: ${SUBROUTER_DOCKER_SECRET_DIR:?run through deploy/docker/compose.sh}/account-import-token
-  team_cloud_config:
-    file: ${SUBROUTER_DOCKER_SECRET_DIR:?run through deploy/docker/compose.sh}/team-cloud.json

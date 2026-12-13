@@ -24,9 +24,9 @@ import (
 // (codex-account-N, token oauth-token-N) with overload failover on and its
 // jittered gaps removed, so a test exercises every layer without sleeping. It
 // has a SchedulerRef so quota and capacity marks are recorded.
-func upstreamStackTestServer(t *testing.T, poolURL *url.URL, proxies []*url.URL, accountCount int) Server {
+func upstreamStackTestServer(t *testing.T, poolURL *url.URL, accountCount int) Server {
 	t.Helper()
-	server := codexEgressServer(t, poolURL, proxies, accountCount)
+	server := codexPoolTestServer(t, poolURL, accountCount)
 	server.SchedulerRef = selectacct.NewSchedulerRef(server.Scheduler)
 	noGap := func() time.Duration { return 0 }
 	server.CodexOverloadFailover = &CodexOverloadFailoverConfig{
@@ -110,25 +110,25 @@ func TestUpstreamStackChargesSwitchedAccountFailureToThatAccount(t *testing.T) {
 		mu.Unlock()
 		switch {
 		case token == "oauth-token-0":
-			codexEgressWriteOverloaded(w)
+			writeCodexOverloaded(w)
 		case reject:
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusUnauthorized)
 			_, _ = io.WriteString(w, `{"error":{"code":"token_expired","message":"expired"}}`)
 		default:
-			codexEgressWriteCompleted(w, token)
+			writeCodexCompleted(w, token)
 		}
 	}))
 	defer pool.Close()
 	poolURL, _ := url.Parse(pool.URL)
-	server := upstreamStackTestServer(t, poolURL, nil, 3)
+	server := upstreamStackTestServer(t, poolURL, 3)
 	if _, err := server.Sessions.Put("codex", "session-charge", "codex-account-0", ""); err != nil {
 		t.Fatal(err)
 	}
 	proxy := httptest.NewServer(server.Handler())
 	defer proxy.Close()
 
-	status, body := codexEgressPost(t, proxy.URL, "session-charge")
+	status, body := postCodexResponses(t, proxy.URL, "session-charge")
 	mu.Lock()
 	defer mu.Unlock()
 	if rejected == "" {
@@ -157,12 +157,12 @@ func TestUpstreamStackSharesRetryBudgetAcrossLayers(t *testing.T) {
 		if calls.Add(1) == 1 {
 			recorder.WriteHeader(http.StatusRequestTimeout)
 		} else {
-			codexEgressWriteOverloaded(recorder)
+			writeCodexOverloaded(recorder)
 		}
 		return recorder.Result(), nil
 	})
 	var logs bytes.Buffer
-	server := upstreamStackTestServer(t, &url.URL{Scheme: "https", Host: "pool.invalid"}, nil, 3)
+	server := upstreamStackTestServer(t, &url.URL{Scheme: "https", Host: "pool.invalid"}, 3)
 	server.Logger = slog.New(slog.NewTextHandler(&logs, nil))
 	req, err := http.NewRequest(http.MethodPost, "https://pool.invalid/responses", strings.NewReader(`{"model":"gpt-6-astra","input":[]}`))
 	if err != nil {
@@ -201,68 +201,6 @@ func TestUpstreamStackSharesRetryBudgetAcrossLayers(t *testing.T) {
 	}
 }
 
-// A session pinned to an egress whose attempt answers a usage limit drops the
-// pin, and the full stack below takes over: the quota account fails over, an
-// overloaded account is capacity-marked (never the quota account), and the
-// request completes on the healthy one.
-func TestUpstreamStackPinnedEgressDropsPinOnAccountFailure(t *testing.T) {
-	var mu sync.Mutex
-	var seen []string
-	pool := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		token := upstreamStackToken(r)
-		mu.Lock()
-		seen = append(seen, token+"@"+r.Header.Get(codexEgressHeader))
-		mu.Unlock()
-		switch token {
-		case "oauth-token-0":
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusTooManyRequests)
-			_, _ = io.WriteString(w, `{"error":{"type":"usage_limit_reached","message":"quota"}}`)
-		case "oauth-token-1":
-			codexEgressWriteOverloaded(w)
-		default:
-			codexEgressWriteCompleted(w, token)
-		}
-	}))
-	defer pool.Close()
-	poolURL, _ := url.Parse(pool.URL)
-	var egressCalls atomic.Int32
-	fra := codexEgressTestProxy(t, "fra", &egressCalls)
-	server := upstreamStackTestServer(t, poolURL, []*url.URL{fra}, 3)
-	if _, err := server.Sessions.Put("codex", "session-pin", "codex-account-0", ""); err != nil {
-		t.Fatal(err)
-	}
-	server.codexEgressSessions = newAzureCodexSticky()
-	pinKey := azureCodexSessionKeyFor("codex", "session-pin")
-	server.codexEgressSessions.pin(pinKey, 0)
-	proxy := httptest.NewServer(server.Handler())
-	defer proxy.Close()
-
-	status, body := codexEgressPost(t, proxy.URL, "session-pin")
-	mu.Lock()
-	defer mu.Unlock()
-	if status != http.StatusOK || !strings.Contains(body, "served-from-oauth-token-2") {
-		t.Fatalf("status=%d body=%s, want completion from account 2 (pool saw %v)", status, body, seen)
-	}
-	if len(seen) == 0 || seen[0] != "oauth-token-0@fra" {
-		t.Fatalf("pool saw %v, want the pinned egress attempt on account 0 first", seen)
-	}
-	if _, pinned := server.codexEgressSessions.lookup(pinKey); pinned {
-		t.Fatal("pin should be dropped after an account-level failure")
-	}
-	if _, _, marked := server.SchedulerRef.CapacityMarkFor(accounts.ProviderCodex, "codex-account-0", "gpt-6-astra", ""); marked {
-		t.Fatalf("account 0 answered a usage limit but was capacity-marked (pool saw %v)", seen)
-	}
-	if strings.Contains(strings.Join(seen, ","), "oauth-token-1@") {
-		if _, _, marked := server.SchedulerRef.CapacityMarkFor(accounts.ProviderCodex, "codex-account-1", "gpt-6-astra", ""); !marked {
-			t.Fatalf("account 1 answered a capacity failure but was not capacity-marked (pool saw %v)", seen)
-		}
-	}
-	if assignment, ok := server.Sessions.Get("codex", "session-pin"); !ok || assignment.AccountID != "codex-account-2" {
-		t.Fatalf("session assignment = %+v (%t), want codex-account-2", assignment, ok)
-	}
-}
-
 // The response names the account that served it, with the credential that was
 // actually sent. The second case is the one a shared "current account" gets
 // wrong: the usage layer moves A to B, B times out, and the replay layer
@@ -283,7 +221,7 @@ func TestUpstreamStackAttributesResponseToServingAccount(t *testing.T) {
 					w.WriteHeader(http.StatusTooManyRequests)
 					return
 				}
-				codexEgressWriteCompleted(w, token)
+				writeCodexCompleted(w, token)
 			},
 			want:   "codex-account-1",
 			tokens: "oauth-token-0,oauth-token-1",
@@ -297,7 +235,7 @@ func TestUpstreamStackAttributesResponseToServingAccount(t *testing.T) {
 				case 2:
 					w.WriteHeader(http.StatusRequestTimeout)
 				default:
-					codexEgressWriteCompleted(w, token)
+					writeCodexCompleted(w, token)
 				}
 			},
 			want:   "codex-account-0",
@@ -314,7 +252,7 @@ func TestUpstreamStackAttributesResponseToServingAccount(t *testing.T) {
 				tc.respond(len(tokens), token, recorder)
 				return recorder.Result(), nil
 			})
-			server := upstreamStackTestServer(t, &url.URL{Scheme: "https", Host: "pool.invalid"}, nil, 2)
+			server := upstreamStackTestServer(t, &url.URL{Scheme: "https", Host: "pool.invalid"}, 2)
 			req, err := http.NewRequest(http.MethodPost, "https://pool.invalid/responses", strings.NewReader(`{"model":"gpt-6-astra","input":[]}`))
 			if err != nil {
 				t.Fatal(err)
@@ -349,65 +287,5 @@ func TestUpstreamStackAttributesResponseToServingAccount(t *testing.T) {
 				t.Fatalf("response attributed to %+v (%t), want %s with %s", routed, ok, tc.want, wantToken)
 			}
 		})
-	}
-}
-
-// The egress transports stand in for the wrapped base, so an egress replay
-// is a physical attempt of its own and must be counted while it runs.
-func TestCodexEgressReplayTracksPhysicalInflight(t *testing.T) {
-	ref := selectacct.NewSchedulerRef(selectacct.NewScheduler(nil))
-	egressURL, _ := url.Parse("http://egress.invalid:3128")
-	server := Server{
-		SchedulerRef: ref,
-		CodexEgress:  &CodexEgressConfig{Proxies: []*url.URL{egressURL}},
-	}
-	key := selectacct.ScoreKey(accounts.ProviderCodex, "a")
-	var egressCalls int
-	server.codexEgressTransports = []http.RoundTripper{roundTripFunc(func(_ *http.Request) (*http.Response, error) {
-		egressCalls++
-		if got := ref.InflightCounts()[key]; got != 1 {
-			t.Fatalf("inflight inside egress RoundTrip = %d, want 1", got)
-		}
-		return &http.Response{
-			StatusCode: http.StatusOK,
-			Header:     http.Header{"Content-Type": []string{"application/json"}},
-			Body:       io.NopCloser(strings.NewReader(`{"ok":true}`)),
-		}, nil
-	})}
-	base := roundTripFunc(func(_ *http.Request) (*http.Response, error) {
-		return &http.Response{
-			StatusCode: http.StatusServiceUnavailable,
-			Header:     make(http.Header),
-			Body:       io.NopCloser(strings.NewReader(`{"error":{"code":"server_is_overloaded"}}`)),
-		}, nil
-	})
-	req, err := http.NewRequest(http.MethodPost, "https://pool.invalid/responses", strings.NewReader(`{"model":"gpt-6-astra","input":[]}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	attempt := &upstreamAttempt{
-		server:   &server,
-		account:  accounts.Account{ID: "a", Provider: accounts.ProviderCodex},
-		provider: accounts.ProviderCodex,
-		budget:   newAttemptBudget(0),
-		getBody:  req.GetBody,
-	}
-	transport := upstreamLayers{
-		codexEgress: &codexEgressFallbackTransport{sessionKey: "session-inflight"},
-	}.build(base, attempt)
-
-	response, err := transport.RoundTrip(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if response.StatusCode != http.StatusOK || egressCalls != 1 {
-		t.Fatalf("status=%d egressCalls=%d, want 200 via one egress", response.StatusCode, egressCalls)
-	}
-	if _, err := io.ReadAll(response.Body); err != nil {
-		t.Fatal(err)
-	}
-	_ = response.Body.Close()
-	if got := ref.InflightCounts(); got != nil {
-		t.Fatalf("inflight after body consumption = %v, want nil", got)
 	}
 }

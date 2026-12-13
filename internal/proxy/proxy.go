@@ -3,7 +3,6 @@ package proxy
 import (
 	"bytes"
 	"context"
-	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
@@ -42,7 +41,6 @@ import (
 	agentkimi "oddparts.dev/subrouter/internal/agents/kimi"
 	agentqwen "oddparts.dev/subrouter/internal/agents/qwen"
 	"oddparts.dev/subrouter/internal/agents/qwensubscription"
-	"oddparts.dev/subrouter/internal/broker"
 	"oddparts.dev/subrouter/internal/buildversion"
 	"oddparts.dev/subrouter/internal/transcript"
 	"oddparts.dev/subrouter/selectacct"
@@ -54,13 +52,6 @@ const (
 	StoreHandshakePath    = "/_subrouter/store-handshake"
 	AccountImportEnabled  = "enabled"
 	AccountImportDisabled = "disabled"
-
-	// ShadowHealthChallengeHeader is an opt-in challenge used by the disposable
-	// shadow rehearsal helper to prove that it reached the candidate it started.
-	// Ordinary health clients do not send it and see no shadow-only fields.
-	ShadowHealthChallengeHeader = "X-Subrouter-Shadow-Challenge"
-	ShadowHealthProofField      = "shadow_candidate_proof"
-	shadowHealthDomain          = "subrouter-shadow-health-v1\x00"
 )
 
 type localDataConnectionContextKey struct{}
@@ -85,11 +76,6 @@ func authorizeLocalDataConnection(request *http.Request) {
 func localDataConnectionAuthorized(request *http.Request) bool {
 	state, ok := request.Context().Value(localDataConnectionContextKey{}).(*localDataConnectionState)
 	return ok && state != nil && state.authorized.Load()
-}
-
-type CredentialBroker interface {
-	Lease(context.Context, broker.LeaseRequest) (broker.Lease, error)
-	Report(context.Context, string, broker.LeaseReport) error
 }
 
 type Server struct {
@@ -135,30 +121,21 @@ type Server struct {
 	// RefreshAccountFn, when set, replaces the default OAuth refresh path. Test
 	// seam for simulating dead/expired refresh tokens; nil in production.
 	RefreshAccountFn func(context.Context, accounts.Account) (accounts.Account, error)
-	// CredentialBroker selects a team account and returns an access-only,
-	// short-lived lease. When configured, local refresh-token stores and the
-	// local scheduler are bypassed entirely.
-	CredentialBroker CredentialBroker
 	// antigravityImportAttestForTest is immutable after construction and lets
 	// hermetic import tests replace Google's token endpoint.
 	antigravityImportAttestForTest func(context.Context, *http.Client, agentantigravity.CredentialInfo, time.Time) (agentantigravity.CredentialInfo, error)
 	Transport                      http.RoundTripper
 	Logger                         *slog.Logger
 	ActiveSessions                 *ActiveSessions
-	RequireSessionLease            bool
 	// ForwardSessionHeaders preserves the selected session identity across an
 	// explicitly configured Subrouter-to-Subrouter delegation hop.
 	ForwardSessionHeaders bool
-	sessionLeases         *sessionLeaseStore
-	cutoverChallenges     *cutoverChallengeRegistry
 	// StreamDrops counts dropped response streams by which side ended them,
 	// so the expected client-hangup case is countable without a log line each.
 	StreamDrops *StreamDropStats
-	// Traffic counts client request outcomes for /_subrouter/traffic, which
-	// the macOS bake gate compares across worker generations.
+	// Traffic counts client request outcomes for /_subrouter/traffic.
 	Traffic *TrafficStats
-	// ReleaseStatePath, when set, names the deploy scripts' release state
-	// file; /_subrouter/health then reports it as "release".
+	// ReleaseStatePath supplies rollout state to health and the dashboard.
 	ReleaseStatePath string
 	Lifecycle        *Lifecycle
 	AdminToken       string
@@ -166,9 +143,6 @@ type Server struct {
 	// host is accepted as a Host header on loopback admin requests alongside
 	// the loopback names.
 	PublicURL string
-	// ShadowHealthKey is an ephemeral, per-process attestation key used only by
-	// the optional shadow rehearsal. Nil keeps the normal health response.
-	ShadowHealthKey []byte
 	// AccountImportToken authorizes only the protected account-import endpoint.
 	// It is intentionally distinct from AdminToken, which can read operational
 	// state and transcripts.
@@ -195,39 +169,13 @@ type Server struct {
 	// ErrorEvents records failed upstream attempts with the account pool
 	// state at that moment. Nil disables recording.
 	ErrorEvents *ErrorEventLog
-	// Bedrock, when set, enables the /bedrock/* SigV4 signing gateway.
-	Bedrock *BedrockConfig
-	// ClaudeFableAPIKey, when set, serves Claude Fable requests via this Anthropic
-	// API key (x-api-key) instead of the subscription pool or Bedrock. It applies
-	// ONLY to Fable; Opus/Sonnet/etc. continue to use the OAuth pool and never
-	// touch this key.
+	// ClaudeFableAPIKey supplies the dedicated Anthropic Fable fallback.
 	ClaudeFableAPIKey string
 
-	// ClaudeFableCacheTTLUpgradeOff disables the Bedrock-path rewrite of bare
-	// ephemeral cache_control blocks to the 1-hour TTL (see
-	// upgradeEphemeralCacheTTL). Default off = upgrade enabled.
-	ClaudeFableCacheTTLUpgradeOff bool
-	// AzureCodex, when set, serves Codex Responses requests from Azure OpenAI
-	// after the subscription pool has spent its retry budget and still failed,
-	// and pins the session to Azure afterwards so later turns keep hitting the
-	// same prompt cache. It never preempts the pool.
-	AzureCodex *AzureCodexConfig
-	// azureCodexSessions holds those pins.
-	azureCodexSessions *azureCodexSticky
-	CodexEgress        *CodexEgressConfig
 	// CodexCapacityEventsPath is the JSONL file of Codex capacity events
 	// (codex_capacity_events.go). Empty keeps them in memory only.
 	CodexCapacityEventsPath string
-	// CodexFaultInjection honors X-Subrouter-Test-Fault from loopback
-	// (codex_regions.go). Off in production except for a live test.
-	CodexFaultInjection   bool
-	codexEgressSessions   *azureCodexSticky
-	codexEgressTransports []http.RoundTripper
-	codexRegions          *codexRegionHealth
-	// codexEgressWebSocketDialers are outboundWebSocketDialer through each
-	// egress, by proxy index.
-	codexEgressWebSocketDialers []*websocket.Dialer
-	codexCapacityEvents         *codexCapacityEventLog
+	codexCapacityEvents     *codexCapacityEventLog
 	// codexCapacity keeps per-account capacity history for the live failover
 	// policy and its diagnostics report.
 	codexCapacity         *codexCapacityStats
@@ -268,8 +216,6 @@ type Server struct {
 	codexWebSocketTurnRetryDelay func(attempt int) time.Duration
 	codexPersistLoops            *codexPersistLoops
 	codexShedding                *codexSheddingTracker
-	// azureCodexRejects remembers request fields an Azure deployment refused.
-	azureCodexRejects *azureCodexFieldMemory
 	// claudeWebBalances holds CLI-pushed Claude prepaid balances for the
 	// usage-status overlay; initialized in Handler from the account store dir.
 	claudeWebBalances *claudeWebBalanceStore
@@ -280,13 +226,6 @@ type Server struct {
 	// claudeHealthFallback tracks Claude credential deaths for a server
 	// without an AccountRef; with one, the ref's tracker is used.
 	claudeHealthFallback *claudeCredentialHealth
-	// FableBedrockPrimary, when true, routes Claude Fable requests to AWS Bedrock
-	// FIRST, before the subscription pool, instead of using Bedrock only as a
-	// fallback. It only takes effect when the Bedrock gateway is configured; a
-	// non-2xx Bedrock response (or an unreachable Bedrock) falls through to the
-	// normal pool path, which keeps its own Bedrock/API-key fallback. Applies
-	// ONLY to Fable; other Claude models are unaffected.
-	FableBedrockPrimary bool
 	// tenantAccountImportAuthorized is set only on a server reached after the
 	// MultiTenant router has validated its tenant key. Global remote imports
 	// require a configured admin token instead.
@@ -1569,7 +1508,6 @@ func OpenAccountRefWithSources(ctx context.Context, store accounts.CodexStore, c
 			configuredSources[i] = store
 		case *agentantigravity.Store:
 			if store != nil {
-				store.ForServing()
 				store.RefreshTransaction = refreshTransaction
 				configuredSources[i] = store
 			}
@@ -3117,7 +3055,6 @@ func (s Server) initHandler() Server {
 	if s.AccountRef != nil {
 		s.AccountRef.configureAPIKeyUpstreams(s)
 	}
-	s.CredentialBroker = normalizedCredentialBroker(s.CredentialBroker)
 	if s.ActiveSessions == nil {
 		s.ActiveSessions = NewActiveSessions()
 	}
@@ -3160,40 +3097,8 @@ func (s Server) initHandler() Server {
 	if s.AccountRef != nil {
 		s.AccountRef.collectionLifecycle.Store(s.Lifecycle)
 	}
-	if s.sessionLeases == nil {
-		s.sessionLeases = newSessionLeaseStore()
-	}
-	if s.cutoverChallenges == nil {
-		s.cutoverChallenges = newCutoverChallengeRegistry()
-	}
 	if s.CacheFlight == nil {
 		s.CacheFlight = newSingleFlight()
-	}
-	if s.azureCodexSessions == nil {
-		path := ""
-		if s.AzureCodex != nil {
-			path = s.AzureCodex.PinStorePath
-		}
-		s.azureCodexSessions = newPersistentAzureCodexSticky(path)
-	}
-	if s.azureCodexRejects == nil {
-		s.azureCodexRejects = newAzureCodexFieldMemory()
-	}
-	if s.codexEgressSessions == nil {
-		path := ""
-		if s.CodexEgress != nil {
-			path = s.CodexEgress.PinStorePath
-		}
-		s.codexEgressSessions = newPersistentAzureCodexSticky(path)
-	}
-	if s.codexEgressTransports == nil {
-		s.codexEgressTransports = codexEgressTransports(s.CodexEgress)
-	}
-	if s.codexRegions == nil && s.CodexEgress.configured() {
-		s.codexRegions = newCodexRegionHealth(s.CodexEgress)
-	}
-	if s.codexEgressWebSocketDialers == nil {
-		s.codexEgressWebSocketDialers = codexEgressWebSocketDialers(s.CodexEgress)
 	}
 	if s.codexCapacityEvents == nil {
 		s.codexCapacityEvents = newCodexCapacityEventLog(s.CodexCapacityEventsPath)
@@ -3255,16 +3160,13 @@ func (s Server) Handler() http.Handler {
 	s.registerOperations(mux)
 	s.registerLegacyAPI(mux)
 	mux.HandleFunc("/_subrouter/", http.NotFound)
-	if s.Bedrock != nil && !s.RequireSessionLease {
-		mux.Handle("/bedrock/", s.bedrockHandler())
-	}
+	mux.HandleFunc("/bedrock", http.NotFound)
+	mux.HandleFunc("/bedrock/", http.NotFound)
 	mux.HandleFunc("/", s.serveLegacyProvider)
-	return s.Traffic.trafficCounted(guardV2(mux))
+	return s.Traffic.trafficCounted(rejectRetiredLeases(guardV2(mux)))
 }
 
 func (s Server) registerOperations(mux *http.ServeMux) {
-	mux.HandleFunc("/internal/v1/session-leases", s.requireSessionLeaseAdmin(s.handleSessionLeases))
-	mux.HandleFunc("/internal/v1/session-leases/", s.requireSessionLeaseAdmin(s.handleSessionLease))
 	mux.HandleFunc("/_subrouter/health", s.handleHealth)
 	mux.HandleFunc(StoreHandshakePath, s.handleStoreHandshake)
 	mux.HandleFunc("/_subrouter/ready", s.handleReady)
@@ -3275,7 +3177,6 @@ func (s Server) registerOperations(mux *http.ServeMux) {
 	mux.HandleFunc("/_subrouter/quiesce", s.requireAdmin(s.handleQuiesce))
 	mux.HandleFunc("/_subrouter/resume", s.requireAdmin(s.handleResume))
 	mux.HandleFunc("/_subrouter/reload-accounts", s.requireAdmin(s.handleReloadAccounts))
-	mux.HandleFunc("/_subrouter/cutover-challenge", s.requireAdmin(s.handleCutoverChallenge))
 	mux.HandleFunc("/_subrouter/dashboard", s.requireAdmin(s.handleDashboard))
 	mux.HandleFunc("/_subrouter/transcripts", s.requireAdmin(s.handleTranscriptList))
 	mux.HandleFunc("/_subrouter/transcripts/", s.requireAdmin(s.handleTranscriptDetail))
@@ -3294,8 +3195,6 @@ func (s Server) registerLegacyAPI(mux *http.ServeMux) {
 	mux.HandleFunc("/_subrouter/account-import", s.requireAccountImportAuth(s.handleAccountImport))
 	mux.HandleFunc("/_subrouter/sessions", s.requireAdmin(s.handleSessions))
 	mux.HandleFunc("/_subrouter/transcript-stats", s.requireAdmin(s.handleTranscriptStats))
-	mux.HandleFunc("/_subrouter/bedrock-cost", s.requireAdmin(s.handleBedrockCost))
-	mux.HandleFunc("/_subrouter/azure-codex-cost", s.requireAdmin(s.handleAzureCodexCost))
 	mux.HandleFunc("/_subrouter/codex-capacity", s.requireAdmin(s.handleCodexCapacity))
 	mux.HandleFunc(PlacementStatsPath, s.requireAdmin(s.handlePlacementStats))
 	mux.HandleFunc(MetricsPath, s.requireAdmin(s.handleMetrics))
@@ -3304,13 +3203,6 @@ func (s Server) registerLegacyAPI(mux *http.ServeMux) {
 	mux.HandleFunc(AccountStatePath, s.requireAdmin(s.handleAccountState))
 	mux.HandleFunc(ClaudeCredentialDeathsPath, s.requireAdmin(s.handleClaudeCredentialDeaths))
 	mux.HandleFunc("/_subrouter/device-usage", s.requireAdmin(s.handleDeviceUsage))
-}
-
-func normalizedCredentialBroker(value CredentialBroker) CredentialBroker {
-	if client, ok := value.(*broker.Client); ok && client == nil {
-		return nil
-	}
-	return value
 }
 
 func (s Server) handleHealth(w http.ResponseWriter, request *http.Request) {
@@ -3337,23 +3229,9 @@ func (s Server) handleHealth(w http.ResponseWriter, request *http.Request) {
 			}
 		}
 	}
-	if proof, ok := s.shadowHealthProof(request.Header.Get(ShadowHealthChallengeHeader)); ok {
-		payload[ShadowHealthProofField] = proof
-	}
 	payload["codex_provider_selection"] = true
-	if s.CredentialBroker == nil && !s.RequireSessionLease {
-		payload["api_v2"] = true
-	}
+	payload["api_v2"] = true
 	payload["qwen_console_renewal"] = true
-	// Whether the Codex Azure fallback is armed is otherwise invisible until a
-	// pool outage, which is exactly when nobody wants to discover it was
-	// misconfigured. Endpoint names only; keys never leave the process.
-	if names := s.AzureCodex.endpointNames(); len(names) > 0 {
-		payload["azure_codex"] = names
-	}
-	if names := s.CodexEgress.names(); len(names) > 0 {
-		payload["codex_egress"] = names
-	}
 	if s.CodexOverloadFailover.enabled() {
 		payload["codex_overload_failover"] = true
 	}
@@ -3404,20 +3282,6 @@ func (s Server) handleStoreHandshake(w http.ResponseWriter, request *http.Reques
 	}
 	authorizeLocalDataConnection(request)
 	writeJSON(w, map[string]string{"account_store_id": storeID, "account_store_proof": proof})
-}
-
-func (s Server) shadowHealthProof(challengeHex string) (string, bool) {
-	if len(s.ShadowHealthKey) != sha256.Size || len(challengeHex) != hex.EncodedLen(sha256.Size) {
-		return "", false
-	}
-	challenge, err := hex.DecodeString(challengeHex)
-	if err != nil || len(challenge) != sha256.Size {
-		return "", false
-	}
-	mac := hmac.New(sha256.New, s.ShadowHealthKey)
-	_, _ = mac.Write([]byte(shadowHealthDomain))
-	_, _ = mac.Write(challenge)
-	return hex.EncodeToString(mac.Sum(nil)), true
 }
 
 // AccountImportState reports whether this server can accept `sr add` uploads.
@@ -4331,7 +4195,7 @@ type kimiAccountImport struct {
 }
 
 func (s Server) handleAccountImport(w http.ResponseWriter, r *http.Request) {
-	if s.AccountRef == nil || s.CredentialBroker != nil {
+	if s.AccountRef == nil {
 		http.Error(w, "account import is not configured", http.StatusServiceUnavailable)
 		return
 	}
@@ -5191,14 +5055,6 @@ func (s Server) reloadAccountSnapshot(ctx context.Context, score bool) (accountC
 
 func (s Server) finishAccountReload(ctx context.Context, loaded []accounts.Account, accountGeneration uint64) (int, int, error) {
 	if s.SchedulerRef == nil {
-		return len(loaded), 0, nil
-	}
-	// In team mode the vault owns these credentials and the broker picks the
-	// account, so local scoring is both unnecessary and destructive: scoring
-	// refreshes every OAuth account, the provider rotates the refresh token on
-	// every use, and a second refresher invalidates the vault's chain (and vice
-	// versa). Two refreshers permanently break each other's accounts.
-	if s.CredentialBroker != nil {
 		return len(loaded), 0, nil
 	}
 	scoreRevision := s.SchedulerRef.ScoreRevision()
@@ -6274,6 +6130,13 @@ func (s Server) authorizeAdmin(r *http.Request) bool {
 	return s.matchesConfiguredAdminToken(r)
 }
 
+type sessionAdminView struct {
+	session.Assignment
+	Active bool `json:"active"`
+	// Only the authenticated sessions API reports retry model and account.
+	Retry *RetryStatus `json:"retry,omitempty"`
+}
+
 func (s Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
@@ -6320,6 +6183,8 @@ func (s Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+const retiredAzureCodexSelector = "X-Subrouter-Azure"
+
 func (s Server) serveLegacyProvider(w http.ResponseWriter, r *http.Request) {
 	r, mounted := claudeCodeMounted(r)
 	s.serveProvider(w, r, "", mounted)
@@ -6329,7 +6194,7 @@ func (s Server) serveProvider(w http.ResponseWriter, r *http.Request, provider a
 	requestStarted := time.Now()
 	r = withModelMetadataIntent(r)
 	if baseURLProbeRequest(r) {
-		if s.RequireSessionLease || !s.localProxyAuthorized(r) {
+		if !s.localProxyAuthorized(r) {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -6341,12 +6206,6 @@ func (s Server) serveProvider(w http.ResponseWriter, r *http.Request, provider a
 	// must not make the proxy stale. Keep the two methods that can turn this
 	// service into a generic tunnel out of the forwarding surface. CONNECT
 	// would permit arbitrary TCP tunnelling; TRACE can reflect credentials.
-	if injectedProxyFault != nil && injectedProxyFault(r) {
-		// Only builds with the subrouter_bakefault tag set this; see
-		// bake_fault_injection.go.
-		http.Error(w, "injected proxy fault", http.StatusBadGateway)
-		return
-	}
 	if !proxyMethodAllowed(r.Method) {
 		w.Header().Set("Allow", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -6356,7 +6215,7 @@ func (s Server) serveProvider(w http.ResponseWriter, r *http.Request, provider a
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
-	if !s.RequireSessionLease && rootHealthProbeRequest(r) {
+	if rootHealthProbeRequest(r) {
 		s.handleHealth(w, r)
 		return
 	}
@@ -6405,46 +6264,6 @@ func (s Server) dispatchProvider(w http.ResponseWriter, r *http.Request, request
 	if modelCatalogRequest {
 		sessionID = codexModelCatalogSessionID
 	}
-	var boundLease *sessionLease
-	if lease, presented, err := s.resolveSessionLease(r); presented {
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusUnauthorized)
-			return
-		}
-		if !lease.allowsRequest(r) {
-			http.Error(w, "session lease does not allow the requested endpoint", http.StatusForbidden)
-			return
-		}
-		if err := lease.validateRequestModel(r); err != nil {
-			if s.Logger != nil {
-				s.Logger.Warn("session lease model request rejected",
-					"provider", lease.Provider,
-					"model", lease.Model,
-					"method", r.Method,
-					"path", r.URL.Path,
-					"content_type", r.Header.Get("Content-Type"),
-					"content_encoding", r.Header.Get("Content-Encoding"),
-					"content_length", r.ContentLength,
-					"reason", err,
-				)
-			}
-			http.Error(w, "session lease does not allow the requested model", http.StatusForbidden)
-			return
-		}
-		boundLease = &lease
-		agentType = lease.Agent
-		sessionID = lease.SessionKey
-		requestProvider = lease.Provider
-		r.Header.Set("X-Subrouter-Agent", lease.Agent)
-		r.Header.Set("X-Subrouter-Session", lease.SessionKey)
-		r.Header.Set("X-Subrouter-Account-ID", lease.AccountID)
-		if lease.Model != "" {
-			r.Header.Set("X-Subrouter-Model", lease.Model)
-		}
-	} else if s.RequireSessionLease {
-		http.Error(w, "session lease required", http.StatusUnauthorized)
-		return
-	}
 	if serveCodexWorkspaceDiscovery(w, r) {
 		return
 	}
@@ -6465,37 +6284,47 @@ func (s Server) dispatchProvider(w http.ResponseWriter, r *http.Request, request
 		agentType = "codex-realtime"
 		sessionID += ":" + callID
 	}
-	r = s.withCodexFault(r)
 	routingRequest := r
 	nativeMetadata := modelMetadataIntent(r.Context()) && s.claudeCodeLogical(r) != nil
-	if modelCatalogRequest && boundLease == nil && !nativeMetadata {
+	if modelCatalogRequest && !nativeMetadata {
 		var pinnedCatalogAccount string
 		routingRequest, pinnedCatalogAccount = s.codexModelCatalogRoutingRequest(r)
 		if pinnedCatalogAccount != "" {
 			sessionID = codexPinnedModelCatalogSessionID(pinnedCatalogAccount)
 		}
 	}
-	// A caller-supplied account selector is a strict per-request binding, not
-	// a preference. Session leases install the same header internally but are
-	// already exact-bound by their lease, so keep this flag scoped to ordinary
-	// caller routing.
-	forcedAccountID := ""
-	forcedAccountSelection := false
-	noRetry := subrouterNoRetryRequest(routingRequest)
-	if boundLease == nil {
-		var err error
-		forcedAccountID, forcedAccountSelection, err = session.ExtractAccountIDWithPresence(routingRequest)
-		if err != nil {
-			http.Error(w, "invalid forced account selector", http.StatusBadRequest)
-			return
-		}
+	forcedAccountID, forcedAccountSelection, err := session.ExtractAccountIDWithPresence(routingRequest)
+	if err != nil {
+		http.Error(w, "invalid forced account selector", http.StatusBadRequest)
+		return
 	}
+	noRetry := subrouterNoRetryRequest(routingRequest)
 	// Model extraction restores the body on routingRequest. Keep both names
 	// on the same request when they originally shared body ownership.
-	recoveryContext := captureRecoveryAuthority(r.Context(), noRetry, forcedAccountSelection, boundLease != nil, s.CredentialBroker != nil)
-	platformChat := requestProvider == accounts.ProviderCodex && r.Method == http.MethodPost && codexChatCompletionsPath(r.URL.Path)
-	if platformChat {
-		recoveryContext = context.WithValue(recoveryContext, codexPlatformChatContextKey{}, true)
+	recoveryContext := captureRecoveryAuthority(r.Context(), noRetry, forcedAccountSelection)
+	forcePlatform := requestProvider == accounts.ProviderCodex && codexProviderForced(r, "X-Subrouter-OpenAI")
+	if requestProvider == accounts.ProviderCodex && codexProviderForced(r, retiredAzureCodexSelector) {
+		http.Error(w, "the Azure Codex route was removed", http.StatusGone)
+		return
+	}
+	if forcePlatform {
+		if !isCodexResponsesPost(r.Method, r.URL.Path) {
+			http.Error(w, "explicit OpenAI routing supports only POST /responses", http.StatusBadRequest)
+			return
+		}
+		if forcedAccountSelection || claudeCodeBackendMode(r.Context()) != "" {
+			http.Error(w, "explicit OpenAI routing conflicts with the configured account binding", http.StatusBadRequest)
+			return
+		}
+		if r.URL.Path == "/backend-api/codex/responses" {
+			r = r.Clone(r.Context())
+			r.URL.Path, r.URL.RawPath = "/v1/responses", ""
+			routingRequest = r
+		}
+	}
+	platformRoute := forcePlatform || requestProvider == accounts.ProviderCodex && r.Method == http.MethodPost && codexChatCompletionsPath(r.URL.Path)
+	if platformRoute {
+		recoveryContext = context.WithValue(recoveryContext, codexPlatformContextKey{}, true)
 	}
 	if routingRequest == r {
 		r = r.WithContext(recoveryContext)
@@ -6511,7 +6340,7 @@ func (s Server) dispatchProvider(w http.ResponseWriter, r *http.Request, request
 	}
 	retryPolicy := agentRetryPolicyFor(routingRequest)
 	autonomousRetry := autonomousRetryInScope(
-		retryPolicy, noRetry, forcedAccountSelection, boundLease != nil || s.CredentialBroker != nil,
+		retryPolicy, noRetry, forcedAccountSelection,
 	)
 
 	if s.claudeCodeLogical(r) == nil {
@@ -6530,11 +6359,6 @@ func (s Server) dispatchProvider(w http.ResponseWriter, r *http.Request, request
 		}
 		defer endProxyRequest()
 	}
-	// Claude Fable routing order: subscription pool (Max accounts) first, then
-	// AWS Bedrock, then the dedicated Anthropic API key. The fallback stages
-	// run when the pool gives up (usageLimitRetryTransport exhausts failover)
-	// or cannot start (no usable OAuth account). Other Claude models use the
-	// normal pool unchanged.
 	requestModel := session.ExtractModel(routingRequest, s.MaxBodyBytes)
 	requestPoolModel := ""
 	retryPoolModel := requestModel
@@ -6542,74 +6366,17 @@ func (s Server) dispatchProvider(w http.ResponseWriter, r *http.Request, request
 	if requestProvider == accounts.ProviderClaude {
 		requestPoolModel = claudePoolModel(requestModel)
 		retryPoolModel = requestPoolModel
-		fableFallbackConfigured = r.Context().Value(piEligibilityKey{}) == nil && !noRetry && !autonomousRetry && !forcedAccountSelection && boundLease == nil && s.CredentialBroker == nil &&
+		fableFallbackConfigured = r.Context().Value(piEligibilityKey{}) == nil && !noRetry && !autonomousRetry && !forcedAccountSelection &&
 			s.claudeFableEnabled() && claudeFableModel(requestModel) &&
 			r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/v1/messages")
 	}
-	// Bedrock-primary: when enabled, serve Fable straight from Bedrock before
-	// touching the subscription pool. A non-2xx or unreachable Bedrock restores
-	// the body and falls through to the normal pool path (which still carries
-	// its own Bedrock/API-key fallback), so this never hard-fails Fable.
-	if preferredAccountID == "" && s.FableBedrockPrimary && fableFallbackConfigured && s.Bedrock != nil && s.Bedrock.configured() {
-		if s.serveRecorded(w, r, agentTypeForProviderSession(agentType, requestProvider), sessionID, "fable-bedrock-primary", s.serveClaudeFableBedrockPrimary) {
-			return
-		}
-	}
 	sessionAgentType := agentTypeForProviderSession(agentType, requestProvider)
-	// Codex Azure fallback: the pool stays primary, and Azure answers only
-	// after the pool has spent its retry budget or cannot start. Once it
-	// has answered, the session is pinned so the following turns reuse the
-	// same Azure prompt cache instead of alternating providers, which would
-	// re-upload the whole conversation as a cache miss every turn.
-	azureCodexConfigured := claudeCodeBackendMode(r.Context()) == "" && !forcedAccountSelection && boundLease == nil && s.CredentialBroker == nil &&
-		requestProvider == accounts.ProviderCodex && s.AzureCodex.configured() &&
-		azureCodexRequest(r.Method, r.URL.Path)
-	azureCodexSessionKey := ""
-	// A forced request must never quietly fall through to the pool: it is
-	// the command that proves the Azure route works, so a misconfigured
-	// endpoint has to surface as an error rather than a ChatGPT answer.
-	if azureCodexForced(r) && requestProvider == accounts.ProviderCodex {
-		if !azureCodexRequest(r.Method, r.URL.Path) {
-			http.Error(w, "exclusive Codex providers support only POST /responses; this request will not use the subscription pool", http.StatusBadRequest)
-			return
-		}
-		if forcedCodexProvider(r) == "conflict" {
-			http.Error(w, "choose only one Codex provider: Azure or OpenAI", http.StatusBadRequest)
-			return
-		}
-		if !azureCodexConfigured {
-			http.Error(w, azureCodexForceUnavailableMessage(s, boundLease != nil, r), http.StatusServiceUnavailable)
-			return
-		}
-		if s.serveRecorded(w, r, sessionAgentType, sessionID, "azure-codex", func(w http.ResponseWriter, r *http.Request) bool {
-			return s.serveAzureCodex(w, r, azureCodexSessionKeyFor(sessionAgentType, sessionID), -1, "forced", false)
-		}) {
-			return
-		}
-		http.Error(w, forcedCodexProvider(r)+" codex route could not serve this request; configure an API-key endpoint for this provider and check the daemon log", http.StatusBadGateway)
-		return
-	}
-	if azureCodexConfigured && !autonomousRetry {
-		azureCodexSessionKey = azureCodexSessionKeyFor(sessionAgentType, sessionID)
-		if !noRetry {
-			if pinned, found := s.azureCodexSessions.lookup(azureCodexSessionKey); found {
-				if s.serveRecorded(w, r, sessionAgentType, sessionID, "azure-codex", func(w http.ResponseWriter, r *http.Request) bool {
-					return s.serveAzureCodex(w, r, azureCodexSessionKey, pinned, "sticky_session", true)
-				}) {
-					return
-				}
-			}
-		}
-	}
-	userEmail := session.ExtractUserEmail(r)
 	initialSessionAccount, hadInitialAssignment := "", false
 	if s.Sessions != nil {
 		if assignment, ok := s.Sessions.Get(sessionAgentType, sessionID); ok {
 			initialSessionAccount, hadInitialAssignment = assignment.AccountID, true
 		}
 	}
-	var account accounts.Account
-	var credentialLease *broker.Lease
 	var pendingSessionCommit bool
 	var pendingSessionExpectedAccount string
 	var pendingSessionMoveReason accountMoveReason
@@ -6625,88 +6392,49 @@ func (s Server) dispatchProvider(w http.ResponseWriter, r *http.Request, request
 	if !websocket.IsWebSocketUpgrade(r) && !modelMetadataIntent(r.Context()) {
 		selectionOptions.placementReservation = &placementReservation
 	}
-	var err error
-	if s.CredentialBroker != nil {
-		requiredAuthMode := claudeCodeBackendMode(r.Context())
-		if platformChat {
-			requiredAuthMode = accounts.AuthModeAPIKey
-		} else if requiredAuthMode == "" && requestProvider == accounts.ProviderCodex &&
-			(codexOAuthRequiredPath(r.URL.Path) || modelCatalogRequest) {
-			requiredAuthMode = accounts.AuthModeOAuth
+	account, sessionID, userEmail, err := s.accountForSessionProviderWithOptions(
+		requestProvider,
+		sessionAgentType,
+		sessionID,
+		routingRequest,
+		selectionOptions,
+	)
+	if err == nil {
+		selectedAccountID := account.ID
+		pendingSessionExpectedAccount = account.ID
+		if hadInitialAssignment {
+			pendingSessionExpectedAccount = initialSessionAccount
 		}
-		lease, leaseErr := s.CredentialBroker.Lease(r.Context(), broker.LeaseRequest{
-			Provider:         requestProvider,
-			RequiredAuthMode: requiredAuthMode,
-			AgentType:        sessionAgentType,
-			SessionID:        sessionID,
-			UserEmail:        userEmail,
-			PreferAccountID:  preferredAccountID,
-			ForceAccountID:   forcedAccountID,
-			Model:            session.ExtractModel(routingRequest, s.MaxBodyBytes),
-		})
-		if leaseErr != nil {
-			err = leaseErr
-		} else {
-			account = lease.Account
-			credentialLease = &lease
-			if forcedAccountSelection && !accountMatches(account, forcedAccountID) {
-				err = fmt.Errorf("requested account %q is unavailable", forcedAccountID)
-			}
-		}
-	} else {
-		account, sessionID, userEmail, err = s.accountForSessionProviderWithOptions(
+		var refreshPendingSessionCommit bool
+		account, refreshPendingSessionCommit, err = s.refreshSelectedAccount(
+			r.Context(),
 			requestProvider,
 			sessionAgentType,
 			sessionID,
+			userEmail,
 			routingRequest,
-			selectionOptions,
+			account,
 		)
-		if err == nil {
-			selectedAccountID := account.ID
-			pendingSessionExpectedAccount = account.ID
-			if hadInitialAssignment {
-				pendingSessionExpectedAccount = initialSessionAccount
-			}
-			var refreshPendingSessionCommit bool
-			account, refreshPendingSessionCommit, err = s.refreshSelectedAccount(
-				r.Context(),
-				requestProvider,
-				sessionAgentType,
-				sessionID,
-				userEmail,
-				routingRequest,
-				account,
-			)
-			pendingSessionCommit = pendingSessionCommit || refreshPendingSessionCommit && !nativeMetadata
-			if refreshPendingSessionCommit {
-				pendingSessionMoveReason = accountMoveCredential
-			}
-			if err != nil {
-				err = fmt.Errorf("refresh selected account: %w", err)
-			} else if account.ID != selectedAccountID && placementReservation != nil {
-				placementReservation.Release()
-				placementReservation = nil
-				_, placementReservation, err = pickAndReserveRoutingAccount(r.Context(), s.scheduler(), s.SchedulerRef, []accounts.Account{account})
-			}
+		pendingSessionCommit = pendingSessionCommit || refreshPendingSessionCommit && !nativeMetadata
+		if refreshPendingSessionCommit {
+			pendingSessionMoveReason = accountMoveCredential
+		}
+		if err != nil {
+			err = fmt.Errorf("refresh selected account: %w", err)
+		} else if account.ID != selectedAccountID && placementReservation != nil {
+			placementReservation.Release()
+			placementReservation = nil
+			_, placementReservation, err = pickAndReserveRoutingAccount(r.Context(), s.scheduler(), s.SchedulerRef, []accounts.Account{account})
 		}
 	}
 	if err != nil {
-		if s.SchedulerRef != nil && s.CredentialBroker == nil && !modelMetadataIntent(r.Context()) {
+		if s.SchedulerRef != nil && !modelMetadataIntent(r.Context()) {
 			// Turned away is still demand: the reset-credit spender
 			// reads it to tell a blocked pool nobody is using from one
 			// that is stopping work (see codexPoolLooksBlocked).
 			s.SchedulerRef.NoteUnserved(schedulerAccountProvider(requestProvider))
 		}
-		if fableFallbackConfigured && s.serveRecorded(w, r, sessionAgentType, sessionID, "fable-fallback", s.serveClaudeFableFallback) {
-			return
-		}
-		if !noRetry && !autonomousRetry && azureCodexConfigured && s.serveRecorded(w, r, sessionAgentType, sessionID, "azure-codex", func(w http.ResponseWriter, r *http.Request) bool {
-			return s.serveAzureCodex(w, r, azureCodexSessionKey, -1, "no_usable_account", true)
-		}) {
-			return
-		}
-		if !autonomousRetry && !forcedAccountSelection && claudeCodeBackendMode(r.Context()) == "" && azureCodexUpgradeShouldFallBack(s, boundLease, requestProvider, r) {
-			http.Error(w, "codex pool has no usable account; retry over https", http.StatusUpgradeRequired)
+		if fableFallbackConfigured && s.serveClaudeFableFallback(w, r) {
 			return
 		}
 		if forcedAccountSelection && pinnedAccountNeedsReauth(err) {
@@ -6735,32 +6463,15 @@ func (s Server) dispatchProvider(w http.ResponseWriter, r *http.Request, request
 		writeAccountSelectionUnavailable(w, err)
 		return
 	}
-	if mode := claudeCodeBackendMode(r.Context()); mode != "" && account.AuthMode != mode {
+	if mode := requestBackendMode(r.Context(), requestProvider); mode != "" && account.AuthMode != mode {
 		http.Error(w, "selected credential does not support the requested backend", http.StatusServiceUnavailable)
-		return
-	}
-	// A broker lease already carries its own short-lived credential and the
-	// account is not in the local store, so refreshing it here would strip
-	// the very token the lease provided. The non-broker branch above does
-	// its own refresh.
-	if boundLease != nil && !boundLease.allowsAccount(account) {
-		http.Error(w, "session lease account binding is unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	markTrafficAccount(r.Context(), account.ID)
 
 	auth := account.AuthorizationHeader()
 	if auth == "" {
-		if fableFallbackConfigured && s.serveRecorded(w, r, sessionAgentType, sessionID, "fable-fallback", s.serveClaudeFableFallback) {
-			return
-		}
-		if !noRetry && !autonomousRetry && azureCodexConfigured && s.serveRecorded(w, r, sessionAgentType, sessionID, "azure-codex", func(w http.ResponseWriter, r *http.Request) bool {
-			return s.serveAzureCodex(w, r, azureCodexSessionKey, -1, "no_usable_credential", true)
-		}) {
-			return
-		}
-		if !autonomousRetry && !forcedAccountSelection && claudeCodeBackendMode(r.Context()) == "" && azureCodexUpgradeShouldFallBack(s, boundLease, requestProvider, r) {
-			http.Error(w, "codex pool has no usable credential; retry over https", http.StatusUpgradeRequired)
+		if fableFallbackConfigured && s.serveClaudeFableFallback(w, r) {
 			return
 		}
 		http.Error(w, "selected account has no usable credential", http.StatusServiceUnavailable)
@@ -6781,48 +6492,12 @@ func (s Server) dispatchProvider(w http.ResponseWriter, r *http.Request, request
 		return
 	}
 	if websocket.IsWebSocketUpgrade(r) {
-		// A voice sideband joins an already-created call. Responses-only
-		// egress diversion and turn replay cannot recreate that call.
+		// A voice sideband joins an existing call that turn replay cannot recreate.
 		realtimeSocket := codexLivePath(r.URL.Path)
 		if realtimeSocket {
 			autonomousRetry = false
 		}
-		var azureDivert func(model string) bool
-		if !realtimeSocket && !forcedAccountSelection && boundLease == nil && s.CredentialBroker == nil &&
-			requestProvider == accounts.ProviderCodex && s.CodexEgress.configured() {
-			// The dial itself goes out of the session's region: its pinned
-			// egress, else a region that is not cooling for the model.
-			if plan := s.planCodexWebSocketRegions(r.Context(), sessionAgentType, sessionID, retryPoolModel); plan != nil {
-				r = r.WithContext(withCodexWebSocketRegionPlan(r.Context(), plan))
-			}
-			// The divert parameter is named for Azure but any capacity
-			// divert fits: egress first, since it is the same model on
-			// the same account, then Azure.
-			azureDivert = func(model string) bool {
-				if s.codexEgressWebSocketDivert(sessionAgentType, sessionID, model) {
-					return true
-				}
-				if !autonomousRetry && s.AzureCodex.configured() {
-					return s.azureCodexWebSocketDivert(sessionAgentType, sessionID, model)
-				}
-				return false
-			}
-		}
-		if !realtimeSocket && azureDivert == nil && !autonomousRetry && !forcedAccountSelection && boundLease == nil && s.CredentialBroker == nil &&
-			requestProvider == accounts.ProviderCodex && s.AzureCodex.configured() {
-			key := azureCodexSessionKeyFor(sessionAgentType, sessionID)
-			if _, pinned := s.azureCodexSessions.lookup(key); pinned {
-				// 426 is the one refusal Codex answers by switching the
-				// session to the HTTP transport, where the sticky pin
-				// serves it from Azure. Any other status ends the turn.
-				http.Error(w, "codex session is pinned to the azure fallback; retry over https", http.StatusUpgradeRequired)
-				return
-			}
-			azureDivert = func(model string) bool {
-				return s.azureCodexWebSocketDivert(sessionAgentType, sessionID, model)
-			}
-		}
-		s.proxyWebSocket(w, r, account, credentialLease, sessionAgentType, sessionID, userEmail, requestPoolModel, retryPoolModel, upstream, azureDivert, autonomousRetry, pendingSessionCommit, pendingSessionExpectedAccount, pendingSessionMoveReason)
+		s.proxyWebSocket(w, r, account, sessionAgentType, sessionID, userEmail, requestPoolModel, retryPoolModel, upstream, autonomousRetry, pendingSessionCommit, pendingSessionExpectedAccount, pendingSessionMoveReason)
 		return
 	}
 	proxyRequest := r.Clone(r.Context())
@@ -6852,6 +6527,12 @@ func (s Server) dispatchProvider(w http.ResponseWriter, r *http.Request, request
 			s.Logger.Warn("retryable request body exceeds retry buffer", "agent", sessionAgentType, "session", sessionID, "account", account.ID, "method", r.Method, "path", proxyRequest.URL.Path, "content_length", r.ContentLength, "max_bytes", replayablePostMaxBodyBytes)
 		}
 	}
+	if forcePlatform {
+		if err := prepareExplicitOpenAIResponses(proxyRequest, max(int64(replayablePostMaxBodyBytes), s.MaxBodyBytes)); err != nil {
+			http.Error(w, "invalid request for explicit OpenAI routing", http.StatusBadRequest)
+			return
+		}
+	}
 	if postReplayable && requestProvider == accounts.ProviderClaude && account.AuthMode == accounts.AuthModeOAuth {
 		if _, err := upgradeClaudeRequestCacheTTL(proxyRequest); err != nil {
 			http.Error(w, "upgrade Claude cache TTL: "+err.Error(), http.StatusBadGateway)
@@ -6876,9 +6557,8 @@ func (s Server) dispatchProvider(w http.ResponseWriter, r *http.Request, request
 	// chatgpt.com streams Codex turns with no Content-Type; label them
 	// here, below every layer that tells a stream from a body by it.
 	transport := http.RoundTripper(sniffContentTypeTransport{base: s.transport()})
-	azureCodexFallbackReady := !noRetry && !autonomousRetry && azureCodexConfigured && retryPost && postReplayable
 	usageRetryMaxAttempts := 0
-	eligibility := recoveryEligibilityFor(requestProvider, account.AuthMode, proxyRequest, postReplayable, forcedAccountSelection, boundLease != nil, s.CredentialBroker != nil)
+	eligibility := recoveryEligibilityFor(requestProvider, account.AuthMode, proxyRequest, postReplayable, forcedAccountSelection)
 	installUsageFailover := eligibility.Allowed
 	if installUsageFailover {
 		usageRetryMaxAttempts = s.usageLimitRetryMaxAttempts(r.Context(), requestProvider)
@@ -6937,7 +6617,7 @@ func (s Server) dispatchProvider(w http.ResponseWriter, r *http.Request, request
 				maxAttempts:             usageRetryMaxAttempts,
 				fableFallback:           fableFallback,
 				commitFirstSuccess:      pendingSessionCommit,
-				skipWeeklyDrain:         forcedAccountSelection || preferredAccountID != "" || boundLease != nil,
+				skipWeeklyDrain:         forcedAccountSelection || preferredAccountID != "",
 				weeklyDrainNewPlacement: !hadInitialAssignment,
 				expectedAccount:         pendingSessionExpectedAccount,
 				pendingMoveReason:       pendingSessionMoveReason,
@@ -6964,8 +6644,8 @@ func (s Server) dispatchProvider(w http.ResponseWriter, r *http.Request, request
 		// only retries capacity failures on the session's own account (its
 		// prompt cache lives there); the failover adds account switching.
 		codexOverloadFailoverReady := !noRetry && !forcedAccountSelection &&
-			requestProvider == accounts.ProviderCodex && azureCodexRequest(r.Method, r.URL.Path) &&
-			account.AuthMode == accounts.AuthModeOAuth && boundLease == nil && s.CredentialBroker == nil
+			requestProvider == accounts.ProviderCodex && isCodexResponsesPost(r.Method, r.URL.Path) &&
+			account.AuthMode == accounts.AuthModeOAuth
 		if codexOverloadFailoverReady {
 			layers.codexOverload = &codexOverloadFailoverTransport{
 				policy: s.CodexOverloadFailover.codexCapacityRetryPolicyFor(r, s.Logger),
@@ -6977,28 +6657,8 @@ func (s Server) dispatchProvider(w http.ResponseWriter, r *http.Request, request
 				inputTokens: codexInputTokensFromBytes(session.ExtractBodySize(proxyRequest, s.MaxBodyBytes)),
 			}
 		}
-		codexEgressReady := !noRetry && s.CodexEgress.configured() &&
-			requestProvider == accounts.ProviderCodex && azureCodexRequest(r.Method, r.URL.Path)
-		// Region rotation and the capacity outcome record cover every
-		// Codex Responses request, with or without a fixed account.
-		layers.codexRegional = !noRetry && s.CodexEgress.configured() && requestProvider == accounts.ProviderCodex &&
-			azureCodexRequest(r.Method, r.URL.Path) && s.CredentialBroker == nil
-		layers.codexOutcome = layers.codexRegional
-		if codexEgressReady {
-			layers.codexEgress = &codexEgressFallbackTransport{
-				sessionKey: azureCodexSessionKeyFor(sessionAgentType, sessionID),
-			}
-		}
-		if azureCodexFallbackReady {
-			layers.azureCodex = &azureCodexFallbackTransport{
-				sessionKey: azureCodexSessionKey,
-				// requestPoolModel, not retryPoolModel: a Codex usage limit is
-				// account-wide, so the mark must not be scoped to one model.
-				poolModel: requestPoolModel,
-			}
-		}
 		transport = layers.build(transport, attempt)
-		if !noRetry && account.Provider == accounts.ProviderQwenOAuth && !installUsageFailover && s.CredentialBroker == nil {
+		if !noRetry && account.Provider == accounts.ProviderQwenOAuth && !installUsageFailover {
 			transport = qwenSubscriptionRepairTransport{base: transport, server: &s, account: account, attempt: attempt}
 		}
 		if autonomousRetry && (requestProvider == accounts.ProviderCodex || requestProvider == accounts.ProviderClaude) {
@@ -7008,10 +6668,7 @@ func (s Server) dispatchProvider(w http.ResponseWriter, r *http.Request, request
 				budget: requestRetryBudget, retriesPerPass: requestMaxAttempts - 1,
 			}
 		}
-		if layers.codexOutcome {
-			transport = codexCapacityOutcomeTransport{base: transport, attempt: attempt}
-		}
-	} else if s.CredentialBroker == nil || recoveryState(proxyRequest.Context()) != nil {
+	} else {
 		// Non-replayable requests bypass the retry stack, so give their
 		// single physical attempt the same response-lifetime accounting.
 		addressed := accounts.Account{ID: account.ID, Provider: account.Provider}
@@ -7031,7 +6688,7 @@ func (s Server) dispatchProvider(w http.ResponseWriter, r *http.Request, request
 			},
 		}
 	}
-	if !noRetry && account.Provider == accounts.ProviderQwenOAuth && r.Method == http.MethodGet && s.CredentialBroker == nil {
+	if !noRetry && account.Provider == accounts.ProviderQwenOAuth && r.Method == http.MethodGet {
 		transport = qwenSubscriptionRepairTransport{base: transport, server: &s, account: account}
 	}
 	rp.Transport = transport
@@ -7045,7 +6702,7 @@ func (s Server) dispatchProvider(w http.ResponseWriter, r *http.Request, request
 				return fmt.Errorf("bind realtime call account: %w", err)
 			}
 		}
-		if requestProvider == accounts.ProviderCodex && azureCodexRequest(r.Method, r.URL.Path) &&
+		if requestProvider == accounts.ProviderCodex && isCodexResponsesPost(r.Method, r.URL.Path) &&
 			r.Header.Get(CodexCapacityRetryableHeader) == "1" {
 			response, _ = codexRetryableCapacityResponse(response)
 		}
@@ -7108,15 +6765,6 @@ func (s Server) dispatchProvider(w http.ResponseWriter, r *http.Request, request
 			placedAccountID: account.ID,
 			started:         requestStarted,
 		}, responseAccount)
-		if credentialLease != nil {
-			s.reportCredentialLease(
-				credentialLease.ID,
-				account.Provider,
-				account.AuthMode,
-				response.StatusCode,
-				response.Header,
-			)
-		}
 		clarifyClaudeAccountFailure(response, responseAccount)
 		return nil
 	}
@@ -7141,19 +6789,10 @@ func (s Server) dispatchProvider(w http.ResponseWriter, r *http.Request, request
 		if s.Logger != nil {
 			s.Logger.Error("proxy request failed", "agent", sessionAgentType, "session", sessionID, "account", account.ID, "method", r.Method, "path", proxyRequest.URL.Path, "upstream", upstream.Host, "error", err)
 		}
-		if credentialLease != nil {
-			s.reportCredentialLease(
-				credentialLease.ID,
-				account.Provider,
-				account.AuthMode,
-				http.StatusBadGateway,
-				nil,
-			)
-		}
 		http.Error(w, "upstream request failed", http.StatusBadGateway)
 	}
 
-	if s.SchedulerRef != nil && s.CredentialBroker == nil {
+	if s.SchedulerRef != nil {
 		// Live debit: the scheduler sees its own routed traffic draining
 		// the usage snapshot between refreshes (sticky and fresh picks
 		// both consume quota).
@@ -7169,14 +6808,7 @@ func (s Server) dispatchProvider(w http.ResponseWriter, r *http.Request, request
 		// device / client type). Without them a concurrency spike is an
 		// anonymous wall of user="" sessions that cannot be traced to whatever
 		// fired it (a load-test loader, an agent fleet, etc.).
-		if markerHash, armed := cutoverCanaryRequestEvidence(proxyRequest, sessionAgentType, sessionID, s.activeSession(sessionAgentType, sessionID), s.cutoverChallenges, time.Now().UTC()); armed {
-			// Gate-5 evidence must bind the exact challenged request without
-			// publishing the selected account identity. The normal non-canary log
-			// shape below remains unchanged for operational compatibility.
-			s.Logger.Info("proxy request", privacySafeCutoverRequestLogAttrs(sessionAgentType, sessionID, userEmailHash(userEmail), r.Method, r.URL.Path, upstream.Host, clientRemoteIP(r), r.UserAgent(), markerHash)...)
-		} else {
-			s.Logger.Info("proxy request", "agent", sessionAgentType, "session", sessionID, "user_hash", userEmailHash(userEmail), "account", account.ID, "method", r.Method, "path", r.URL.Path, "upstream", upstream.Host, "remote_addr", clientRemoteIP(r), "user_agent", r.UserAgent())
-		}
+		s.Logger.Info("proxy request", "agent", sessionAgentType, "session", sessionID, "user_hash", userEmailHash(userEmail), "account", account.ID, "method", r.Method, "path", r.URL.Path, "upstream", upstream.Host, "remote_addr", clientRemoteIP(r), "user_agent", r.UserAgent())
 	}
 
 	// Read-heavy polling endpoints: identical concurrent requests share
@@ -7254,30 +6886,6 @@ func (s Server) dispatchProvider(w http.ResponseWriter, r *http.Request, request
 	rp.ServeHTTP(w, proxyRequest)
 }
 
-func privacySafeCutoverRequestLogAttrs(agent, sessionID, userHash, method, path, upstream, remoteAddr, userAgent, markerHash string) []any {
-	return []any{
-		"agent", agent,
-		"session", sessionID,
-		"user_hash", userHash,
-		"method", method,
-		"path", path,
-		"upstream", upstream,
-		"remote_addr", remoteAddr,
-		"user_agent", userAgent,
-		"cutover_marker_hash", markerHash,
-	}
-}
-
-// azureCodexUpgradeShouldFallBack reports whether a Codex websocket upgrade
-// that the pool cannot start should be refused with 426 instead of 503. Codex
-// switches the session to the HTTP transport only on 426, and only the HTTP
-// path can serve the turn from Azure; a 503 ends the turn with nothing tried.
-func azureCodexUpgradeShouldFallBack(s Server, boundLease *sessionLease, provider accounts.Provider, r *http.Request) bool {
-	return boundLease == nil && s.CredentialBroker == nil &&
-		provider == accounts.ProviderCodex && s.AzureCodex.configured() &&
-		websocket.IsWebSocketUpgrade(r)
-}
-
 func (s Server) localProxyAuthorized(r *http.Request) bool {
 	token := strings.TrimSpace(s.LocalProxyToken)
 	if token == "" {
@@ -7323,77 +6931,6 @@ func baseURLProbeRequest(r *http.Request) bool {
 	return r.Method == http.MethodHead && (r.URL.Path == "" || r.URL.Path == "/")
 }
 
-func credentialLeaseOutcome(
-	provider accounts.Provider,
-	statusCode int,
-	header http.Header,
-) broker.LeaseOutcome {
-	if statusCode == http.StatusUnauthorized {
-		return broker.LeaseUnauthorized
-	}
-	if provider.Family() == accounts.ProviderQwen && statusCode == http.StatusPaymentRequired {
-		return broker.LeaseRateLimited
-	}
-	if provider == accounts.ProviderClaude {
-		if claudeUnifiedStatus(header) == "rejected" ||
-			statusCode == http.StatusTooManyRequests {
-			return broker.LeaseRateLimited
-		}
-		if statusCode >= 200 && statusCode < 400 {
-			return broker.LeaseSuccess
-		}
-		return broker.LeaseProviderError
-	}
-	switch {
-	case statusCode >= 200 && statusCode < 400:
-		return broker.LeaseSuccess
-	case statusCode == http.StatusTooManyRequests:
-		return broker.LeaseRateLimited
-	default:
-		return broker.LeaseProviderError
-	}
-}
-
-func credentialLeaseReport(
-	provider accounts.Provider,
-	authMode accounts.AuthMode,
-	statusCode int,
-	header http.Header,
-) broker.LeaseReport {
-	report := broker.LeaseReport{
-		Outcome:    credentialLeaseOutcome(provider, statusCode, header),
-		StatusCode: statusCode,
-	}
-	if report.Outcome == broker.LeaseRateLimited {
-		report.CooldownScope = broker.LeaseCooldownAccount
-		if provider == accounts.ProviderClaude {
-			if claudeRejectionIsModelPoolScoped(header) ||
-				(statusCode == http.StatusTooManyRequests &&
-					claudeUnifiedStatus(header) != "rejected") {
-				report.CooldownScope = broker.LeaseCooldownQuota
-			}
-			report.RetryAt = claudeExhaustionExpiry(header, time.Now())
-		} else {
-			report.RetryAt = retryAfterExpiry(header, time.Now())
-		}
-		return report
-	}
-	if statusCode != http.StatusForbidden ||
-		cloudflareChallengeResponse(header) {
-		return report
-	}
-	report.Outcome = broker.LeaseForbidden
-	report.CooldownScope = broker.LeaseCooldownQuota
-	if provider == accounts.ProviderClaude &&
-		authMode == accounts.AuthModeOAuth {
-		// Anthropic uses a bare 403 when OAuth is disabled for the account's
-		// organization. Keep every model off that credential without refreshing
-		// its still-valid chain. Rejected quota headers took precedence above.
-		report.CooldownScope = broker.LeaseCooldownAccount
-	}
-	return report
-}
-
 func retryAfterExpiry(header http.Header, now time.Time) time.Time {
 	until := parseRetryAfter(strings.TrimSpace(header.Get("Retry-After")), now)
 	if until.IsZero() {
@@ -7423,51 +6960,7 @@ func parseRetryAfter(raw string, now time.Time) time.Time {
 	return until
 }
 
-func cloudflareChallengeResponse(header http.Header) bool {
-	return strings.EqualFold(
-		strings.TrimSpace(header.Get("Cf-Mitigated")),
-		"challenge",
-	)
-}
-
-func (s Server) reportCredentialLease(
-	leaseID string,
-	provider accounts.Provider,
-	authMode accounts.AuthMode,
-	statusCode int,
-	header http.Header,
-) {
-	if s.CredentialBroker == nil || leaseID == "" {
-		return
-	}
-	report := credentialLeaseReport(provider, authMode, statusCode, header)
-	if report.Outcome == broker.LeaseUnauthorized ||
-		report.Outcome == broker.LeaseForbidden ||
-		report.Outcome == broker.LeaseRateLimited {
-		if invalidator, ok := s.CredentialBroker.(interface {
-			InvalidateLease(string)
-		}); ok {
-			invalidator.InvalidateLease(leaseID)
-		}
-		// The next local request must not race ahead of central refresh or quota
-		// rotation and receive the same failed credential again.
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := s.CredentialBroker.Report(ctx, leaseID, report); err != nil && s.Logger != nil {
-			s.Logger.Warn("credential lease report failed", "lease", leaseID, "status", statusCode, "error", err)
-		}
-		return
-	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := s.CredentialBroker.Report(ctx, leaseID, report); err != nil && s.Logger != nil {
-			s.Logger.Warn("credential lease report failed", "lease", leaseID, "status", statusCode, "error", err)
-		}
-	}()
-}
-
-func (s Server) proxyWebSocket(w http.ResponseWriter, r *http.Request, account accounts.Account, credentialLease *broker.Lease, agentType, sessionID, userEmail, poolModel, compatibilityModel string, upstream *url.URL, azureDivert func(model string) bool, autonomousRetry bool, pendingSessionCommit bool, pendingSessionExpectedAccount string, pendingSessionMoveReason accountMoveReason) {
+func (s Server) proxyWebSocket(w http.ResponseWriter, r *http.Request, account accounts.Account, agentType, sessionID, userEmail, poolModel, compatibilityModel string, upstream *url.URL, autonomousRetry bool, pendingSessionCommit bool, pendingSessionExpectedAccount string, pendingSessionMoveReason accountMoveReason) {
 	if !webSocketOriginAllowed(r) {
 		http.Error(w, "websocket origin not allowed", http.StatusForbidden)
 		return
@@ -7478,7 +6971,7 @@ func (s Server) proxyWebSocket(w http.ResponseWriter, r *http.Request, account a
 	turnScoped := account.Provider == accounts.ProviderCodex && !codexLivePath(r.URL.Path)
 	releaseInflight := func() {}
 	var admissionLease *admissionLease
-	if !turnScoped && s.CredentialBroker == nil && s.admission != nil {
+	if !turnScoped && s.admission != nil {
 		key := admissionKeyFor(schedulerAccountProvider(account.Provider), account.ID, poolModel)
 		var err error
 		admissionLease, err = s.acquireAccountAdmission(r.Context(), key, admissionSessionKey{agent: agentType, session: sessionID})
@@ -7490,7 +6983,7 @@ func (s Server) proxyWebSocket(w http.ResponseWriter, r *http.Request, account a
 			return
 		}
 	}
-	if !turnScoped && s.SchedulerRef != nil && s.CredentialBroker == nil {
+	if !turnScoped && s.SchedulerRef != nil {
 		releaseInflight = s.SchedulerRef.BeginInflight(schedulerAccountProvider(account.Provider), account.ID)
 	}
 	defer func() {
@@ -7516,16 +7009,12 @@ func (s Server) proxyWebSocket(w http.ResponseWriter, r *http.Request, account a
 	r = r.WithContext(withTranscriptRequestID(r.Context(), transcriptRequestID))
 	s.recordWebSocketMeta(r, transcriptRequestID, upstreamURL, headers, agentType, sessionID, userEmail, account, upstream)
 
-	regionPlan := codexWebSocketRegionPlanFrom(r.Context())
-	if regionPlan != nil && regionPlan.allFaulted {
-		http.Error(w, errCodexRegionsFaulted.Error(), http.StatusServiceUnavailable)
-		return
-	}
 	if _, err := s.accountPolicyForAttempt(r.Context(), account, time.Now()); err != nil {
 		writeAdmissionRejected(w, err)
 		return
 	}
-	upstreamConn, response, upstreamSlot, err := s.dialCodexWebSocket(r.Context(), regionPlan, upstreamURL.String(), headers)
+	dialer := outboundWebSocketDialer()
+	upstreamConn, response, err := dialer.DialContext(r.Context(), upstreamURL.String(), headers)
 	if err != nil {
 		status := 502
 		if response != nil {
@@ -7543,7 +7032,6 @@ func (s Server) proxyWebSocket(w http.ResponseWriter, r *http.Request, account a
 				"session", sessionID,
 				"account", account.ID,
 				"upstream", upstreamURL.Host,
-				"region", s.codexRegions.name(upstreamSlot),
 				"path", upstreamURL.Path,
 				"status", status,
 				"error", err,
@@ -7552,25 +7040,10 @@ func (s Server) proxyWebSocket(w http.ResponseWriter, r *http.Request, account a
 				"cf_ray", websocketResponseHeader(response, "Cf-Ray"),
 				"content_type", websocketResponseHeader(response, "Content-Type"))
 		}
-		if credentialLease != nil {
-			var responseHeader http.Header
-			if response != nil {
-				responseHeader = response.Header
-			}
-			s.reportCredentialLease(
-				credentialLease.ID,
-				account.Provider,
-				account.AuthMode,
-				status,
-				responseHeader,
-			)
-		}
 		http.Error(w, err.Error(), status)
 		return
 	}
 	link := newWebSocketUpstreamLink(upstreamConn)
-	link.setRegion(upstreamSlot)
-	link.regional = regionPlan != nil
 	defer link.close()
 	if response != nil && response.Body != nil {
 		defer response.Body.Close()
@@ -7580,9 +7053,6 @@ func (s Server) proxyWebSocket(w http.ResponseWriter, r *http.Request, account a
 	responseHeader := http.Header{}
 	if response != nil {
 		responseHeader = cloneWebSocketResponseHeaders(response.Header)
-	}
-	if regionPlan != nil {
-		responseHeader.Set(codexRegionHeader, s.codexRegions.name(upstreamSlot))
 	}
 	clientConn, err := upgrader.Upgrade(w, r, responseHeader)
 	if err != nil {
@@ -7612,9 +7082,7 @@ func (s Server) proxyWebSocket(w http.ResponseWriter, r *http.Request, account a
 	if turnScoped && s.Lifecycle != nil {
 		modelState.retirement = newWebSocketRetirement(s.Lifecycle)
 	}
-	// The broker owns leased accounts. Keep their pre-existing exclusion
-	// from the local pool's admission policy and scheduler counters.
-	if turnScoped && s.CredentialBroker == nil {
+	if turnScoped {
 		modelState.admission = &webSocketTurnAdmission{
 			server: &s, gate: s.admission, ref: s.SchedulerRef,
 			provider: schedulerAccountProvider(account.Provider), account: account.ID,
@@ -7622,34 +7090,20 @@ func (s Server) proxyWebSocket(w http.ResponseWriter, r *http.Request, account a
 		}
 		defer modelState.admission.close()
 	}
-	// A connection that could dial other regions retries a self-contained
-	// turn there behind the open socket, a few times, before falling back
-	// to the 1012 reconnect a non-autonomous client sees.
-	modelState.regionRetry = !modelState.autonomousRetrying && link.regional && !modelState.realtime &&
-		account.Provider == accounts.ProviderCodex
-	if !modelState.autonomousRetrying && !modelState.regionRetry && !modelState.realtime &&
-		!modelState.capacityRetryable && azureDivert == nil &&
+	if !modelState.autonomousRetrying && !modelState.realtime && !modelState.capacityRetryable &&
 		account.Provider == accounts.ProviderCodex && !s.CodexOverloadFailover.enabled() &&
-		!subrouterNoRetryRequest(r) && session.ExtractAccountID(r) == "" && s.CredentialBroker == nil {
+		!subrouterNoRetryRequest(r) && session.ExtractAccountID(r) == "" {
 		policy := s.CodexOverloadFailover.codexCapacityRetryPolicyFor(r, s.Logger)
-		stay, _ := s.CodexOverloadFailover.stayPolicy(policy)
+		stay := s.CodexOverloadFailover.stayPolicy(policy)
 		modelState.sameAccountRetry = &stay
 		modelState.replayBudget = codexWebSocketReplayBudget
 	}
-	if modelState.autonomousRetrying || modelState.regionRetry || modelState.sameAccountRetry != nil {
-		regionKey := azureCodexSessionKeyFor(agentType, sessionID)
+	if modelState.autonomousRetrying || modelState.sameAccountRetry != nil {
 		link.redial = func(ctx context.Context) (*websocket.Conn, error) {
 			if _, err := s.accountPolicyForAttempt(ctx, account, time.Now()); err != nil {
 				return nil, err
 			}
-			slot := link.nextRedialSlot(s.codexRegions, webSocketTurnModel(modelState, compatibilityModel), codexFaultFrom(r.Context()), regionKey)
-			conn, response, err := s.codexWebSocketDialer(slot).DialContext(ctx, upstreamURL.String(), headers)
-			if err == nil {
-				link.setRegion(slot)
-			} else if response == nil && slot != codexRegionLocalSlot && ctx.Err() == nil {
-				s.codexRegions.note(webSocketTurnModel(modelState, compatibilityModel), slot, true)
-				link.markRegionTried(slot)
-			}
+			conn, response, err := dialer.DialContext(ctx, upstreamURL.String(), headers)
 			if response != nil && response.Body != nil {
 				_ = response.Body.Close()
 			}
@@ -7659,9 +7113,6 @@ func (s Server) proxyWebSocket(w http.ResponseWriter, r *http.Request, account a
 					// like any other 401 so the 1012 reconnect the retry falls
 					// back to lands on another account.
 					s.markAccountExhaustedCredentialForAccount(account)
-					if credentialLease != nil {
-						s.reportCredentialLease(credentialLease.ID, account.Provider, account.AuthMode, response.StatusCode, response.Header)
-					}
 					return nil, webSocketRedialCredentialError{err: err}
 				}
 				return nil, err
@@ -7675,20 +7126,6 @@ func (s Server) proxyWebSocket(w http.ResponseWriter, r *http.Request, account a
 		if tokenUsageTrackedSession(r, sessionID) {
 			modelState.usageSessionKey = tokenUsageSessionKey(account.Provider, agentType, sessionID)
 		}
-	}
-	var leaseFailureReported atomic.Bool
-	reportLeaseFailure := func(statusCode int) {
-		if credentialLease == nil ||
-			!leaseFailureReported.CompareAndSwap(false, true) {
-			return
-		}
-		s.reportCredentialLease(
-			credentialLease.ID,
-			account.Provider,
-			account.AuthMode,
-			statusCode,
-			nil,
-		)
 	}
 	var wg sync.WaitGroup
 	copyContext, cancelCopy := context.WithCancel(r.Context())
@@ -7720,27 +7157,17 @@ func (s Server) proxyWebSocket(w http.ResponseWriter, r *http.Request, account a
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		s.copyWebSocketMessages(copyContext, account.Provider, agentType, sessionID, userEmail, account.ID, poolModel, modelState, "client_to_upstream", clientConn, link, nil, nil)
+		s.copyWebSocketMessages(copyContext, account.Provider, agentType, sessionID, userEmail, account.ID, poolModel, modelState, "client_to_upstream", clientConn, link)
 		cancelCopy()
 		link.close()
 	}()
 	go func() {
 		defer wg.Done()
-		s.copyWebSocketMessages(copyContext, account.Provider, agentType, sessionID, userEmail, account.ID, poolModel, modelState, "upstream_to_client", clientConn, link, reportLeaseFailure, azureDivert)
+		s.copyWebSocketMessages(copyContext, account.Provider, agentType, sessionID, userEmail, account.ID, poolModel, modelState, "upstream_to_client", clientConn, link)
 		cancelCopy()
 		_ = clientConn.Close()
 	}()
 	wg.Wait()
-	if credentialLease != nil &&
-		leaseFailureReported.CompareAndSwap(false, true) {
-		s.reportCredentialLease(
-			credentialLease.ID,
-			account.Provider,
-			account.AuthMode,
-			http.StatusSwitchingProtocols,
-			nil,
-		)
-	}
 }
 
 func webSocketOriginAllowed(r *http.Request) bool {
@@ -7823,11 +7250,6 @@ type webSocketModelState struct {
 	// failures the same bounded, same-account wait as HTTP Responses.
 	sameAccountRetry   *overloadRetryPolicy
 	sameAccountRetries int
-	// regionRetry lets a non-autonomous connection that can dial other
-	// regions retry a self-contained pre-output capacity turn in another
-	// region, up to codexWebSocketRegionRetries times per turn.
-	regionRetry       bool
-	regionRetriesUsed int
 	// pendingBodies parallels pending with each response.create's body, kept
 	// only on autonomous connections so a failed turn can be resent upstream
 	// without the client reconnecting.
@@ -7945,7 +7367,7 @@ func (s *webSocketModelState) observe(body []byte) {
 	}
 	s.pending = append(s.pending, model)
 	s.pendingTiers = append(s.pendingTiers, tier)
-	if s.autonomousRetrying || s.regionRetry || s.sameAccountRetry != nil {
+	if s.autonomousRetrying || s.sameAccountRetry != nil {
 		// The observed body is a pooled buffer released after forwarding.
 		var replay []byte
 		var reserved int64
@@ -8008,7 +7430,6 @@ func (s *webSocketModelState) complete() {
 	s.outputForwarded = false
 	s.turnCapacityAccount = ""
 	s.turnCapacityFailures = 0
-	s.regionRetriesUsed = 0
 	s.sameAccountRetries = 0
 }
 
@@ -8031,37 +7452,7 @@ func (s *webSocketModelState) turnRetryable() bool {
 	if len(s.pendingBodies) == 0 || len(s.pendingBodies[0]) == 0 || s.outputForwarded {
 		return false
 	}
-	if s.autonomousRetrying || s.sameAccountRetry != nil {
-		return true
-	}
-	return s.regionRetry && s.regionRetriesUsed < codexWebSocketRegionRetries &&
-		!codexWebSocketCreateChained(s.pendingBodies[0])
-}
-
-// codexWebSocketRegionRetries bounds the region retries of one turn on a
-// non-autonomous connection: its client did not opt into an open-ended wait.
-const codexWebSocketRegionRetries = 3
-
-// regionRetryLeft reports a non-autonomous region retry still in budget.
-func (s *webSocketModelState) regionRetryLeft() bool {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.regionRetry && s.regionRetriesUsed < codexWebSocketRegionRetries
-}
-
-// spendRegionRetry takes one region retry of the turn in flight; false when
-// the connection is autonomous (no budget) or the budget is spent.
-func (s *webSocketModelState) spendRegionRetry() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.autonomousRetrying {
-		return true
-	}
-	if !s.regionRetry || s.regionRetriesUsed >= codexWebSocketRegionRetries {
-		return false
-	}
-	s.regionRetriesUsed++
-	return true
+	return s.autonomousRetrying || s.sameAccountRetry != nil
 }
 
 // codexWebSocketRequestServiceTier reads service_tier from a response.create
@@ -8129,7 +7520,7 @@ func codexWebSocketResponseFinished(body []byte) bool {
 	}
 }
 
-func (s Server) copyWebSocketMessages(ctx context.Context, provider accounts.Provider, agentType, sessionID, userEmail, accountID, poolModel string, modelState *webSocketModelState, direction string, client *websocket.Conn, link *webSocketUpstreamLink, reportLeaseFailure func(int), azureDivert func(model string) bool) {
+func (s Server) copyWebSocketMessages(ctx context.Context, provider accounts.Provider, agentType, sessionID, userEmail, accountID, poolModel string, modelState *webSocketModelState, direction string, client *websocket.Conn, link *webSocketUpstreamLink) {
 	terminalDelivered := false
 	observeMessage := func(messageType int, body []byte) error {
 		if modelState.realtime {
@@ -8154,7 +7545,7 @@ func (s Server) copyWebSocketMessages(ctx context.Context, provider accounts.Pro
 			capacityEvent := func(outcome string, attempts int) {
 				advisedBody, advised := codexCapacityClientRetryAdvice(body)
 				s.recordCodexCapacityEvent(CodexCapacityEvent{
-					Transport: "websocket", Region: s.codexRegions.name(link.currentRegion()), Account: accountID,
+					Transport: "websocket", Region: "local", Account: accountID,
 					Model: webSocketTurnModel(modelState, poolModel), Tier: modelState.currentTier(),
 					Reason: codexCapacityReason(body, "websocket"), Agent: agentType, Session: sessionID,
 					Outcome: outcome, Attempts: attempts,
@@ -8163,7 +7554,6 @@ func (s Server) copyWebSocketMessages(ctx context.Context, provider accounts.Pro
 			}
 			if failureClass == codexFailureServer {
 				s.noteCodexSessionCapacityFailure(agentType, sessionID, accountID)
-				s.codexRegions.note(webSocketTurnModel(modelState, poolModel), link.currentRegion(), true)
 				capacityEvent(codexCapacityOutcomeAttempt, 0)
 				link.noteTurnCapacityFailure()
 			}
@@ -8177,7 +7567,7 @@ func (s Server) copyWebSocketMessages(ctx context.Context, provider accounts.Pro
 				// account is still marked so the next turn avoids it (quota
 				// by the usage-limit case below).
 				if failureClass == codexFailureServer && s.CodexOverloadFailover.enabled() {
-					s.noteCodexCapacityFailure(accountID, azureCodexSessionKeyFor(agentType, sessionID), webSocketTurnModel(modelState, poolModel), modelState.currentTier(), codexCapacityReason(body, "websocket"), s.CodexOverloadFailover.capacityMarkTTL(codexRetryHintJSON(body)))
+					s.noteCodexCapacityFailure(accountID, codexSessionKey(agentType, sessionID), webSocketTurnModel(modelState, poolModel), modelState.currentTier(), codexCapacityReason(body, "websocket"), s.CodexOverloadFailover.capacityMarkTTL(codexRetryHintJSON(body)))
 					s.recordCodexCapacityOutcome(webSocketTurnModel(modelState, poolModel), modelState.currentTier(), true)
 				}
 				if s.Logger != nil {
@@ -8193,16 +7583,11 @@ func (s Server) copyWebSocketMessages(ctx context.Context, provider accounts.Pro
 				case codexFailureQuota:
 					// The event is terminal for Codex, so it must not be
 					// delivered. Mark the account and close 1012: the
-					// reconnect picks another account, and when nothing in
-					// the pool can start it, the upgrade answers 426 and the
-					// HTTP path reaches the fallback.
+					// reconnect picks another account.
 					s.markCodexAccountExhaustedFromBody(provider, accountID, poolModel, body)
 					if s.Logger != nil {
 						s.Logger.Warn("codex websocket turn hit a usage limit; rerouting session to another account",
 							"agent", agentType, "session", sessionID, "account", accountID, "pool", poolModel)
-					}
-					if reportLeaseFailure != nil {
-						reportLeaseFailure(http.StatusTooManyRequests)
 					}
 					return errCodexWebSocketReroute
 				case codexFailureThrottle:
@@ -8214,7 +7599,7 @@ func (s Server) copyWebSocketMessages(ctx context.Context, provider accounts.Pro
 						model := webSocketTurnModel(modelState, poolModel)
 						tier := modelState.currentTier()
 						if s.CodexOverloadFailover.enabled() {
-							s.noteCodexCapacityFailure(accountID, azureCodexSessionKeyFor(agentType, sessionID), model, tier, codexCapacityReason(body, "websocket"), s.CodexOverloadFailover.capacityMarkTTL(codexRetryHintJSON(body)))
+							s.noteCodexCapacityFailure(accountID, codexSessionKey(agentType, sessionID), model, tier, codexCapacityReason(body, "websocket"), s.CodexOverloadFailover.capacityMarkTTL(codexRetryHintJSON(body)))
 						}
 						s.recordCodexCapacityOutcome(model, tier, true)
 						// Replaying a capacity failure on the same account
@@ -8225,18 +7610,12 @@ func (s Server) copyWebSocketMessages(ctx context.Context, provider accounts.Pro
 						// it, so the 1012 reconnect lands on another account.
 						// Only an explicit capacity failure moves the session,
 						// and only when another account can take the model.
-						// A region retry still in budget comes first: it keeps the
-						// account (and its prompt cache) and moves only the region.
 						if s.CodexOverloadFailover.enabled() && codexCapacityFailureJSON(body) &&
-							!modelState.regionRetryLeft() &&
 							modelState.noteTurnCapacityFailure(accountID) > codexCapacitySameAccountRetries &&
 							s.codexCapacitySwitchAvailable(ctx, agentType, sessionID, accountID, model, tier) {
 							if s.Logger != nil {
 								s.Logger.Warn("codex websocket turn still at capacity after a same-account retry; switching account",
 									"agent", agentType, "session", sessionID, "account", accountID, "model", model)
-							}
-							if reportLeaseFailure != nil {
-								reportLeaseFailure(http.StatusServiceUnavailable)
 							}
 							s.codexCapacityCounters.add(codexCapacityCounterAccountSwitch)
 							return errCodexWebSocketReroute
@@ -8249,19 +7628,7 @@ func (s Server) copyWebSocketMessages(ctx context.Context, provider accounts.Pro
 						return errCodexWebSocketTurnRetry
 					}
 					if s.codexOverloadWebSocketRerouteWithPolicy(ctx, agentType, sessionID, accountID, webSocketTurnModel(modelState, poolModel), modelState.currentTier(), body, modelState.capacityPersist, modelState.autonomousRetrying, modelState.inputTokenEstimate()) {
-						if reportLeaseFailure != nil {
-							reportLeaseFailure(http.StatusServiceUnavailable)
-						}
 						return errCodexWebSocketReroute
-					}
-					if azureDivert != nil {
-						model := modelState.current()
-						if model == "" {
-							model = poolModel
-						}
-						if azureDivert(model) {
-							return errAzureCodexWebSocketDivert
-						}
 					}
 					if modelState.capacityRetryable && codexCapacityFailureJSON(body) {
 						if s.codexRetryableCapacityWebSocketReroute(ctx, agentType, sessionID, modelState.capacityPersist) {
@@ -8275,13 +7642,6 @@ func (s Server) copyWebSocketMessages(ctx context.Context, provider accounts.Pro
 			switch {
 			case usageLimitJSON(body):
 				s.markCodexAccountExhaustedFromBody(provider, accountID, poolModel, body)
-				if reportLeaseFailure != nil {
-					reportLeaseFailure(http.StatusTooManyRequests)
-				}
-			case credentialUnauthorizedJSON(body):
-				if reportLeaseFailure != nil {
-					reportLeaseFailure(http.StatusUnauthorized)
-				}
 			case provider == accounts.ProviderCodex && codexChatGPTModelUnsupportedJSON(body):
 				if model := modelState.current(); model != "" {
 					// A WebSocket cannot replay the rejected turn in-place. The
@@ -8299,25 +7659,15 @@ func (s Server) copyWebSocketMessages(ctx context.Context, provider accounts.Pro
 				modelState.noteUpstreamMessage(time.Now())
 				s.recordWebSocketTokenUsage(provider, accountID, modelState.usageSessionKey, modelState, poolModel, body)
 				if codexWebSocketResponseCompleted(body) {
-					region := link.currentRegion()
-					s.codexRegions.note(webSocketTurnModel(modelState, poolModel), region, false)
 					if failures := link.takeTurnCapacityFailures(); failures > 0 {
 						s.recordCodexCapacityEvent(CodexCapacityEvent{
-							Transport: "websocket", Region: s.codexRegions.name(region), Account: accountID,
+							Transport: "websocket", Region: "local", Account: accountID,
 							Model: webSocketTurnModel(modelState, poolModel), Tier: modelState.currentTier(),
 							Agent: agentType, Session: sessionID, Outcome: codexCapacityOutcomeAbsorbed, Attempts: failures,
 						})
 					}
-					if link.regional && region == codexRegionLocalSlot {
-						// Served at home again: a leftover egress pin would only
-						// keep the next reconnect away from the closest region.
-						key := azureCodexSessionKeyFor(agentType, sessionID)
-						if _, pinned := s.codexEgressSessions.lookup(key); pinned {
-							s.codexEgressSessions.unpin(key)
-						}
-					}
 					s.clearAccountCapacity(accountID, webSocketTurnModel(modelState, poolModel))
-					s.noteCodexCapacitySuccess(accountID, azureCodexSessionKeyFor(agentType, sessionID))
+					s.noteCodexCapacitySuccess(accountID, codexSessionKey(agentType, sessionID))
 					s.noteCodexSessionCapacitySuccess(agentType, sessionID, accountID)
 					s.recordCodexCapacityOutcome(webSocketTurnModel(modelState, poolModel), modelState.currentTier(), false)
 				}
@@ -8349,7 +7699,7 @@ func (s Server) copyWebSocketMessages(ctx context.Context, provider accounts.Pro
 	reconnectVisible := func() {
 		if failures := link.takeTurnCapacityFailures(); failures > 0 {
 			s.recordCodexCapacityEvent(CodexCapacityEvent{
-				Transport: "websocket", Region: s.codexRegions.name(link.currentRegion()), Account: accountID,
+				Transport: "websocket", Region: "local", Account: accountID,
 				Model: webSocketTurnModel(modelState, poolModel), Tier: modelState.currentTier(),
 				Reason: "reconnect_1012", Agent: agentType, Session: sessionID,
 				Outcome: codexCapacityOutcomeClientVisible, Attempts: failures,
@@ -8362,7 +7712,7 @@ func (s Server) copyWebSocketMessages(ctx context.Context, provider accounts.Pro
 		if !toUpstream {
 			src, dst = link.current(), client
 			openWriter = func(messageType int) (io.WriteCloser, error) {
-				if modelState.autonomousRetrying || modelState.regionRetry || modelState.sameAccountRetry != nil || modelState.admission != nil {
+				if modelState.autonomousRetrying || modelState.sameAccountRetry != nil || modelState.admission != nil {
 					writer := &bufferedWebSocketWriter{conn: client, messageType: messageType}
 					writer.clientRetryAdvice = messageType == websocket.TextMessage && modelState.sameAccountRetry != nil && modelState.hasForwardedOutput()
 					if modelState.admission != nil {
@@ -8391,8 +7741,6 @@ func (s Server) copyWebSocketMessages(ctx context.Context, provider accounts.Pro
 				return
 			}
 			if !toUpstream && provider == accounts.ProviderCodex &&
-				// A region retry covers capacity failures only: an upstream drop
-				// or refusal still reaches a non-autonomous client as before.
 				(errors.Is(err, errCodexWebSocketTurnRetry) || (modelState.autonomousRetrying && modelState.turnRetryable() && webSocketUpstreamLost(err))) {
 				// A failure event leaves the upstream socket usable; any
 				// other error here is the upstream (or client) going away.
@@ -8406,11 +7754,6 @@ func (s Server) copyWebSocketMessages(ctx context.Context, provider accounts.Pro
 				}
 				reconnectVisible()
 				closeWebSocketWithServiceRestart(dst, "codex capacity retry; reconnect")
-				return
-			}
-			if errors.Is(err, errAzureCodexWebSocketDivert) {
-				reconnectVisible()
-				closeWebSocketWithServiceRestart(dst, "codex pool is at capacity; reconnect")
 				return
 			}
 			if errors.Is(err, errCodexWebSocketReroute) {
@@ -8799,20 +8142,10 @@ func (o *webSocketMessageObserver) abort() {
 // TCP close makes the other peer report abnormal closure 1006 even when the
 // first peer sent a valid WebSocket close frame. Unexpected transport loss is
 // translated to 1011 so the proxy still terminates with a valid close frame.
-// errAzureCodexWebSocketDivert says an upstream Codex websocket message was a
-// capacity failure the Azure fallback will absorb: the message must not reach
-// the client (Codex treats it as terminal), the session is already pinned,
-// and both connections close so the client reconnects — its next upgrade is
-// refused with 426, which is the one status Codex answers by switching to the
-// HTTP transport, where the sticky pin serves the turn from Azure.
-var errAzureCodexWebSocketDivert = errors.New("codex websocket turn diverted to the azure fallback")
-
 // errCodexWebSocketReroute says an upstream Codex websocket message was an
 // account-level failure (quota): the account is already marked exhausted, the
 // message must not reach the client, and the connection closes with 1012 so
-// the client reconnects and the account pick lands somewhere usable. No pin:
-// the pool's other accounts are free and come first; the fallback catches the
-// reconnect only when nothing in the pool can start it.
+// the client reconnects and the account pick lands somewhere usable.
 var errCodexWebSocketReroute = errors.New("codex websocket turn rerouted off an exhausted account")
 
 var errCodexWebSocketCapacityRetry = errors.New("codex websocket turn needs a capacity retry")
@@ -9021,19 +8354,6 @@ func (s Server) markAccountExhaustedRefreshFailure(account accounts.Account, err
 		return
 	}
 	s.markAccountExhausted(account.Provider, account.ID, "")
-}
-
-// claudeExhaustionExpiry picks when an exhaustion mark should lapse:
-// anthropic-ratelimit-unified-reset (epoch seconds, the authoritative window
-// reset) when present, else Retry-After delta-seconds or HTTP-date, else the
-// scheduler default.
-// Clamped to [now+1m, now+8d]: the floor guards clock skew / already-passed
-// resets, the ceiling guards a nonsense far-future header pinning an account
-// out forever.
-// claudeExhaustionExpiry keeps the account-wide legacy behavior for callers
-// without a request model (for example a broker lease report).
-func claudeExhaustionExpiry(header http.Header, now time.Time) time.Time {
-	return claudeExhaustionExpiryForPool(header, now, "")
 }
 
 // claudeExhaustionExpiryForPool uses the reset of the *binding rejected*
@@ -9509,10 +8829,6 @@ func (s Server) captureRequestBody(r *http.Request, requestID, agentType, sessio
 	if s.Transcripts == nil || r.Body == nil || !transcriptWorthRecording(sessionID) {
 		return
 	}
-	if s.Transcripts.SegmentMode() {
-		r.Body = newRequestBodyCapture(r.Body, r.ContentLength, s.Transcripts, requestID, agentType, sessionID, r.Header.Get("Content-Encoding"))
-		return
-	}
 	r.Body = newStreamingTranscriptReadCloser(streamingTranscriptConfig{
 		ReadCloser: r.Body,
 		Recorder:   s.Transcripts,
@@ -9538,7 +8854,7 @@ func (s Server) recordReplayableRequestBody(r *http.Request, requestID, agentTyp
 	if err != nil {
 		return
 	}
-	s.Transcripts.RecordRequestBody(agentType, sessionID, "http_body", "client_to_upstream", nextTranscriptStreamID(), captured, r.Header.Get("Content-Encoding"), map[string]any{"request_id": requestID})
+	s.Transcripts.RecordRequestBody(agentType, sessionID, "http_body", "client_to_upstream", nextTranscriptStreamID(), captured, map[string]any{"request_id": requestID})
 }
 
 // streamCancelAttribution reports which side ended a response stream. A read
@@ -9652,16 +8968,8 @@ func (s Server) captureResponseBodyForRequest(response *http.Response, clientCtx
 		return
 	}
 	payload := map[string]any{"status": response.StatusCode}
-	if s.Transcripts != nil && s.Transcripts.SegmentMode() {
-		// Which account and provider actually answered, after any failover
-		// or fallback, and the response headers (Bedrock and Azure fallbacks
-		// are visible there).
-		if requestID != "" {
-			payload["request_id"] = requestID
-		}
-		payload["account"] = accountID
-		payload["provider"] = string(provider)
-		payload["response_headers"] = transcript.RedactedHeaders(response.Header)
+	if requestID != "" {
+		payload["request_id"] = requestID
 	}
 	responseCtx := context.Background()
 	if response.Request != nil {
@@ -9762,7 +9070,6 @@ func (s Server) captureResponseBodyForRequest(response *http.Response, clientCtx
 		Direction:  "upstream_to_client",
 		StreamID:   nextTranscriptStreamID(),
 		Payload:    payload,
-		Started:    streamStarted,
 		InspectMax: usageLimitInspectMaxBytes,
 		OnInspect:  inspect,
 		onReadError: func(err error, bytesRead int) {
@@ -9806,7 +9113,6 @@ type streamingTranscriptConfig struct {
 	Direction   string
 	StreamID    string
 	Payload     map[string]any
-	Started     time.Time
 	InspectMax  int64
 	OnInspect   func([]byte)
 	onReadError func(error, int)
@@ -9822,7 +9128,6 @@ func newStreamingTranscriptReadCloser(config streamingTranscriptConfig) io.ReadC
 		direction:   config.Direction,
 		streamID:    config.StreamID,
 		payload:     config.Payload,
-		started:     config.Started,
 		inspectMax:  config.InspectMax,
 		onInspect:   config.OnInspect,
 		onReadError: config.onReadError,
@@ -9839,7 +9144,6 @@ type streamingTranscriptReadCloser struct {
 	direction   string
 	streamID    string
 	payload     map[string]any
-	started     time.Time
 	inspect     []byte
 	inspectMax  int64
 	onInspect   func([]byte)
@@ -9902,14 +9206,6 @@ func (r *streamingTranscriptReadCloser) Close() error {
 	r.closeOnce.Do(func() {
 		sum := hex.EncodeToString(r.hasher.Sum(nil))
 		if r.recorder != nil && r.recorder.Enabled() {
-			if !r.started.IsZero() && r.recorder.SegmentMode() {
-				summary := make(map[string]any, len(r.payload)+1)
-				for key, value := range r.payload {
-					summary[key] = value
-				}
-				summary["duration_ms"] = time.Since(r.started).Milliseconds()
-				r.payload = summary
-			}
 			r.recorder.RecordPayloadSummary(r.agentType, r.sessionID, r.eventType, r.direction, r.streamID, int64(r.bytesRead), sum, r.chunks, r.payload)
 		}
 		if r.onInspect != nil {
@@ -10132,7 +9428,6 @@ func (s Server) accountForSessionProvider(provider accounts.Provider, agentType,
 
 type accountSelectionOptions struct {
 	allowFableAPIKeyPool bool
-	ignoreForcedAccount  bool
 	oauthOnly            bool
 	preferredAccountID   string
 	// pendingSessionCommit is set when an existing sticky assignment is
@@ -10149,13 +9444,9 @@ type accountSelectionOptions struct {
 func (s Server) accountForSessionProviderWithOptions(provider accounts.Provider, agentType, sessionID string, r *http.Request, options accountSelectionOptions) (accounts.Account, string, string, error) {
 	userEmail := session.ExtractUserEmail(r)
 	metadata := modelMetadataIntent(r.Context()) || modelMetadataRequest(r)
-	forcedAccountID := ""
-	if !options.ignoreForcedAccount {
-		var err error
-		forcedAccountID, _, err = session.ExtractAccountIDWithPresence(r)
-		if err != nil {
-			return accounts.Account{}, sessionID, userEmail, fmt.Errorf("invalid forced account selector: %w", err)
-		}
+	forcedAccountID, _, err := session.ExtractAccountIDWithPresence(r)
+	if err != nil {
+		return accounts.Account{}, sessionID, userEmail, fmt.Errorf("invalid forced account selector: %w", err)
 	}
 	model := session.ExtractModel(r, s.MaxBodyBytes)
 	availablePolicies, err := s.accountPolicyCandidatesForProvider(r.Context(), provider)
@@ -10200,10 +9491,7 @@ func (s Server) accountForSessionProviderWithOptions(provider accounts.Provider,
 		availablePolicies = oauthAccountPolicies(availablePolicies)
 	}
 	if provider == accounts.ProviderClaude && !options.allowFableAPIKeyPool && s.claudeFableEnabled() && claudeFableModel(model) {
-		// Fable order is subscription pool -> Bedrock -> dedicated API key, so
-		// metered API-key pool accounts never preempt the Bedrock stage. With no
-		// OAuth account usable, selection fails and the handler serves the
-		// fallback chain directly.
+		// Prefer the subscription pool before the dedicated Anthropic Fable key.
 		availablePolicies = oauthAccountPolicies(availablePolicies)
 	}
 	enabledPolicies := accounts.FilterAvailable(availablePolicies, time.Now())
@@ -10578,15 +9866,8 @@ func (s Server) pickClaudeModelQuotaProbe(poolModel string, base selectacct.Sche
 	return account, err == nil
 }
 
-// pickClaudeExtraUsageFallback returns the funded paid-usage account with the
-// most remaining balance, only when every Claude subscription account in the
-// candidate pool is unusable for this request: exhausted on its 5h window,
-// its weekly window, or the request's model pool. Extra usage is tier 3 of
-// the Claude cost order (see claude_cost_tiers.go): a 5h-only cooldown still
-// reaches it, because the alternative is the client's paid Bedrock route, not
-// a free wait. The funded account must be unusable too, or it would serve the
-// request from plan quota anyway. Only a known positive remaining balance
-// under the account's own monthly limit authorizes paid use.
+// pickClaudeExtraUsageFallback spends a known positive balance only after
+// every candidate's subscription quota is unusable for this request.
 func pickClaudeExtraUsageFallback(scheduler selectacct.Scheduler, candidates []accounts.Account) (accounts.Account, bool) {
 	var best accounts.Account
 	bestRemaining := -1.0
@@ -10778,13 +10059,7 @@ type providerSelectionPolicy struct {
 	// Codex sets this (#216): its per-account prompt cache makes moving
 	// expensive, but holding a session on a truly empty account is worse.
 	retentionFloorGated bool
-	// constrainedMoveGated: when a session must consider leaving, the move
-	// happens only for a materially better target (see
-	// keepConstrainedStickyAssignment). Codex sets this to stop
-	// constrained-pool ping-pong. Claude must NOT set it: a Claude session
-	// only reaches the constrained branch when its account is exhausted, and
-	// for fable an exhausted pool has to surface a selection failure so the
-	// Bedrock fallback chain runs instead of a keep.
+	// Only Codex needs this gate to avoid switching between constrained accounts.
 	constrainedMoveGated bool
 }
 
@@ -10842,8 +10117,7 @@ const minStickyMoveHeadroomGain = 0.10
 // The headroom comparison reads measured scores (ScoreFor), not live-debited
 // ones: the debit floors a busy account's headroom at 0.01, which would veto
 // every destination under load even when it has real room. Non-Codex
-// providers keep their existing move-on-constraint behaviour, including the
-// Claude fable path whose selection failure triggers the Bedrock fallback.
+// providers keep their existing move-on-constraint behavior.
 func (s Server) keepConstrainedStickyAssignment(scheduler selectacct.Scheduler, current, picked accounts.Account) bool {
 	if !selectionPolicyFor(current).constrainedMoveGated || current.AuthMode != accounts.AuthModeOAuth {
 		return false
@@ -10943,7 +10217,7 @@ func (s Server) refreshUsageScoresForRequest(ctx context.Context) {
 	if modelMetadataIntent(ctx) {
 		return
 	}
-	if s.CredentialBroker != nil || s.SchedulerRef == nil || !s.SchedulerRef.Stale(s.UsageScoreTTL) {
+	if s.SchedulerRef == nil || !s.SchedulerRef.Stale(s.UsageScoreTTL) {
 		return
 	}
 	if _, blocked := s.allOAuthAccountsWaitingForReset(time.Now()); blocked {
@@ -10981,8 +10255,7 @@ func (s Server) refreshUsageScoresForRequest(ctx context.Context) {
 // returns when ctx ends or the server starts draining; an in-flight sweep is
 // cancelled with ctx.
 func (s Server) RunUsageScoreRefresher(ctx context.Context) {
-	s.CredentialBroker = normalizedCredentialBroker(s.CredentialBroker)
-	if s.UsageScoreTTL <= 0 || s.SchedulerRef == nil || s.CredentialBroker != nil {
+	if s.UsageScoreTTL <= 0 || s.SchedulerRef == nil {
 		return
 	}
 	timer := time.NewTimer(s.nextUsageScoreRefreshDelay())
@@ -11036,11 +10309,6 @@ func (s Server) nextUsageScoreRefreshDelay() time.Duration {
 // which releases it.
 func (s Server) claimUsageScoreRefresh(ctx context.Context) ([]accounts.Account, uint64, bool) {
 	if !s.OptionalCollectionAllowed() {
-		return nil, 0, false
-	}
-	// See reloadAccounts: in team mode refreshing local OAuth accounts rotates
-	// refresh tokens the vault owns, which invalidates them for both sides.
-	if s.CredentialBroker != nil {
 		return nil, 0, false
 	}
 	if s.SchedulerRef == nil {
@@ -11509,10 +10777,7 @@ func (s Server) accountPolicyCandidatesForProvider(ctx context.Context, provider
 	if allowed, ok := ctx.Value(piEligibilityKey{}).(piEligibility); ok {
 		candidates = slices.DeleteFunc(candidates, func(a accounts.AccountWithPolicy) bool { return !allowed.accepts(a.Account) })
 	}
-	mode := claudeCodeBackendMode(ctx)
-	if provider == accounts.ProviderCodex && ctx.Value(codexPlatformChatContextKey{}) == true {
-		mode = accounts.AuthModeAPIKey
-	}
+	mode := requestBackendMode(ctx, provider)
 	if mode != "" {
 		candidates = slices.DeleteFunc(candidates, func(candidate accounts.AccountWithPolicy) bool {
 			return candidate.Account.AuthMode != mode
@@ -11814,6 +11079,12 @@ func upgradeClaudeRequestCacheTTL(r *http.Request) (bool, error) {
 	return true, nil
 }
 
+func upgradeEphemeralCacheTTL(body []byte) []byte {
+	return bytes.ReplaceAll(body,
+		[]byte(`"cache_control":{"type":"ephemeral"}`),
+		[]byte(`"cache_control":{"type":"ephemeral","ttl":"1h"}`))
+}
+
 type prefixReadCloser struct {
 	io.Reader
 	io.Closer
@@ -11878,11 +11149,7 @@ type usageLimitRetryTransport struct {
 	// account whose pool is cooked but whose base windows are healthy is not
 	// retried for a model it cannot serve.
 	poolModel string
-	// fableFallback, when set, serves the request via the Fable fallback chain
-	// (Bedrock, then the dedicated Anthropic API key) once the subscription
-	// pool gives up. Set only for Claude Fable requests with a chain configured;
-	// it also restricts account failover to OAuth accounts so metered API-key
-	// pool accounts never preempt the Bedrock stage.
+	// fableFallback uses the dedicated Anthropic key after subscription attempts.
 	fableFallback func() (*http.Response, bool)
 	// budget and attempt: see replayablePostRetryTransport.
 	budget  *attemptBudget
@@ -11958,10 +11225,7 @@ func routedResponseAccount(response *http.Response) (accounts.Account, bool) {
 	return routed, ok
 }
 
-// fableFallbackResponse swaps the pool's give-up response for one served by the
-// Fable fallback chain (Bedrock, then the dedicated API key). Returns false
-// when no chain is configured for this request or every stage failed, in which
-// case the caller returns its original response.
+// fableFallbackResponse replaces an exhausted pool response on a successful fallback.
 func (t usageLimitRetryTransport) fableFallbackResponse(giveUp *http.Response, accountID, reason string) (*http.Response, bool) {
 	if t.fableFallback == nil {
 		return nil, false
@@ -13144,13 +12408,8 @@ func (t usageLimitRetryTransport) RoundTrip(req *http.Request) (*http.Response, 
 			}
 			return response, nil
 		}
-		// A conversation that came back from another provider carries reasoning
-		// that provider sealed, and OpenAI cannot read Azure's any more than
-		// Azure could read OpenAI's. The client sees a hard 400 unless the
-		// sealed items are dropped here, which is the same repair the Azure
-		// route already performs in the other direction. It is not an account
-		// problem, so it retries the same account without spending a failover
-		// slot. It still spends the request-wide retry budget.
+		// Retry without sealed reasoning when the upstream cannot decrypt it.
+		// The same account retries against the request-wide budget.
 		if t.provider == accounts.ProviderCodex && req.Context().Value(piEligibilityKey{}) == nil && !sealedStripped &&
 			response.StatusCode == http.StatusBadRequest && a.replayable() {
 			stripped, retryReq, handled := t.retryWithoutSealedReasoning(req, attemptReq, response)
@@ -13620,7 +12879,7 @@ func (t usageLimitRetryTransport) RoundTrip(req *http.Request) (*http.Response, 
 // the pool model. It returns false to keep the request where it is.
 func (t usageLimitRetryTransport) admissionSpill(ctx context.Context, accountID string, tried map[string]struct{}) (accounts.Account, *admissionLease, bool) {
 	s := t.server
-	if s == nil || s.admission == nil || s.CredentialBroker != nil || t.provider != accounts.ProviderClaude ||
+	if s == nil || s.admission == nil || t.provider != accounts.ProviderClaude ||
 		t.attempt == nil || !t.attempt.replayable() {
 		return accounts.Account{}, nil, false
 	}
@@ -13958,13 +13217,13 @@ func (t usageLimitRetryTransport) retryWithoutSealedReasoning(
 	attemptReq *http.Request,
 	response *http.Response,
 ) (bool, *http.Request, bool) {
-	errorBody, err := io.ReadAll(io.LimitReader(response.Body, azureCodexMaxErrorBodyBytes))
+	errorBody, err := io.ReadAll(io.LimitReader(response.Body, codexSealedReasoningMaxErrorBytes))
 	_ = response.Body.Close()
 	if err != nil {
 		return false, nil, false
 	}
 	response.Body = io.NopCloser(bytes.NewReader(errorBody))
-	if !azureCodexEncryptedContentRejected(errorBody) {
+	if !codexEncryptedContentRejected(errorBody) {
 		return false, nil, false
 	}
 	rc, err := req.GetBody()
@@ -13988,7 +13247,7 @@ func (t usageLimitRetryTransport) retryWithoutSealedReasoning(
 	if json.Unmarshal(decoded, &payload) != nil || payload == nil {
 		return false, nil, true
 	}
-	if !azureCodexStripEncryptedReasoning(payload) {
+	if !stripCodexEncryptedReasoning(payload) {
 		return false, nil, true
 	}
 	rebuilt, err := json.Marshal(payload)
@@ -14270,7 +13529,6 @@ func isTerminalCredentialError(err error) bool {
 		"unreadable credential",
 		"kimi credential for",
 		"grok subscription credential was not found",
-		"antigravity keychain credential is missing",
 		"invalid_client",
 		"unauthorized_client",
 	} {
@@ -14901,14 +14159,7 @@ const (
 	// dropped by us before the peer drops it. Still long enough to absorb the
 	// bursts of concurrent requests that pooling exists to serve.
 	outboundIdleConnTimeout = 10 * time.Second
-	// The transport deliberately has no overall deadline (responses stream),
-	// and dial and TLS are individually bounded — but the wait for response
-	// headers was not: an upstream that accepted the request and then went
-	// silent held the client request, its goroutine, and its upload-limiter
-	// slot forever. Ten minutes is far above any observed legitimate
-	// time-to-first-byte, including non-streaming Bedrock invokes of
-	// long-thinking models, while turning a blackholed connection from a
-	// permanent wedge into a retryable 502.
+	// Bound stalled response headers without imposing a deadline on streams.
 	outboundResponseHeaderTimeout = 10 * time.Minute
 )
 

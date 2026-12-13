@@ -68,51 +68,6 @@ func TestAccountPolicyDisabledAccountIsExcludedFromRouting(t *testing.T) {
 	}
 }
 
-func TestAccountPolicyTenantLeaseExcludesDisabledAccount(t *testing.T) {
-	disabled := policyRoutingAccount("disabled@example.com")
-	enabled := policyRoutingAccount("enabled@example.com")
-	server, policies := accountPolicyRoutingServer(t, disabled, enabled)
-	if err := policies.Update(disabled.Provider, disabled.ID, accounts.AccountPolicy{Enabled: false}); err != nil {
-		t.Fatal(err)
-	}
-	server.SchedulerRef = selectacct.NewSchedulerRef(selectacct.NewScheduler([]selectacct.Score{
-		{AccountID: disabled.ID, Provider: disabled.Provider, Headroom: 1, ShortHeadroom: 1},
-		{AccountID: enabled.ID, Provider: enabled.Provider, Headroom: 0.1, ShortHeadroom: 0.1},
-	}))
-
-	got, _, placement, err := selectTenantCredentialLeaseAccount(t.Context(), nil, server, accounts.ProviderCodex, "", tenantCredentialLeaseRequest{
-		Provider: string(accounts.ProviderCodex), AgentType: "codex", SessionID: "lease-session",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(placement.Release)
-	if got.ID != enabled.ID {
-		t.Fatalf("leased account = %q, want enabled account %q", got.ID, enabled.ID)
-	}
-}
-
-func TestAccountPolicyTenantLeaseFallsThroughBlockedPriorityTier(t *testing.T) {
-	high := policyRoutingAccount("high@example.com")
-	low := policyRoutingAccount("low@example.com")
-	server, policies := accountPolicyRoutingServer(t, high, low)
-	if err := policies.Update(high.Provider, high.ID, accounts.AccountPolicy{Enabled: true, Priority: 10}); err != nil {
-		t.Fatal(err)
-	}
-	server.SchedulerRef.MarkExhaustedUntil(high.Provider, high.ID, tenantCredentialLeaseUnspecifiedModelPool, time.Now().Add(time.Hour))
-
-	got, _, placement, err := selectTenantCredentialLeaseAccount(t.Context(), nil, server, accounts.ProviderCodex, "", tenantCredentialLeaseRequest{
-		Provider: string(accounts.ProviderCodex), AgentType: "codex", SessionID: "lease-session",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(placement.Release)
-	if got.ID != low.ID {
-		t.Fatalf("leased account = %q, want available lower-priority account %q", got.ID, low.ID)
-	}
-}
-
 func TestAccountPolicyDisabledStickyAccountIsReassigned(t *testing.T) {
 	disabled := policyRoutingAccount("disabled@example.com")
 	enabled := policyRoutingAccount("enabled@example.com")
@@ -157,29 +112,6 @@ func TestAccountPolicyPriorityChangeKeepsStickyAccount(t *testing.T) {
 	}
 }
 
-func TestAccountPolicyTenantLeasePriorityChangeKeepsStickyAccount(t *testing.T) {
-	high := policyRoutingAccount("high@example.com")
-	sticky := policyRoutingAccount("sticky@example.com")
-	server, policies := accountPolicyRoutingServer(t, high, sticky)
-	if err := policies.Update(high.Provider, high.ID, accounts.AccountPolicy{Enabled: true, Priority: 10}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := server.Sessions.Put("codex", "sticky-session", sticky.ID, ""); err != nil {
-		t.Fatal(err)
-	}
-
-	got, _, placement, err := selectTenantCredentialLeaseAccount(t.Context(), nil, server, accounts.ProviderCodex, "", tenantCredentialLeaseRequest{
-		Provider: string(accounts.ProviderCodex), AgentType: "codex", SessionID: "sticky-session",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(placement.Release)
-	if got.ID != sticky.ID {
-		t.Fatalf("leased account = %q, want existing sticky account %q", got.ID, sticky.ID)
-	}
-}
-
 func TestAccountPolicyForcedDisabledAccountFails(t *testing.T) {
 	disabled := policyRoutingAccount("disabled@example.com")
 	enabled := policyRoutingAccount("enabled@example.com")
@@ -212,26 +144,6 @@ func TestAccountPolicyForcedEnabledLowerPriorityAccountIsSelectable(t *testing.T
 	}
 	if got.ID != forced.ID {
 		t.Fatalf("selected account = %q, want forced lower-priority account %q", got.ID, forced.ID)
-	}
-}
-
-func TestAccountPolicyTenantLeaseForcedEnabledLowerPriorityAccountIsSelectable(t *testing.T) {
-	high := policyRoutingAccount("high@example.com")
-	forced := policyRoutingAccount("forced@example.com")
-	server, policies := accountPolicyRoutingServer(t, high, forced)
-	if err := policies.Update(high.Provider, high.ID, accounts.AccountPolicy{Enabled: true, Priority: 10}); err != nil {
-		t.Fatal(err)
-	}
-
-	got, _, placement, err := selectTenantCredentialLeaseAccount(t.Context(), nil, server, accounts.ProviderCodex, "", tenantCredentialLeaseRequest{
-		Provider: string(accounts.ProviderCodex), AgentType: "codex", SessionID: "forced-session", ForceAccountID: forced.ID,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(placement.Release)
-	if got.ID != forced.ID {
-		t.Fatalf("leased account = %q, want forced lower-priority account %q", got.ID, forced.ID)
 	}
 }
 

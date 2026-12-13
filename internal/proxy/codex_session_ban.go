@@ -95,7 +95,7 @@ func (b *codexSessionBans) sweepLocked(now time.Time) {
 }
 
 func (s Server) codexSessionBanned(agent, session, account string) bool {
-	return s.codexSessionBans != nil && s.codexSessionBans.banned(azureCodexSessionKeyFor(agent, session), account)
+	return s.codexSessionBans != nil && s.codexSessionBans.banned(codexSessionKey(agent, session), account)
 }
 
 func (s Server) withoutCodexSessionBans(agent, session string, candidates []accounts.Account) []accounts.Account {
@@ -115,13 +115,13 @@ func (s Server) noteCodexSessionCapacityFailure(agent, session, account string) 
 	if s.codexSessionBans == nil || s.CodexOverloadFailover == nil || !s.CodexOverloadFailover.enabled() {
 		return
 	}
-	if s.codexSessionBans.noteFailure(azureCodexSessionKeyFor(agent, session), account) && s.Logger != nil {
+	if s.codexSessionBans.noteFailure(codexSessionKey(agent, session), account) && s.Logger != nil {
 		s.Logger.Warn("codex session banned from account after repeated capacity failures; rotating session", "agent", agent, "session", session, "account", account, "threshold", codexSessionBanThreshold)
 	}
 }
 
 func (s Server) noteCodexSessionCapacitySuccess(agent, session, account string) {
 	if s.codexSessionBans != nil {
-		s.codexSessionBans.noteSuccess(azureCodexSessionKeyFor(agent, session), account)
+		s.codexSessionBans.noteSuccess(codexSessionKey(agent, session), account)
 	}
 }

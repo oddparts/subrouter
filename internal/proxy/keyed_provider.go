@@ -70,15 +70,6 @@ const (
 	authBearerAndAnthropicKey
 )
 
-// leaseEnvStyle names which SDK environment variables a lease hands to the
-// sandbox so the client library points back at this proxy.
-type leaseEnvStyle int
-
-const (
-	leaseEnvOpenAI leaseEnvStyle = iota
-	leaseEnvAnthropic
-)
-
 // keyedProvider describes an API-key provider that the proxy routes by path
 // prefix. Everything the router needs about such a provider lives in one entry,
 // so adding a provider is a table row rather than an edit to a dozen switch
@@ -93,9 +84,6 @@ type keyedProvider struct {
 	// Aliases are the additional names accepted wherever a provider is named by
 	// a human or an API caller. The canonical provider string is always accepted.
 	Aliases []string
-	// ModelPrefix infers this provider from a bare model id, e.g. "glm-" for ZAI.
-	// Empty means no inference.
-	ModelPrefix string
 	// PlanLabel is how an API-key account of this provider is described in
 	// account listings.
 	PlanLabel string
@@ -103,15 +91,8 @@ type keyedProvider struct {
 	// CollapseVersionSegment marks a provider whose upstream base URL may already
 	// end in /v1, so a client's own /v1 must not be forwarded twice.
 	CollapseVersionSegment bool
-	// VendorPrefixedModels marks a provider that addresses models as
-	// vendor/model, where the segment before the slash belongs to the model id
-	// rather than naming a provider.
-	VendorPrefixedModels bool
-	// LeaseAPI is the Pi adapter a lease advertises for this provider.
-	LeaseAPI string
-	// LeasePath is the single path a lease for this provider may call.
-	LeasePath string
-	LeaseEnv  leaseEnvStyle
+	// API is the protocol used for native model routing.
+	API string
 	// Metering describes how the vendor charges this provider, so an operator
 	// can tell an invocation-metered plan from a credit-metered one without
 	// leaving the terminal. Vendors in this table expose no quota API, so this
@@ -155,9 +136,7 @@ var builtinKeyedProviders = []keyedProvider{
 		HealthPath:             "/models",
 		PlanLabel:              "Qwen Plus/Pro",
 		CollapseVersionSegment: true,
-		LeaseAPI:               "openai-completions",
-		LeasePath:              "/qwen-oauth/chat/completions",
-		LeaseEnv:               leaseEnvOpenAI,
+		API:                    "openai-completions",
 		Upstream:               func(s Server, _ accounts.AuthMode) *url.URL { return s.QwenOAuthUpstream },
 	},
 	{
@@ -167,13 +146,10 @@ var builtinKeyedProviders = []keyedProvider{
 		HealthPath:             "/models",
 		PathPrefix:             "kimi",
 		Aliases:                []string{"kimi-for-coding"},
-		ModelPrefix:            "kimi-",
 		PlanLabel:              "kimi api key",
 		Auth:                   authBearerAndAnthropicKey,
 		CollapseVersionSegment: true,
-		LeaseAPI:               "anthropic-messages",
-		LeasePath:              "/kimi/v1/messages",
-		LeaseEnv:               leaseEnvAnthropic,
+		API:                    "anthropic-messages",
 		Upstream:               func(s Server, _ accounts.AuthMode) *url.URL { return s.KimiUpstream },
 	},
 	{
@@ -183,12 +159,9 @@ var builtinKeyedProviders = []keyedProvider{
 		HealthPath:      "/models",
 		PathPrefix:      "zai",
 		Aliases:         []string{"glm", "glm-5.2"},
-		ModelPrefix:     "glm-",
 		PlanLabel:       "zai api key",
 		Auth:            authBearer,
-		LeaseAPI:        "openai-completions",
-		LeasePath:       "/zai/chat/completions",
-		LeaseEnv:        leaseEnvOpenAI,
+		API:             "openai-completions",
 		Upstream:        func(s Server, _ accounts.AuthMode) *url.URL { return s.ZAIUpstream },
 	},
 	{
@@ -203,10 +176,7 @@ var builtinKeyedProviders = []keyedProvider{
 		// OpenRouter's base already ends in /v1 and it addresses every model as
 		// vendor/model, e.g. anthropic/claude-opus-5.
 		CollapseVersionSegment: true,
-		VendorPrefixedModels:   true,
-		LeaseAPI:               "openai-completions",
-		LeasePath:              "/openrouter/chat/completions",
-		LeaseEnv:               leaseEnvOpenAI,
+		API:                    "openai-completions",
 		Upstream:               func(s Server, _ accounts.AuthMode) *url.URL { return s.OpenRouterUpstream },
 	},
 	{
@@ -215,13 +185,10 @@ var builtinKeyedProviders = []keyedProvider{
 		Metering:               "credits, per token",
 		HealthPath:             "/models",
 		PathPrefix:             "deepseek",
-		ModelPrefix:            "deepseek-",
 		PlanLabel:              "deepseek api key",
 		Auth:                   authBearer,
 		CollapseVersionSegment: true,
-		LeaseAPI:               "openai-completions",
-		LeasePath:              "/deepseek/chat/completions",
-		LeaseEnv:               leaseEnvOpenAI,
+		API:                    "openai-completions",
 		Upstream:               func(s Server, _ accounts.AuthMode) *url.URL { return s.DeepSeekUpstream },
 	},
 	{
@@ -234,10 +201,7 @@ var builtinKeyedProviders = []keyedProvider{
 		PlanLabel:              "together api key",
 		Auth:                   authBearer,
 		CollapseVersionSegment: true,
-		VendorPrefixedModels:   true,
-		LeaseAPI:               "openai-completions",
-		LeasePath:              "/together/chat/completions",
-		LeaseEnv:               leaseEnvOpenAI,
+		API:                    "openai-completions",
 		Upstream:               func(s Server, _ accounts.AuthMode) *url.URL { return s.TogetherUpstream },
 	},
 	{
@@ -250,10 +214,7 @@ var builtinKeyedProviders = []keyedProvider{
 		PlanLabel:              "fireworks api key",
 		Auth:                   authBearer,
 		CollapseVersionSegment: true,
-		VendorPrefixedModels:   true,
-		LeaseAPI:               "openai-completions",
-		LeasePath:              "/fireworks/chat/completions",
-		LeaseEnv:               leaseEnvOpenAI,
+		API:                    "openai-completions",
 		Upstream:               func(s Server, _ accounts.AuthMode) *url.URL { return s.FireworksUpstream },
 	},
 	{
@@ -266,9 +227,7 @@ var builtinKeyedProviders = []keyedProvider{
 		PlanLabel:              "opencode zen api key",
 		Auth:                   authBearer,
 		CollapseVersionSegment: true,
-		LeaseAPI:               "openai-completions",
-		LeasePath:              "/opencode-zen/chat/completions",
-		LeaseEnv:               leaseEnvOpenAI,
+		API:                    "openai-completions",
 		Upstream:               func(s Server, _ accounts.AuthMode) *url.URL { return s.OpenCodeZenUpstream },
 	},
 	{
@@ -278,15 +237,12 @@ var builtinKeyedProviders = []keyedProvider{
 		HealthPath:      "/models",
 		PathPrefix:      "grok",
 		Aliases:         []string{"xai", "x-ai"},
-		ModelPrefix:     "grok-",
 		PlanLabel:       "grok api key",
 		Auth:            authBearer,
 		// api.x.ai/v1 already ends in /v1. xAI model ids are bare (grok-4), so
 		// the vendor/model provider-selector rule still applies.
 		CollapseVersionSegment: true,
-		LeaseAPI:               "openai-completions",
-		LeasePath:              "/grok/chat/completions",
-		LeaseEnv:               leaseEnvOpenAI,
+		API:                    "openai-completions",
 		// A subscription reached through device-code OAuth is served by the
 		// Grok CLI's chat proxy, not the API-key host; the cli-chat-proxy base
 		// also ends in /v1, so the collapse above stays right for both.
@@ -304,14 +260,11 @@ var builtinKeyedProviders = []keyedProvider{
 		HealthPath:      "/models",
 		PathPrefix:      "qwen",
 		Aliases:         []string{"dashscope", "modelstudio"},
-		ModelPrefix:     "qwen",
 		PlanLabel:       "qwen coding plan key",
 		Auth:            authBearer,
 		// The Coding Plan endpoint already ends in /v1.
 		CollapseVersionSegment: true,
-		LeaseAPI:               "openai-completions",
-		LeasePath:              "/qwen/chat/completions",
-		LeaseEnv:               leaseEnvOpenAI,
+		API:                    "openai-completions",
 		Upstream:               func(s Server, _ accounts.AuthMode) *url.URL { return s.QwenUpstream },
 	},
 	{
@@ -325,9 +278,7 @@ var builtinKeyedProviders = []keyedProvider{
 		Auth:            authBearer,
 		// The Token Plan endpoint ends in /compatible-mode/v1.
 		CollapseVersionSegment: true,
-		LeaseAPI:               "openai-completions",
-		LeasePath:              "/qwen-token/chat/completions",
-		LeaseEnv:               leaseEnvOpenAI,
+		API:                    "openai-completions",
 		Upstream:               func(s Server, _ accounts.AuthMode) *url.URL { return s.QwenTokenUpstream },
 	},
 	{
@@ -345,9 +296,7 @@ var builtinKeyedProviders = []keyedProvider{
 		// /v1/messages itself, so the version segment must survive: collapsing
 		// it here is what produces the /v1/v1 404 the vendor documents.
 		CollapseVersionSegment: false,
-		LeaseAPI:               "anthropic-messages",
-		LeasePath:              "/qwen-anthropic/v1/messages",
-		LeaseEnv:               leaseEnvAnthropic,
+		API:                    "anthropic-messages",
 		Upstream:               func(s Server, _ accounts.AuthMode) *url.URL { return s.QwenAnthropicUpstream },
 	},
 }
@@ -410,17 +359,6 @@ func canonicalKeyedProvider(provider accounts.Provider) (accounts.Provider, bool
 		return "", false
 	}
 	return entry.Provider, true
-}
-
-// keyedProviderForModelPrefix infers a provider from a bare model id.
-func keyedProviderForModelPrefix(lowerModel string) (keyedProvider, bool) {
-	for _, entry := range keyedProviders() {
-		if entry.ModelPrefix != "" && len(lowerModel) >= len(entry.ModelPrefix) &&
-			lowerModel[:len(entry.ModelPrefix)] == entry.ModelPrefix {
-			return entry, true
-		}
-	}
-	return keyedProvider{}, false
 }
 
 // isKeyedProvider reports whether a provider is routed through the registry.

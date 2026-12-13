@@ -5071,22 +5071,13 @@ func TestHandlerBalancesEquivalentNewSessionsByStoredCounts(t *testing.T) {
 	}
 }
 
-// An in-stream server_is_overloaded is terminal for Codex ("Selected model is
-// at capacity. Please try a different model."), so the relay must absorb the
-// event, pin the session to the Azure fallback, close with 1012 so the client
-// reconnects, refuse the reconnect's upgrade with 426 so the client switches
-// to the HTTP transport, and then serve the HTTP turn from Azure.
-func TestHandlerForcedCodexWebSocketSelectionErrorDoesNotOfferAzure(t *testing.T) {
-	azure := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		t.Error("forced websocket selection failure reached Azure")
+func TestHandlerForcedCodexWebSocketRejectsMissingAccount(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("forced websocket selection failure reached upstream")
 		w.WriteHeader(http.StatusOK)
 	}))
-	defer azure.Close()
-	azureURL, err := url.Parse(azure.URL + "/openai/v1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	server := azureCodexFallbackServer(t, azureURL, azureURL, 0)
+	defer upstream.Close()
+	server := codexPoolTestServer(t, mustParseURL(t, upstream.URL), 1)
 	proxy := httptest.NewServer(server.Handler())
 	defer proxy.Close()
 
@@ -5104,22 +5095,18 @@ func TestHandlerForcedCodexWebSocketSelectionErrorDoesNotOfferAzure(t *testing.T
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusServiceUnavailable {
-		t.Fatalf("forced websocket selection status = %d, want 503 (never Azure 426)", response.StatusCode)
+		t.Fatalf("forced websocket selection status = %d, want 503", response.StatusCode)
 	}
 }
 
-func TestHandlerInvalidForcedCodexWebSocketSelectorDoesNotOfferAzure(t *testing.T) {
-	var azureHits atomic.Int32
-	azure := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		azureHits.Add(1)
+func TestHandlerRejectsInvalidForcedCodexWebSocketSelector(t *testing.T) {
+	var upstreamHits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		upstreamHits.Add(1)
 		w.WriteHeader(http.StatusOK)
 	}))
-	defer azure.Close()
-	azureURL, err := url.Parse(azure.URL + "/openai/v1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	server := azureCodexFallbackServer(t, azureURL, azureURL, 0)
+	defer upstream.Close()
+	server := codexPoolTestServer(t, mustParseURL(t, upstream.URL), 1)
 	proxy := httptest.NewServer(server.Handler())
 	defer proxy.Close()
 
@@ -5143,142 +5130,12 @@ func TestHandlerInvalidForcedCodexWebSocketSelectorDoesNotOfferAzure(t *testing.
 			}
 		})
 	}
-	if got := azureHits.Load(); got != 0 {
-		t.Fatalf("Azure hits = %d, want 0", got)
+	if got := upstreamHits.Load(); got != 0 {
+		t.Fatalf("upstream hits = %d, want 0", got)
 	}
 }
 
-func TestHandlerDivertsOverloadedCodexWebSocketToAzure(t *testing.T) {
-	upgrader := websocket.Upgrader{CheckOrigin: func(_ *http.Request) bool { return true }}
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := upgrader.Upgrade(w, r, nil)
-		if err != nil {
-			t.Errorf("upstream upgrade: %v", err)
-			return
-		}
-		defer conn.Close()
-		if _, _, err := conn.ReadMessage(); err != nil {
-			t.Errorf("upstream read: %v", err)
-			return
-		}
-		failed := `{"type":"response.failed","response":{"error":{"code":"server_is_overloaded","message":"capacity"}}}`
-		if err := conn.WriteMessage(websocket.TextMessage, []byte(failed)); err != nil {
-			t.Errorf("upstream write: %v", err)
-		}
-		// Hold the socket open so the proxy, not this handler, decides how the
-		// client connection ends.
-		_, _, _ = conn.ReadMessage()
-	}))
-	defer upstream.Close()
-	upstreamURL, err := url.Parse(upstream.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	var azureCalls atomic.Int32
-	azureServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		azureCalls.Add(1)
-		if r.URL.Path != "/openai/v1/responses" {
-			t.Errorf("azure path = %q", r.URL.Path)
-		}
-		_, _ = io.WriteString(w, `{"id":"resp_azure_ws"}`)
-	}))
-	defer azureServer.Close()
-	azureURL, err := url.Parse(azureServer.URL + "/openai/v1")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	store, err := session.NewStore(filepath.Join(t.TempDir(), "sessions.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	server := Server{
-		CodexUpstream: upstreamURL,
-		Accounts: []accounts.Account{{
-			ID:       "codex-account",
-			AuthMode: accounts.AuthModeOAuth,
-			Token:    "oauth-token",
-		}},
-		Sessions:     store,
-		Scheduler:    selectacct.NewScheduler(nil),
-		MaxBodyBytes: 1 << 20,
-		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
-		AzureCodex: &AzureCodexConfig{
-			Models: []string{"gpt-5.6*"},
-			Endpoints: []AzureCodexEndpoint{{
-				Name:    "test-azure",
-				BaseURL: azureURL,
-				APIKey:  "azure-key",
-			}},
-		},
-	}
-	proxy := httptest.NewServer(server.Handler())
-	defer proxy.Close()
-
-	wsURL := "ws" + strings.TrimPrefix(proxy.URL, "http") + "/backend-api/codex/responses"
-	header := http.Header{"Session-Id": []string{"ws-overload-session"}}
-	conn, response, err := websocket.DefaultDialer.Dial(wsURL, header)
-	if err != nil {
-		t.Fatalf("dial: %v", err)
-	}
-	defer response.Body.Close()
-	defer conn.Close()
-
-	create := `{"type":"response.create","response":{"model":"gpt-5.6-sol"}}`
-	if err := conn.WriteMessage(websocket.TextMessage, []byte(create)); err != nil {
-		t.Fatalf("write: %v", err)
-	}
-	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-	_, body, err := conn.ReadMessage()
-	if err == nil {
-		t.Fatalf("client received %q, want the overloaded event absorbed and the socket closed", body)
-	}
-	var closeErr *websocket.CloseError
-	if !errors.As(err, &closeErr) || closeErr.Code != websocket.CloseServiceRestart {
-		t.Fatalf("close = %v, want 1012 so the client reconnects", err)
-	}
-
-	// The reconnect must be refused with 426: it is the one status Codex
-	// answers by switching the session to the HTTP transport.
-	_, retryResponse, err := websocket.DefaultDialer.Dial(wsURL, header)
-	if err == nil {
-		t.Fatal("second upgrade succeeded, want 426")
-	}
-	if retryResponse == nil || retryResponse.StatusCode != http.StatusUpgradeRequired {
-		status := 0
-		if retryResponse != nil {
-			status = retryResponse.StatusCode
-		}
-		t.Fatalf("second upgrade status = %d, want 426", status)
-	}
-
-	// The HTTP turn for the pinned session is served from Azure.
-	request, err := http.NewRequest(http.MethodPost, proxy.URL+"/backend-api/codex/responses",
-		strings.NewReader(`{"model":"gpt-5.6-sol","input":[]}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	request.Header.Set("Content-Type", "application/json")
-	request.Header.Set("Session-Id", "ws-overload-session")
-	httpResponse, err := http.DefaultClient.Do(request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer httpResponse.Body.Close()
-	responseBody, _ := io.ReadAll(httpResponse.Body)
-	if httpResponse.StatusCode != http.StatusOK || !strings.Contains(string(responseBody), "resp_azure_ws") {
-		t.Fatalf("http turn = %d %s, want the Azure response", httpResponse.StatusCode, responseBody)
-	}
-	if azureCalls.Load() != 1 {
-		t.Fatalf("azure calls = %d, want 1", azureCalls.Load())
-	}
-}
-
-// A caller-forced account is an exact provider/account contract. Even a
-// provider-side websocket failure must stay visible to that caller rather
-// than pinning the session to Azure behind its back.
-func TestHandlerForcedCodexWebSocketServerErrorDoesNotDivertToAzure(t *testing.T) {
+func TestHandlerForcedCodexWebSocketForwardsServerError(t *testing.T) {
 	upgrader := websocket.Upgrader{CheckOrigin: func(_ *http.Request) bool { return true }}
 	var upgrades atomic.Int32
 	failed := `{"type":"response.failed","response":{"error":{"code":"server_is_overloaded","message":"capacity"}}}`
@@ -5304,20 +5161,10 @@ func TestHandlerForcedCodexWebSocketServerErrorDoesNotDivertToAzure(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	azure := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		t.Error("forced websocket request reached Azure")
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer azure.Close()
-	azureURL, err := url.Parse(azure.URL + "/openai/v1")
-	if err != nil {
-		t.Fatal(err)
-	}
 	store, err := session.NewStore(filepath.Join(t.TempDir(), "sessions.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	sticky := newAzureCodexSticky()
 	server := Server{
 		CodexUpstream: upstreamURL,
 		Accounts: []accounts.Account{{
@@ -5325,19 +5172,10 @@ func TestHandlerForcedCodexWebSocketServerErrorDoesNotDivertToAzure(t *testing.T
 			AuthMode: accounts.AuthModeOAuth,
 			Token:    "oauth-token",
 		}},
-		Sessions:           store,
-		Scheduler:          selectacct.NewScheduler(nil),
-		MaxBodyBytes:       1 << 20,
-		Logger:             slog.New(slog.NewTextHandler(io.Discard, nil)),
-		azureCodexSessions: sticky,
-		AzureCodex: &AzureCodexConfig{
-			Models: []string{"gpt-5.6*"},
-			Endpoints: []AzureCodexEndpoint{{
-				Name:    "test-azure",
-				BaseURL: azureURL,
-				APIKey:  "azure-key",
-			}},
-		},
+		Sessions:     store,
+		Scheduler:    selectacct.NewScheduler(nil),
+		MaxBodyBytes: 1 << 20,
+		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
 	proxy := httptest.NewServer(server.Handler())
 	defer proxy.Close()
@@ -5363,12 +5201,7 @@ func TestHandlerForcedCodexWebSocketServerErrorDoesNotDivertToAzure(t *testing.T
 	if err != nil || string(body) != failed {
 		t.Fatalf("forced websocket failure = %q, %v; want upstream failure forwarded", body, err)
 	}
-	if _, pinned := sticky.lookup(azureCodexSessionKeyFor("codex", "forced-ws-server-error")); pinned {
-		t.Fatal("forced websocket server error pinned the session to Azure")
-	}
-
-	// A repeat forced upgrade must remain on the exact account, not be refused
-	// with 426 due to an Azure pin created by the first server error.
+	// Reconnecting with the same pin can still start the next turn.
 	conn, response, err = websocket.DefaultDialer.Dial(wsURL, header)
 	if err != nil {
 		status := 0
@@ -5392,7 +5225,7 @@ func TestHandlerForcedCodexWebSocketServerErrorDoesNotDivertToAzure(t *testing.T
 
 // An overloaded event for a model the fallback does not serve is forwarded
 // unchanged: absorbing it without an alternative would strand the turn.
-func TestHandlerForwardsOverloadedEventWhenModelNotServed(t *testing.T) {
+func TestHandlerForwardsCodexWebSocketOverloadWhenRetriesDisabled(t *testing.T) {
 	upgrader := websocket.Upgrader{CheckOrigin: func(_ *http.Request) bool { return true }}
 	failed := `{"type":"response.failed","response":{"error":{"code":"server_is_overloaded"}}}`
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -5406,10 +5239,6 @@ func TestHandlerForwardsOverloadedEventWhenModelNotServed(t *testing.T) {
 	}))
 	defer upstream.Close()
 	upstreamURL, err := url.Parse(upstream.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	azureURL, err := url.Parse("https://unused.example.com/openai/v1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -5428,20 +5257,12 @@ func TestHandlerForwardsOverloadedEventWhenModelNotServed(t *testing.T) {
 		Scheduler:    selectacct.NewScheduler(nil),
 		MaxBodyBytes: 1 << 20,
 		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
-		AzureCodex: &AzureCodexConfig{
-			Models: []string{"gpt-5.6*"},
-			Endpoints: []AzureCodexEndpoint{{
-				Name:    "test-azure",
-				BaseURL: azureURL,
-				APIKey:  "azure-key",
-			}},
-		},
 	}
 	proxy := httptest.NewServer(server.Handler())
 	defer proxy.Close()
 
 	wsURL := "ws" + strings.TrimPrefix(proxy.URL, "http") + "/backend-api/codex/responses"
-	conn, response, err := websocket.DefaultDialer.Dial(wsURL, http.Header{"Session-Id": []string{"ws-old-model"}})
+	conn, response, err := websocket.DefaultDialer.Dial(wsURL, http.Header{"Session-Id": {"ws-old-model"}, "X-Subrouter-No-Retry": {"1"}})
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
@@ -5461,95 +5282,7 @@ func TestHandlerForwardsOverloadedEventWhenModelNotServed(t *testing.T) {
 	}
 }
 
-// A failure code the proxy has never seen is provider-side by default: the
-// event is absorbed, the session pins to Azure, and the reconnect is pushed
-// onto the HTTP transport with 426.
-func TestHandlerDivertsUnknownCodexWebSocketFailureToAzure(t *testing.T) {
-	upgrader := websocket.Upgrader{CheckOrigin: func(_ *http.Request) bool { return true }}
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := upgrader.Upgrade(w, r, nil)
-		if err != nil {
-			return
-		}
-		defer conn.Close()
-		_, _, _ = conn.ReadMessage()
-		failed := `{"type":"response.failed","response":{"error":{"code":"a_code_from_the_future","message":"novel failure"}}}`
-		_ = conn.WriteMessage(websocket.TextMessage, []byte(failed))
-		_, _, _ = conn.ReadMessage()
-	}))
-	defer upstream.Close()
-	upstreamURL, err := url.Parse(upstream.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	azureURL, err := url.Parse("https://unused.example.com/openai/v1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	store, err := session.NewStore(filepath.Join(t.TempDir(), "sessions.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	server := Server{
-		CodexUpstream: upstreamURL,
-		Accounts: []accounts.Account{{
-			ID:       "codex-account",
-			AuthMode: accounts.AuthModeOAuth,
-			Token:    "oauth-token",
-		}},
-		Sessions:     store,
-		Scheduler:    selectacct.NewScheduler(nil),
-		MaxBodyBytes: 1 << 20,
-		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
-		AzureCodex: &AzureCodexConfig{
-			Models: []string{"gpt-5.6*"},
-			Endpoints: []AzureCodexEndpoint{{
-				Name:    "test-azure",
-				BaseURL: azureURL,
-				APIKey:  "azure-key",
-			}},
-		},
-	}
-	proxy := httptest.NewServer(server.Handler())
-	defer proxy.Close()
-
-	wsURL := "ws" + strings.TrimPrefix(proxy.URL, "http") + "/backend-api/codex/responses"
-	header := http.Header{"Session-Id": []string{"ws-unknown-code"}}
-	conn, response, err := websocket.DefaultDialer.Dial(wsURL, header)
-	if err != nil {
-		t.Fatalf("dial: %v", err)
-	}
-	defer response.Body.Close()
-	defer conn.Close()
-	create := `{"type":"response.create","response":{"model":"gpt-5.6-sol"}}`
-	if err := conn.WriteMessage(websocket.TextMessage, []byte(create)); err != nil {
-		t.Fatalf("write: %v", err)
-	}
-	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-	if _, body, err := conn.ReadMessage(); err == nil {
-		t.Fatalf("client received %q, want the failure absorbed", body)
-	} else {
-		var closeErr *websocket.CloseError
-		if !errors.As(err, &closeErr) || closeErr.Code != websocket.CloseServiceRestart {
-			t.Fatalf("close = %v, want 1012", err)
-		}
-	}
-	_, retryResponse, err := websocket.DefaultDialer.Dial(wsURL, header)
-	if err == nil {
-		t.Fatal("second upgrade succeeded, want 426 for the pinned session")
-	}
-	if retryResponse == nil || retryResponse.StatusCode != http.StatusUpgradeRequired {
-		status := 0
-		if retryResponse != nil {
-			status = retryResponse.StatusCode
-		}
-		t.Fatalf("second upgrade status = %d, want 426", status)
-	}
-}
-
-// A quota failure is account-scoped: the session must NOT pin to Azure, so the
-// reconnect stays on the pool and can land on a healthy account.
-func TestCodexWebSocketQuotaRerouteDoesNotPinToAzure(t *testing.T) {
+func TestCodexWebSocketQuotaRerouteReconnectsToHealthyAccount(t *testing.T) {
 	upgrader := websocket.Upgrader{CheckOrigin: func(_ *http.Request) bool { return true }}
 	var upgrades atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -5573,10 +5306,6 @@ func TestCodexWebSocketQuotaRerouteDoesNotPinToAzure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	azureURL, err := url.Parse("https://unused.example.com/openai/v1")
-	if err != nil {
-		t.Fatal(err)
-	}
 	store, err := session.NewStore(filepath.Join(t.TempDir(), "sessions.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -5591,13 +5320,6 @@ func TestCodexWebSocketQuotaRerouteDoesNotPinToAzure(t *testing.T) {
 		Scheduler:    selectacct.NewScheduler(nil),
 		MaxBodyBytes: 1 << 20,
 		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
-		AzureCodex: &AzureCodexConfig{
-			Endpoints: []AzureCodexEndpoint{{
-				Name:    "test-azure",
-				BaseURL: azureURL,
-				APIKey:  "azure-key",
-			}},
-		},
 	}
 	proxy := httptest.NewServer(server.Handler())
 	defer proxy.Close()
@@ -5618,8 +5340,7 @@ func TestCodexWebSocketQuotaRerouteDoesNotPinToAzure(t *testing.T) {
 	}
 	_ = conn.Close()
 
-	// The reconnect must reach the pool again, not a 426, and completes on a
-	// healthy account.
+	// The reconnect completes on a healthy account.
 	retry, retryResponse, err := websocket.DefaultDialer.Dial(wsURL, header)
 	if err != nil {
 		status := 0
@@ -5681,7 +5402,7 @@ func TestCodexWebSocketFailureAfterOutputPassesThrough(t *testing.T) {
 				}))
 				defer upstream.Close()
 				upstreamURL, _ := url.Parse(upstream.URL)
-				server := codexEgressServer(t, upstreamURL, nil, 2)
+				server := codexPoolTestServer(t, upstreamURL, 2)
 				server.CodexOverloadFailover = &CodexOverloadFailoverConfig{Enabled: true}
 				proxy := httptest.NewServer(server.Handler())
 				defer proxy.Close()

@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
 
 import argparse
-import datetime
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
-TENANT_KEY = "srt_0123456789abcdef0123456789abcdef"
 UPSTREAM_TOKEN = "sk-docker-upstream-token"
 
 
@@ -23,34 +21,6 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0"))
         if length:
             self.rfile.read(length)
-
-        if self.path == f"/t/{TENANT_KEY}/_subrouter/leases":
-            now = datetime.datetime.now(datetime.timezone.utc)
-            self._json(
-                {
-                    "teamId": "docker-smoke-team",
-                    "lease": {
-                        "leaseId": "lease_docker_smoke",
-                        "accountId": "apikey:docker",
-                        "provider": "codex",
-                        "authMode": "apikey",
-                        "token": UPSTREAM_TOKEN,
-                        "label": "apikey:docker",
-                        "email": "apikey:docker",
-                        "credentialGeneration": 1,
-                        "issuedAt": now.isoformat().replace("+00:00", "Z"),
-                        "expiresAt": (now + datetime.timedelta(minutes=5))
-                        .isoformat()
-                        .replace("+00:00", "Z"),
-                    },
-                }
-            )
-            return
-
-        if self.path == f"/t/{TENANT_KEY}/_subrouter/leases/lease_docker_smoke/events":
-            self.send_response(204)
-            self.end_headers()
-            return
 
         if self.path.endswith("/responses"):
             if self.headers.get("Authorization") != f"Bearer {UPSTREAM_TOKEN}":

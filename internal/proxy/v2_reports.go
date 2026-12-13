@@ -38,14 +38,10 @@ func (s Server) v2Reports(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
 	case "/api/v2/sessions":
 		s.v2SessionList(w, r)
-	case "/api/v2/usage/tokens", "/api/v2/usage/devices", "/api/v2/usage/costs":
+	case "/api/v2/usage/tokens", "/api/v2/usage/devices":
 		from, to, err := v2Range(r)
 		if err != nil {
 			piError(w, "", http.StatusBadRequest, "invalid_range", "Expected an RFC 3339 time range of at most 30 days")
-			return
-		}
-		if r.URL.Path == "/api/v2/usage/costs" {
-			s.v2CostReport(w, r, from, to)
 			return
 		}
 		s.v2TokenReport(w, r, from, to, r.URL.Path == "/api/v2/usage/devices")

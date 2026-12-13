@@ -207,7 +207,7 @@ func TestCodexWebSocketCapacityMarkKeepsSessionOnAccount(t *testing.T) {
 	}))
 	defer upstream.Close()
 	upstreamURL, _ := url.Parse(upstream.URL)
-	server := codexEgressServer(t, upstreamURL, nil, 2)
+	server := codexPoolTestServer(t, upstreamURL, 2)
 	server.CodexOverloadFailover = &CodexOverloadFailoverConfig{Enabled: true}
 	server.SchedulerRef = selectacct.NewSchedulerRef(server.Scheduler)
 	if _, err := server.Sessions.Put("codex", "ws-capacity", "codex-account-0", ""); err != nil {

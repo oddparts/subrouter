@@ -7,51 +7,11 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 )
-
-// Bounds on the stay-on-account overload retries: the fallback cap, operator
-// gating of the persist header, wall-clock budgets, prompt cancellation and
-// the one-reroute-per-request limit.
-
-// An egress or Azure fallback is the operator's deliberate next step for a
-// shedding pool, so with the failover off the same-account ladder gives way
-// to it after ~10s instead of ~30s.
-func TestCodexCapacityStayBudgetCappedWhenFallbackConfigured(t *testing.T) {
-	proxyURL := mustParseURL(t, "http://egress.example:3128")
-	azure := &AzureCodexConfig{Endpoints: []AzureCodexEndpoint{{BaseURL: mustParseURL(t, "https://azure.example/openai/v1"), APIKey: "key"}}}
-	cases := []struct {
-		name   string
-		server Server
-		want   time.Duration
-	}{
-		{"no fallback", Server{}, codexCapacityDefaultStayMaxWait},
-		{"egress", Server{CodexEgress: &CodexEgressConfig{Proxies: []*url.URL{proxyURL}}}, codexCapacityFallbackStayRetryBudget},
-		{"azure", Server{AzureCodex: azure}, codexCapacityFallbackStayRetryBudget},
-		{"azure without a usable endpoint", Server{AzureCodex: &AzureCodexConfig{}}, codexCapacityDefaultStayMaxWait},
-		{"failover with egress", Server{
-			CodexOverloadFailover: &CodexOverloadFailoverConfig{Enabled: true},
-			CodexEgress:           &CodexEgressConfig{Proxies: []*url.URL{proxyURL}},
-		}, codexCapacityDefaultRetryBudget},
-	}
-	for _, test := range cases {
-		t.Run(test.name, func(t *testing.T) {
-			if got := test.server.codexCapacityRetryBudget(); got != test.want {
-				t.Fatalf("budget = %v, want %v", got, test.want)
-			}
-			if got := test.server.codexDefaultRetryBudget("gpt-6-astra", ""); got != test.want {
-				t.Fatalf("request budget = %v, want %v", got, test.want)
-			}
-		})
-	}
-	if codexCapacityFallbackStayRetryBudget != 10*time.Second {
-		t.Fatalf("fallback stay budget = %v, want 10s", codexCapacityFallbackStayRetryBudget)
-	}
-}
 
 // The persist header lets a client hold an upstream slot for up to 10m, so
 // it counts only when the operator allows it: with the failover or with
@@ -116,7 +76,7 @@ func TestCodexCapacityPersistHeaderIgnoredByDefault(t *testing.T) {
 
 func codexOverloadedResponse() *http.Response {
 	recorder := httptest.NewRecorder()
-	codexEgressWriteOverloaded(recorder)
+	writeCodexOverloaded(recorder)
 	return recorder.Result()
 }
 

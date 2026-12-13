@@ -33,9 +33,6 @@ func (s Server) v2Index(w http.ResponseWriter, r *http.Request) {
 	permissions := []string{}
 	links := map[string]string{"capabilities": "capabilities", "openapi": "openapi.json"}
 	for _, op := range v2Routes {
-		if strings.HasPrefix(op.path, "/p/bedrock/") && (s.Bedrock == nil || !s.Bedrock.configured()) {
-			continue
-		}
 		if strings.HasPrefix(op.path, "/p/antigravity/") && !hasAGY {
 			continue
 		}

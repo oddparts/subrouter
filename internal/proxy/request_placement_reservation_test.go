@@ -54,7 +54,7 @@ func testHTTPPlacementsReserveAcrossConcurrentSnapshots(t *testing.T, migrateSti
 		}
 	}
 	ref := selectacct.NewSchedulerRef(selectacct.NewScheduler(scores))
-	barrier := &leasePlacementSnapshotBarrier{arrived: make(chan struct{}, requests), release: make(chan struct{})}
+	barrier := &placementSnapshotBarrier{arrived: make(chan struct{}, requests), release: make(chan struct{})}
 	counts := map[string]int{}
 	var mu sync.Mutex
 	handler := Server{

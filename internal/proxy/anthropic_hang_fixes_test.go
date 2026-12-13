@@ -37,7 +37,7 @@ func TestSmallPostsBypassUploadLimiter(t *testing.T) {
 
 	served := false
 	transport := replayablePostRetryTransport{
-		base: bedrockRoundTripFunc(func(*http.Request) (*http.Response, error) {
+		base: roundTripFunc(func(*http.Request) (*http.Response, error) {
 			served = true
 			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(""))}, nil
 		}),
@@ -82,7 +82,7 @@ func TestLargePostReleasesUploadLimiterBeforeResponse(t *testing.T) {
 	allowResponse := make(chan struct{})
 	var calls atomic.Int32
 	transport := replayablePostRetryTransport{
-		base: bedrockRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		base: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 			call := calls.Add(1)
 			if _, err := io.Copy(io.Discard, req.Body); err != nil {
 				return nil, err
@@ -145,7 +145,7 @@ func TestLargePostKeepsUploadLimiterUntilBodyClose(t *testing.T) {
 	firstBody := make(chan io.ReadCloser, 1)
 	var calls atomic.Int32
 	transport := replayablePostRetryTransport{
-		base: bedrockRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		base: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 			if calls.Add(1) == 1 {
 				firstBody <- req.Body
 				close(firstReturned)
@@ -206,241 +206,6 @@ func TestLargePostKeepsUploadLimiterUntilBodyClose(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("second request did not finish after first body closed")
-	}
-}
-
-// A stream that stays alive but never produces a decisive frame (pings,
-// unparseable frames) must not buffer forever while the client has received
-// no response headers at all.
-func TestBedrockPeekForcesCommitOnDeadline(t *testing.T) {
-	saved := claudeFableBedrockPeekForceCommitAfter
-	claudeFableBedrockPeekForceCommitAfter = 30 * time.Millisecond
-	defer func() { claudeFableBedrockPeekForceCommitAfter = saved }()
-
-	ping := buildEventStreamFrame(t, `{"type":"ping"}`)
-	pr, pw := io.Pipe()
-	stop := make(chan struct{})
-	defer close(stop)
-	go func() {
-		for {
-			select {
-			case <-stop:
-				_ = pw.Close()
-				return
-			case <-time.After(5 * time.Millisecond):
-				if _, err := pw.Write(ping); err != nil {
-					return
-				}
-			}
-		}
-	}()
-
-	peek := peekBedrockStreamUntilCommit(pr)
-	if peek.outcome != bedrockPeekCommit {
-		t.Fatalf("outcome = %v, want commit forced by deadline", peek.outcome)
-	}
-	if peek.commitReason != "forced_deadline" {
-		t.Fatalf("commitReason = %q, want forced_deadline", peek.commitReason)
-	}
-}
-
-func TestBedrockPeekForcesCommitOnBufferCap(t *testing.T) {
-	saved := claudeFableBedrockPeekMaxBytes
-	claudeFableBedrockPeekMaxBytes = 256
-	defer func() { claudeFableBedrockPeekMaxBytes = saved }()
-
-	ping := buildEventStreamFrame(t, `{"type":"ping"}`)
-	var stream []byte
-	for len(stream) < 4096 {
-		stream = append(stream, ping...)
-	}
-	peek := peekBedrockStreamUntilCommit(bytes.NewReader(stream))
-	if peek.outcome != bedrockPeekCommit {
-		t.Fatalf("outcome = %v, want commit forced by buffer cap", peek.outcome)
-	}
-	if peek.commitReason != "forced_buffer_cap" {
-		t.Fatalf("commitReason = %q, want forced_buffer_cap", peek.commitReason)
-	}
-}
-
-// A stream that goes completely silent blocks inside Read, where the peek's
-// between-read deadline can never fire. Non-final attempts must be freed by
-// the watchdog (fail retryably); the FINAL attempt rides without it, because
-// pre-frame silence is indistinguishable from a long prefill, so only the
-// client's own context bounds it. Silent bodies on every attempt: the
-// watchdog frees attempts 1 and 2, attempt 3 blocks until the client
-// cancels, and the call returns.
-func TestBedrockPeekWatchdogFreesNonFinalAttemptsAndFinalRides(t *testing.T) {
-	savedAfter := claudeFableBedrockPeekForceCommitAfter
-	savedGrace := claudeFableBedrockPeekSilenceGrace
-	claudeFableBedrockPeekForceCommitAfter = 10 * time.Millisecond
-	claudeFableBedrockPeekSilenceGrace = 10 * time.Millisecond
-	defer func() {
-		claudeFableBedrockPeekForceCommitAfter = savedAfter
-		claudeFableBedrockPeekSilenceGrace = savedGrace
-	}()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	finalAttemptStarted := make(chan struct{})
-	calls := 0
-	rt := bedrockRoundTripFunc(func(req *http.Request) (*http.Response, error) {
-		calls++
-		if calls == claudeFableBedrockStreamAttempts {
-			close(finalAttemptStarted)
-		}
-		pr, _ := io.Pipe() // never written: Read blocks until close or cancel
-		go func() {
-			// The real http.Transport errors body reads when the request
-			// context is canceled; the fake must do the same.
-			<-req.Context().Done()
-			_ = pr.CloseWithError(req.Context().Err())
-		}()
-		return &http.Response{
-			StatusCode: http.StatusOK,
-			Body:       pr,
-			Header:     http.Header{"Content-Type": []string{"application/vnd.amazon.eventstream"}},
-		}, nil
-	})
-	s := fableStreamTestServer(rt)
-	done := make(chan struct{})
-	var resp *http.Response
-	var respErr error
-	go func() {
-		defer close(done)
-		resp, respErr = s.claudeFableBedrockResponse(ctx, fableStreamTestBody)
-	}()
-	// The watchdog must free attempts 1 and 2 on its own: reaching the final
-	// attempt before any cancel proves it.
-	select {
-	case <-finalAttemptStarted:
-	case <-time.After(10 * time.Second):
-		t.Fatal("watchdog never freed the non-final silent attempts")
-	}
-	// The final attempt rides: it must still be blocked now.
-	select {
-	case <-done:
-		t.Fatal("final attempt returned without a client cancel")
-	case <-time.After(100 * time.Millisecond):
-	}
-	cancel()
-	select {
-	case <-done:
-	case <-time.After(10 * time.Second):
-		t.Fatal("client cancel did not unblock the riding final attempt")
-	}
-	if resp != nil && resp.Body != nil {
-		defer func() { _ = resp.Body.Close() }()
-	}
-	if respErr != nil {
-		t.Fatal(respErr)
-	}
-	if resp.StatusCode != http.StatusServiceUnavailable {
-		t.Fatalf("status = %d, want 503 after the canceled final attempt", resp.StatusCode)
-	}
-	if calls != claudeFableBedrockStreamAttempts {
-		t.Fatalf("upstream calls = %d, want %d", calls, claudeFableBedrockStreamAttempts)
-	}
-}
-
-// A large cache-miss prompt is silent until prefill finishes, far past the
-// watchdog deadline. On the final attempt that slow-but-alive stream must be
-// served, not killed: frames arriving well after deadline+grace still commit.
-func TestBedrockFinalAttemptServesSlowPrefill(t *testing.T) {
-	savedAfter := claudeFableBedrockPeekForceCommitAfter
-	savedGrace := claudeFableBedrockPeekSilenceGrace
-	claudeFableBedrockPeekForceCommitAfter = 10 * time.Millisecond
-	claudeFableBedrockPeekSilenceGrace = 10 * time.Millisecond
-	defer func() {
-		claudeFableBedrockPeekForceCommitAfter = savedAfter
-		claudeFableBedrockPeekSilenceGrace = savedGrace
-	}()
-
-	frames := append(
-		buildEventStreamFrame(t, `{"type":"message_start","message":{"usage":{"input_tokens":200000}}}`),
-		buildEventStreamFrame(t, `{"type":"message_stop"}`)...,
-	)
-	calls := 0
-	rt := bedrockRoundTripFunc(func(*http.Request) (*http.Response, error) {
-		calls++
-		pr, pw := io.Pipe()
-		if calls < claudeFableBedrockStreamAttempts {
-			// Non-final attempts stay silent; the watchdog frees them.
-			return &http.Response{
-				StatusCode: http.StatusOK,
-				Body:       pr,
-				Header:     http.Header{"Content-Type": []string{"application/vnd.amazon.eventstream"}},
-			}, nil
-		}
-		go func() {
-			// First frame lands 10x past deadline+grace, like a long prefill.
-			time.Sleep(200 * time.Millisecond)
-			_, _ = pw.Write(frames)
-			_ = pw.Close()
-		}()
-		return &http.Response{
-			StatusCode: http.StatusOK,
-			Body:       pr,
-			Header:     http.Header{"Content-Type": []string{"application/vnd.amazon.eventstream"}},
-		}, nil
-	})
-	s := fableStreamTestServer(rt)
-	resp, err := s.claudeFableBedrockResponse(context.Background(), fableStreamTestBody)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("status = %d, want 200: slow prefill on the final attempt must be served", resp.StatusCode)
-	}
-	sse, err := io.ReadAll(resp.Body)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(sse), "event: message_stop") {
-		t.Fatalf("slow-prefill stream incomplete: %q", sse)
-	}
-	if calls != claudeFableBedrockStreamAttempts {
-		t.Fatalf("upstream calls = %d, want %d", calls, claudeFableBedrockStreamAttempts)
-	}
-}
-
-// Unknown (future) delta types are invisible like thinking deltas and must be
-// gated by the commit window, not commit the stream instantly — an instant
-// commit reintroduces the unreplayable post-commit shed the window absorbs.
-func TestBedrockFrameDecisionGatesUnknownDeltaTypes(t *testing.T) {
-	frame := bedrockFrame{payload: []byte(`{"type":"content_block_delta","index":0,"delta":{"type":"redacted_thinking_delta"}}`)}
-	if decisive, _, _ := bedrockFrameDecision(frame, 0); decisive {
-		t.Fatal("unknown delta type committed inside the window")
-	}
-	decisive, failure, reason := bedrockFrameDecision(frame, claudeFableBedrockCommitWindow)
-	if !decisive || failure {
-		t.Fatalf("unknown delta type after window: decisive=%v failure=%v", decisive, failure)
-	}
-	if !strings.Contains(reason, "window_expired") {
-		t.Fatalf("reason = %q, want window_expired_*", reason)
-	}
-	if !bedrockFrameIsBufferedDelta(frame) {
-		t.Fatal("unknown invisible delta must anchor the commit window")
-	}
-}
-
-// The gateway streaming usage writer must carry the cache_creation TTL split;
-// without it 1h cache writes are priced at the 5m rate.
-func TestBedrockStreamUsageWriterCarriesCacheCreationSplit(t *testing.T) {
-	start := buildEventStreamFrame(t, `{"type":"message_start","message":{"usage":{"input_tokens":10,"cache_creation_input_tokens":100,"cache_creation":{"ephemeral_5m_input_tokens":25,"ephemeral_1h_input_tokens":75}}}}`)
-	stop := buildEventStreamFrame(t, `{"type":"message_delta","usage":{"output_tokens":5}}`)
-
-	p := newBedrockStreamUsageWriter()
-	if _, err := p.Write(append(append([]byte{}, start...), stop...)); err != nil {
-		t.Fatal(err)
-	}
-	usage, ok := p.Usage()
-	if !ok {
-		t.Fatal("expected usage extracted")
-	}
-	if usage.CacheCreation.Ephemeral5m != 25 || usage.CacheCreation.Ephemeral1h != 75 {
-		t.Fatalf("cache creation split = %+v, want 25/75", usage.CacheCreation)
 	}
 }
 

@@ -54,11 +54,9 @@ func agentRetryPolicyFor(r *http.Request) agentRetryPolicy {
 func (p agentRetryPolicy) autonomous() bool { return p == agentRetryAutonomous }
 
 // autonomousRetryInScope limits the wrapper policy to locally selected pooled
-// traffic. Forced accounts and centrally brokered/bound credentials retain
-// their existing ownership and retry contracts; X-Subrouter-No-Retry always
-// wins for deployment canaries.
-func autonomousRetryInScope(policy agentRetryPolicy, noRetry, forcedAccount, externallyBound bool) bool {
-	return policy.autonomous() && !noRetry && !forcedAccount && !externallyBound
+// traffic. Account pins and an explicit no-retry request take precedence.
+func autonomousRetryInScope(policy agentRetryPolicy, noRetry, forcedAccount bool) bool {
+	return policy.autonomous() && !noRetry && !forcedAccount
 }
 
 // autonomousAgentRetryTransport repeats a complete same-provider pool pass

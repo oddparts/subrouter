@@ -102,10 +102,6 @@ func codexIsolationTargets(store accounts.CodexStore) ([]accounts.StoredCodexAcc
 	return codexIsolationTargetsFromList(store, store.ListStored)
 }
 
-func codexIsolationTargetsReadOnly(store accounts.CodexStore) ([]accounts.StoredCodexAccount, error) {
-	return codexIsolationTargetsFromList(store, store.ListStoredReadOnly)
-}
-
 func codexIsolationTargetsReadOnlyWithAllowlist(
 	store accounts.CodexStore,
 	allowShared map[string]struct{},

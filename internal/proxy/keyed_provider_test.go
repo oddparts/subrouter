@@ -10,7 +10,7 @@ import (
 )
 
 // Every registry entry has to be complete: a half-filled row silently routes to
-// an empty upstream or advertises an empty lease path, which is exactly the
+// an empty upstream or advertises an empty protocol, which is exactly the
 // class of mistake the registry exists to prevent.
 func TestKeyedProviderRegistryEntriesAreComplete(t *testing.T) {
 	seenProvider := map[accounts.Provider]bool{}
@@ -20,11 +20,8 @@ func TestKeyedProviderRegistryEntriesAreComplete(t *testing.T) {
 	for _, entry := range keyedProviders() {
 		name := string(entry.Provider)
 		if name == "" || entry.PathPrefix == "" || entry.PlanLabel == "" ||
-			entry.LeaseAPI == "" || entry.LeasePath == "" || entry.Upstream == nil {
+			entry.API == "" || entry.Upstream == nil {
 			t.Fatalf("incomplete registry entry: %+v", entry)
-		}
-		if !strings.HasPrefix(entry.LeasePath, "/"+entry.PathPrefix+"/") {
-			t.Fatalf("provider %s lease path %q is not under its own path prefix", name, entry.LeasePath)
 		}
 		if seenProvider[entry.Provider] {
 			t.Fatalf("provider %s is registered twice", name)
@@ -59,11 +56,7 @@ func TestKeyedProviderLookupsRoundTrip(t *testing.T) {
 				t.Fatalf("keyedProviderForName(%q) did not resolve to %s", candidate, name)
 			}
 		}
-		if entry.ModelPrefix != "" {
-			if got, ok := keyedProviderForModelPrefix(entry.ModelPrefix + "test"); !ok || got.Provider != entry.Provider {
-				t.Fatalf("model prefix %q did not resolve to %s", entry.ModelPrefix, name)
-			}
-		}
+
 		if !isKeyedProvider(entry.Provider) {
 			t.Fatalf("%s should be a keyed provider", name)
 		}
@@ -236,38 +229,3 @@ func TestProviderUpstreamUsesDefaultAuthority(t *testing.T) {
 // while every other provider keeps reading the leading segment as a provider
 // selector. OpenRouter uses this flag; the synthetic entry below also proves
 // the behavior independently of that registry row.
-func TestSessionLeaseProviderHonoursVendorPrefixedModels(t *testing.T) {
-	provider, model, err := sessionLeaseProvider("claude", "anthropic/claude-opus-5")
-	if err != nil || provider != accounts.ProviderClaude || model != "claude-opus-5" {
-		t.Fatalf("got (%q, %q, %v), want (claude, claude-opus-5, nil)", provider, model, err)
-	}
-	if _, _, err := sessionLeaseProvider("claude", "openai/gpt-5"); err == nil {
-		t.Fatal("a mismatched model provider must still be rejected")
-	}
-
-	original := builtinKeyedProviders
-	t.Cleanup(func() { builtinKeyedProviders = original })
-	builtinKeyedProviders = append(append([]keyedProvider{}, original...), keyedProvider{
-		Provider:             accounts.Provider("vendorcase"),
-		PathPrefix:           "vendorcase",
-		PlanLabel:            "vendorcase api key",
-		Auth:                 authBearer,
-		VendorPrefixedModels: true,
-		LeaseAPI:             "openai-completions",
-		LeasePath:            "/vendorcase/chat/completions",
-		LeaseEnv:             leaseEnvOpenAI,
-		Upstream:             func(Server, accounts.AuthMode) *url.URL { return nil },
-	})
-
-	provider, model, err = sessionLeaseProvider("vendorcase", "anthropic/claude-opus-5")
-	if err != nil {
-		t.Fatalf("a vendor-prefixed model must be accepted: %v", err)
-	}
-	if provider != accounts.Provider("vendorcase") || model != "anthropic/claude-opus-5" {
-		t.Fatalf("got (%q, %q), want the vendor prefix preserved", provider, model)
-	}
-	provider, model, err = sessionLeaseProvider("", "vendorcase/vendor-model")
-	if err != nil || provider != accounts.Provider("vendorcase") || model != "vendorcase/vendor-model" {
-		t.Fatalf("inferred provider got (%q, %q, %v), want the full vendor-prefixed model", provider, model, err)
-	}
-}

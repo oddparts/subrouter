@@ -446,7 +446,6 @@ type CodexCapacityReport struct {
 	Accounts  []CodexCapacityAccountStats `json:"accounts"`
 	// Regions is per (model, region) health: local is the router's own
 	// uplink, the rest are regional egresses (codex_regions.go).
-	Regions []CodexRegionReport `json:"regions,omitempty"`
 	// Events counts capacity failures by outcome and region, with the
 	// recent client-visible ones (codex_capacity_events.go).
 	Events *CodexCapacityEventsReport `json:"events,omitempty"`
@@ -645,7 +644,6 @@ func (s Server) handleCodexCapacity(w http.ResponseWriter, r *http.Request) {
 		s.codexCapacity = newCodexCapacityStats()
 	}
 	report := s.codexCapacity.snapshot(labels)
-	report.Regions = s.codexRegions.snapshot()
 	report.Events = s.codexCapacityEvents.snapshot()
 	writeJSON(w, report)
 }

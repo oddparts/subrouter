@@ -28,13 +28,11 @@ func TestDockerfileBuildsAHealthCheckedNonRootRuntime(t *testing.T) {
 	}
 }
 
-func TestDockerComposeDefinesHardenedLocalAndTeamModes(t *testing.T) {
+func TestDockerComposeDefinesHardenedLocalService(t *testing.T) {
 	body := readRepositoryFile(t, filepath.Join("deploy", "docker", "compose.yaml"))
 	for _, want := range []string{
 		"subrouter-local:",
-		"subrouter-team:",
 		`profiles: ["local"]`,
-		`profiles: ["team"]`,
 		"read_only: true",
 		"cap_drop:",
 		"- ALL",
@@ -44,15 +42,15 @@ func TestDockerComposeDefinesHardenedLocalAndTeamModes(t *testing.T) {
 		"SUBROUTER_PROXY_TOKEN_FILE: /run/secrets/proxy_token",
 		"SUBROUTER_ADMIN_TOKEN_FILE: /run/secrets/admin_token",
 		"SUBROUTER_ACCOUNT_IMPORT_TOKEN_FILE: /run/secrets/account_import_token",
-		"SUBROUTER_CLOUD_CONFIG: /run/secrets/team_cloud_config",
-		`--cloud-base-url`,
-		`${SUBROUTER_CLOUD_BASE_URL:-https://cmux.com}`,
-		`--cloud-credential-source`,
-		`team`,
 		"${SUBROUTER_BIND_IP:-127.0.0.1}",
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("compose.yaml missing %q", want)
+		}
+	}
+	for _, retired := range []string{"subrouter-team:", "team_cloud_config", "--cloud-credential-source"} {
+		if strings.Contains(body, retired) {
+			t.Errorf("compose.yaml still defines %q", retired)
 		}
 	}
 	if strings.Contains(body, "SUBROUTER_ADMIN_TOKEN:") ||
@@ -62,14 +60,14 @@ func TestDockerComposeDefinesHardenedLocalAndTeamModes(t *testing.T) {
 	}
 }
 
-func TestDockerProfilesReserveMemoryOutsideTheGoHeap(t *testing.T) {
+func TestDockerRuntimeReservesMemoryOutsideTheGoHeap(t *testing.T) {
 	dockerfile := readRepositoryFile(t, "Dockerfile")
 	if !strings.Contains(dockerfile, "GOMEMLIMIT=192MiB") {
 		t.Fatal("Dockerfile has no Go heap limit below its 256 MiB container limit")
 	}
 	compose := readRepositoryFile(t, filepath.Join("deploy", "docker", "compose.yaml"))
-	if got := strings.Count(compose, "GOMEMLIMIT: 192MiB"); got != 2 {
-		t.Fatalf("compose GOMEMLIMIT entries = %d, want one for each profile", got)
+	if got := strings.Count(compose, "GOMEMLIMIT: 192MiB"); got != 1 {
+		t.Fatalf("compose GOMEMLIMIT entries = %d, want 1", got)
 	}
 }
 
@@ -180,7 +178,7 @@ func TestDockerSecretInitializerCreatesPrivateRegularFiles(t *testing.T) {
 		}
 	}
 	stateDir := filepath.Join(filepath.Dir(secretDir), "state")
-	for _, path := range []string{stateDir, filepath.Join(stateDir, "local"), filepath.Join(stateDir, "team")} {
+	for _, path := range []string{stateDir, filepath.Join(stateDir, "local")} {
 		info, err := os.Lstat(path)
 		if err != nil {
 			t.Fatal(err)
@@ -191,6 +189,9 @@ func TestDockerSecretInitializerCreatesPrivateRegularFiles(t *testing.T) {
 		if got := info.Mode().Perm(); got != 0o700 {
 			t.Fatalf("%s mode = %o, want 700", path, got)
 		}
+	}
+	if _, err := os.Lstat(filepath.Join(stateDir, "team")); !os.IsNotExist(err) {
+		t.Fatalf("team state path exists or cannot be checked: %v", err)
 	}
 }
 

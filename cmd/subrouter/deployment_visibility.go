@@ -114,3 +114,7 @@ func (r srRunner) programBase() string {
 	}
 	return r.program
 }
+
+func (r srRunner) serverHeading(server srServerConfig) string {
+	return fmt.Sprintf("Server: %s (%s)", server.Name, redactedServerURL(server.URL))
+}

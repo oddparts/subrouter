@@ -236,15 +236,9 @@ func TestRecorderReadersSeeFlushedEvents(t *testing.T) {
 	if _, err := Analyze(dir); err != nil {
 		t.Fatal(err)
 	}
-	files, _, err := collectTranscriptFiles(dir)
-	if err != nil || len(files) != 1 {
-		t.Fatalf("sync sees %d files, %v; want 1", len(files), err)
-	}
 }
 
-// The syncers archive and delete transcript files, then prune empty
-// directories, while the recorder may still hold the file open.
-func TestRecorderReopensFileRemovedBySync(t *testing.T) {
+func TestRecorderReopensRemovedFile(t *testing.T) {
 	dir := t.TempDir()
 	recorder := newRecorder(dir, testRecorderOptions)
 	defer recorder.Close()
@@ -257,11 +251,8 @@ func TestRecorderReopensFileRemovedBySync(t *testing.T) {
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
-	if err := pruneEmptyDirs(dir); err != nil {
+	if err := os.Remove(filepath.Dir(path)); err != nil {
 		t.Fatal(err)
-	}
-	if _, err := os.Stat(filepath.Dir(path)); !os.IsNotExist(err) {
-		t.Fatalf("session directory survived pruning: %v", err)
 	}
 
 	recorder.RecordMeta("codex", "archived", map[string]any{"n": 2})

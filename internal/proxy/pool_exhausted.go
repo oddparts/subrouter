@@ -5,13 +5,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
 	"oddparts.dev/subrouter/internal/accounts"
-	"oddparts.dev/subrouter/internal/broker"
 )
 
 // poolExhaustedError is the account-selection failure when every candidate
@@ -132,12 +130,10 @@ func (s Server) poolNextAvailable(candidates []accounts.Account, poolModel strin
 	return earliest
 }
 
-var retryAfterTokenPattern = regexp.MustCompile(`retry after \d+s`)
-
 // accountSelectionFailureReason labels a failed account selection for the
 // traffic sample, the log, and X-Subrouter-Reason: pool_exhausted when every
 // account is out of quota, account_selection for anything else (a refresh
-// failure, a broker error, no account for the provider).
+// failure, no account for the provider).
 func accountSelectionFailureReason(err error) string {
 	var exhausted *poolExhaustedError
 	if errors.As(err, &exhausted) {
@@ -146,26 +142,13 @@ func accountSelectionFailureReason(err error) string {
 	return "account_selection"
 }
 
-// writeAccountSelectionUnavailable answers a request whose account selection
-// failed. An exhausted pool with a known recovery time sets Retry-After to the
-// same N its message carries. A hosted broker's Retry-After is relayed, and
-// because the broker error deliberately never copies the hosted body, the
-// "(retry after <N>s)" token is appended so agents see it in the error text.
+// Exhausted pools with a known recovery time supply the same Retry-After in text and headers.
 func writeAccountSelectionUnavailable(w http.ResponseWriter, err error) {
-	message := err.Error()
 	var exhausted *poolExhaustedError
-	var brokerHTTPError *broker.HTTPStatusError
-	switch {
-	case errors.As(err, &exhausted) && exhausted.retryAfterSeconds > 0:
+	if errors.As(err, &exhausted) && exhausted.retryAfterSeconds > 0 {
 		w.Header().Set("Retry-After", strconv.FormatInt(exhausted.retryAfterSeconds, 10))
-	case errors.As(err, &brokerHTTPError) && brokerHTTPError.RetryAfter != "":
-		w.Header().Set("Retry-After", brokerHTTPError.RetryAfter)
-		now := time.Now()
-		if retryAt := parseRetryAfter(strings.TrimSpace(brokerHTTPError.RetryAfter), now); retryAt.After(now) && !retryAfterTokenPattern.MatchString(message) {
-			message = fmt.Sprintf("%s (retry after %ds)", message, ceilSeconds(retryAt.Sub(now)))
-		}
 	}
-	http.Error(w, message, http.StatusServiceUnavailable)
+	http.Error(w, err.Error(), http.StatusServiceUnavailable)
 }
 
 // poolExhaustedResponse is the transport equivalent of

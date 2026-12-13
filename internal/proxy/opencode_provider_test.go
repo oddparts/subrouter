@@ -491,25 +491,6 @@ func TestHandlerCollapsesDuplicateV1ForGrokUpstream(t *testing.T) {
 // A bare grok- model id resolves to Grok without the caller naming a provider,
 // the same way glm- resolves to ZAI. Unlike OpenRouter, xAI model ids carry no
 // vendor prefix, so the provider-selector rule still applies to Grok.
-func TestSessionLeaseInfersGrokFromModelPrefix(t *testing.T) {
-	provider, model, err := sessionLeaseProvider("", "grok-4")
-	if err != nil {
-		t.Fatalf("a bare grok model should resolve: %v", err)
-	}
-	if provider != accounts.ProviderGrok || model != "grok-4" {
-		t.Fatalf("got (%q, %q), want (grok, grok-4)", provider, model)
-	}
-	for _, alias := range []string{"grok", "xai", "x-ai"} {
-		got, _, err := sessionLeaseProvider(alias, "grok-4")
-		if err != nil || got != accounts.ProviderGrok {
-			t.Fatalf("alias %q resolved to (%q, %v), want grok", alias, got, err)
-		}
-	}
-	if _, _, err := sessionLeaseProvider("grok", "openai/gpt-5"); err == nil {
-		t.Fatal("grok must keep the vendor/model selector rule and reject a mismatch")
-	}
-}
-
 func TestHandlerRoutesQwenProviderPrefixToCodingPlanUpstream(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/chat/completions" {
@@ -544,53 +525,6 @@ func TestHandlerRoutesQwenProviderPrefixToCodingPlanUpstream(t *testing.T) {
 // The Coding Plan is a subscription addressed by a plan-specific key, and its
 // endpoint differs from standard DashScope. A bare qwen model id resolves
 // without the caller naming a provider.
-func TestSessionLeaseInfersQwenFromModelPrefix(t *testing.T) {
-	provider, model, err := sessionLeaseProvider("", "qwen3-coder-plus")
-	if err != nil {
-		t.Fatalf("a bare qwen model should resolve: %v", err)
-	}
-	if provider != accounts.ProviderQwen || model != "qwen3-coder-plus" {
-		t.Fatalf("got (%q, %q), want (qwen, qwen3-coder-plus)", provider, model)
-	}
-	for _, alias := range []string{"qwen", "dashscope", "modelstudio"} {
-		got, _, err := sessionLeaseProvider(alias, "qwen3-coder-plus")
-		if err != nil || got != accounts.ProviderQwen {
-			t.Fatalf("alias %q resolved to (%q, %v), want qwen", alias, got, err)
-		}
-	}
-}
-
-func TestSessionLeaseInfersBareQwenFromAvailablePlanPool(t *testing.T) {
-	tokenPlan := accounts.Account{ID: "qwen-token:main", Provider: accounts.ProviderQwenToken}
-	codingPlan := accounts.Account{ID: "qwen:main", Provider: accounts.ProviderQwen}
-	sharedAnthropic := accounts.Account{ID: "qwen-token:anthropic", Provider: accounts.ProviderQwenAnthropic}
-
-	for _, test := range []struct {
-		name     string
-		provider string
-		pool     []accounts.Account
-		want     accounts.Provider
-	}{
-		{name: "token plan only", pool: []accounts.Account{tokenPlan}, want: accounts.ProviderQwen},
-		{name: "shared anthropic view only", pool: []accounts.Account{sharedAnthropic}, want: accounts.ProviderQwen},
-		{name: "coding plan only", pool: []accounts.Account{codingPlan}, want: accounts.ProviderQwen},
-		{name: "both share Qwen family", pool: []accounts.Account{tokenPlan, codingPlan}, want: accounts.ProviderQwen},
-		{name: "explicit Qwen selects the family", provider: "qwen", pool: []accounts.Account{tokenPlan}, want: accounts.ProviderQwen},
-		{name: "explicit token plan is preserved", provider: "qwen-token", pool: []accounts.Account{codingPlan}, want: accounts.ProviderQwenToken},
-		{name: "explicit anthropic protocol is preserved", provider: "qwen-anthropic", pool: []accounts.Account{codingPlan, tokenPlan}, want: accounts.ProviderQwenAnthropic},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			provider, model, err := sessionLeaseProvider(test.provider, "qwen3-coder-plus")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if provider != test.want || model != "qwen3-coder-plus" {
-				t.Fatalf("got (%q, %q), want (%q, qwen3-coder-plus)", provider, model, test.want)
-			}
-		})
-	}
-}
-
 // The Token Plan is a different subscription from the Coding Plan, with its own
 // key and its own host, so both must be able to serve at once rather than the
 // operator choosing one. The Token Plan base ends in /compatible-mode/v1, so a
@@ -694,25 +628,20 @@ func TestHandlerPreservesTheVersionSegmentForQwenAnthropic(t *testing.T) {
 	}
 }
 
-// A lease for the Anthropic-protocol provider must hand the sandbox the
-// Anthropic environment variables, or an Anthropic client has nothing to read.
-func TestQwenAnthropicLeaseUsesAnthropicEnvironment(t *testing.T) {
+func TestQwenAnthropicUsesRegisteredProtocol(t *testing.T) {
 	entry, ok := keyedProviderFor(accounts.ProviderQwenAnthropic)
 	if !ok {
 		t.Fatal("qwen-anthropic should be a registered provider")
 	}
-	if entry.LeaseEnv != leaseEnvAnthropic {
-		t.Fatal("an Anthropic-protocol provider must lease the Anthropic environment")
-	}
-	if entry.LeaseAPI != "anthropic-messages" {
-		t.Fatalf("LeaseAPI = %q, want anthropic-messages", entry.LeaseAPI)
+	if entry.API != "anthropic-messages" {
+		t.Fatalf("API = %q, want anthropic-messages", entry.API)
 	}
 	if entry.CollapseVersionSegment {
 		t.Fatal("collapsing the version segment would produce the documented /v1/v1 404")
 	}
 	// The OpenAI-protocol sibling must keep its own shape.
 	openaiSibling, ok := keyedProviderFor(accounts.ProviderQwenToken)
-	if !ok || openaiSibling.LeaseEnv != leaseEnvOpenAI || !openaiSibling.CollapseVersionSegment {
+	if !ok || openaiSibling.API != "openai-completions" || !openaiSibling.CollapseVersionSegment {
 		t.Fatal("the OpenAI-protocol Token Plan entry must be unaffected")
 	}
 }

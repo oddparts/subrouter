@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -533,7 +534,7 @@ func (s *claudeCostStore) views(now time.Time) map[string]claudeCreditView {
 // prices. Cache writes are priced at the 5-minute rate because the normalized
 // usage does not keep the TTL split, so 1-hour writes are under-metered.
 func claudeAPIListCostUSD(model string, usage tokenUsage) float64 {
-	price := bedrockPriceFor(model)
+	price := claudeAPIListPrices(model)
 	uncached := usage.InputTokens - usage.CachedInputTokens - usage.CacheWriteInputTokens
 	if uncached < 0 {
 		uncached = 0
@@ -542,4 +543,24 @@ func claudeAPIListCostUSD(model string, usage tokenUsage) float64 {
 		float64(usage.CachedInputTokens)*price.cacheRead +
 		float64(usage.CacheWriteInputTokens)*price.cacheWrite +
 		float64(usage.OutputTokens)*price.output) / 1_000_000
+}
+
+type claudeAPIPricing struct {
+	input, output, cacheRead, cacheWrite float64
+}
+
+func claudeAPIListPrices(model string) claudeAPIPricing {
+	model = strings.ToLower(model)
+	switch {
+	case strings.Contains(model, "fable"):
+		return claudeAPIPricing{input: 10, output: 50, cacheRead: 1, cacheWrite: 12.5}
+	case strings.Contains(model, "opus"):
+		return claudeAPIPricing{input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25}
+	case strings.Contains(model, "sonnet"):
+		return claudeAPIPricing{input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75}
+	case strings.Contains(model, "haiku"):
+		return claudeAPIPricing{input: 1, output: 5, cacheRead: 0.1, cacheWrite: 1.25}
+	default:
+		return claudeAPIPricing{}
+	}
 }

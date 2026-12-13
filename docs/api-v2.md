@@ -68,9 +68,8 @@ a contract or metered spend. The key itself cannot tell us which applies.
 
 Preserve the operator's existing pool and fallback rules. Discovery of an
 equivalent model never authorizes switching to another funding source.
-Require an existing explicit policy for a move outside the configured pool,
-including extra usage, Azure and Bedrock fallback. With no such permission,
-return the pool's failure. Apply the same rule to retries and model aliases.
+Paid extra usage requires an eligible account in the configured pool.
+When the eligible accounts are exhausted, return the pool's failure. Apply the same rule to retries and model aliases.
 A provider selection further narrows the permitted accounts. Keep missing
 plan, price and debit data unknown. Never infer a billing class from auth mode.
 
@@ -103,10 +102,7 @@ Return `base_path` and `path` relative to the configured
 Append either value exactly once to the root, preserving any tenant prefix.
 Management, usage, sessions and compatibility stay at the tenant’s API root.
 
-Azure Responses uses `/p/azure/responses` and publishes only exact configured
-models. Wildcard deployment mappings cannot identify models for discovery.
-
-A provider path is a hard constraint. Intersect it with authorization, leases,
+A provider path is a hard constraint. Intersect it with authorization,
 model support, policy and current capacity on every send. Never fall back to
 a sibling provider, fallback backend or automatic route outside that scope.
 Scope sticky assignments by routing scope as well as session. Keep shared
@@ -124,15 +120,11 @@ spelling here. The server accepts these generation operations.
 
 | POST under /api/v2/p | Transport |
 | --- | --- |
-| `/bedrock/native/model/{model}/invoke` | Bedrock InvokeModel |
-| `/bedrock/native/model/{model}/invoke-with-response-stream` | AWS event stream |
 | `/antigravity/native/v1internal:generateContent` | Cloud Code generation |
 | `/antigravity/native/v1internal:streamGenerateContent` | Cloud Code streaming |
 
-These require the existing provider-specific access and configuration in
-addition to pool permission. Supply a separate Bedrock gateway credential
-in `X-Api-Key` when configured. Preserve each vendor's body, framing and auth
-rewrite, including project checks and AWS signing. Never expose arbitrary
+These operations require pool permission and an eligible Antigravity
+account. They preserve Cloud Code framing and check the upstream project. Never expose arbitrary
 upstream suffixes or hosts. List dedicated operations in capabilities. Keep
 them out of pi's three-format catalog. The native JSON and SSE accounting
 extension below applies to the native SDK routes. Dedicated transports
@@ -156,16 +148,12 @@ unsupported provider suffixes. No fallthrough to the upstream proxy.
 | manage | Existing tenant account manager or authorized account administrator in the selected scope |
 | import | Existing account import authorization, including permitted tenant managers. Preserve provider-specific restrictions. |
 | operator | Existing server administrator. A tenant manager cannot cross this boundary. |
-| stack | Existing verified Stack identity and its project binding |
 
 Global exact-session and credit lookups retain their administrative
 requirement. In a tenant, pool credentials may read those resources. Account
 imports need a dedicated import or admin credential, authorized tailnet
 identity or local data connection. Ordinary loopback access alone cannot
-import credentials. Preserve restrictions on
-leases. A model-bound lease can see only its permitted model and invoke only
-equivalent approved operations. Deny account inventory, usage and diagnostics
-to such leases. A pool client cannot turn a session ID into broader authority.
+import credentials. A pool client cannot turn a session ID into broader authority.
 Scope cache keys and storage by immutable tenant ID and authorized view.
 
 Paths below are relative to the API base. Use JSON, snake_case, UTC RFC 3339
@@ -429,14 +417,14 @@ Keep machine codes stable and omit provider bodies, labels and secrets.
 The Claude Code base is `/api/v2/c/claude-code`. The vendor client appends
 `/v1`. Support GET `/v1/models`, POST `/v1/messages` and POST
 `/v1/messages/count_tokens` with pool access. Preserve the compatibility
-header, pagination, lease checks, classification, search and model-specific
+header, pagination, classification, search and model-specific
 translation described in [Claude Code models](claude-code-models.md).
 The shared catalog supplies raw facts and eligible routes. Only this adapter
 curates one model per family and synthesizes `claude-sr.*` IDs. Continue to
 resolve existing saved aliases. Keep the vendor wire format unchanged here.
 Add future client interfaces under `/c/{client}`. Advertise each interface's
 protocols and whether it translates requests through `GET /capabilities`.
-Preserve `/claude-code` for existing launchers.
+The legacy `/claude-code` base also serves native Claude Code clients.
 
 ## Accounts, reporting and sessions
 
@@ -496,12 +484,11 @@ The example below shows one account in `GET /usage`. All values are illustrative
 | GET /usage | read | All accounts and windows with the most recent hour of readings in one request |
 | GET /accounts/{id}/usage | read | Same account with `from` and `to` for up to 30 days of retained readings |
 | GET /usage/tokens | operator | Token counts by time, account, model and pool, with missing-usage counts |
-| GET /usage/costs | operator | Costs grouped by unit, source and kind, including Bedrock and Azure reports |
 | GET /usage/devices | operator | Device aggregates with opaque device references |
 | GET /sessions | manage | Filterable assignment list, including activity and last use |
 | GET /sessions/{agent}/{session_id} | read | One authorized assignment. Preserve tenant exact-session restrictions and global admin checks. |
 
-The three aggregate reports take `from`, `to`, optional `account_id`, `model`,
+The token and device reports take `from`, `to`, optional `account_id`, `model`,
 `pool` and pagination. Report coverage and omitted dimensions for older ledgers.
 Never fabricate per-call or per-session detail from hourly aggregates. The
 operator boundary preserves the current global controls. Tenant reporting
@@ -572,10 +559,6 @@ a new operation. The server cannot return the original one-time key.
 | POST /tenants | operator | Create a tenant. Return the initial key once. |
 | POST /tenants/{tenant}/keys | operator | Issue a scoped key once |
 | DELETE /tenants/{tenant}/keys/{key} | operator | Revoke one exact key reference |
-
-Keep Stack authentication separate. POST `/api/v2/auth/stack` exchanges the
-verified identity. DELETE `/api/v2/auth/stack/tenant` follows the existing
-verified tenant deletion procedure. Both require stack authorization.
 
 ## Diagnostics
 

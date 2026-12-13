@@ -112,51 +112,14 @@ func TestLegacyV1ServingBindingFailsClosedForCredentialChannel(t *testing.T) {
 		http.NotFound(w, request)
 	}))
 	defer server.Close()
-	client, err := newLocalDataClientWithResolver(server.Client(), server.URL, localServingStoreResolver(store))
+	client, err := newLocalDataClientWithResolver(server.Client(), server.URL, func() (accounts.CodexStore, error) {
+		return localServingStore(store)
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, requestErr := client.Get(server.URL + "/protected"); requestErr == nil || !strings.Contains(requestErr.Error(), "published private local data socket") {
 		t.Fatalf("legacy v1 request error = %v, want fail-closed socket requirement", requestErr)
-	}
-}
-
-func TestLocalServingRelayUsesLegacyAttestationForV1Binding(t *testing.T) {
-	home := t.TempDir()
-	store := accounts.CodexStore{Dir: filepath.Join(home, ".subrouter", "codex", "accounts")}
-	stateDir := filepath.Join(home, "legacy-state")
-	if err := os.MkdirAll(filepath.Join(stateDir, "codex", "accounts"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	writeLocalServingStoreBinding(t, store, stateDir)
-	servingStore, err := localServingStore(store)
-	if err != nil {
-		t.Fatal(err)
-	}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
-		if request.URL.Path == "/_subrouter/health" {
-			writeLocalStoreAuthorityHealth(t, w, request, servingStore, "enabled")
-			return
-		}
-		if request.URL.Path == "/protected" {
-			_, _ = io.WriteString(w, "ok")
-			return
-		}
-		http.NotFound(w, request)
-	}))
-	defer server.Close()
-
-	transport, err := localServingRelayTransport(server.URL, store)
-	if err != nil {
-		t.Fatal(err)
-	}
-	response, err := (&http.Client{Transport: transport}).Get(server.URL + "/protected")
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		t.Fatalf("legacy relay status = %d", response.StatusCode)
 	}
 }
 
@@ -509,41 +472,6 @@ func TestUnbindLocalServingStoreRejectsWritableLockDirectory(t *testing.T) {
 	defer os.Chmod(store.StoreDir(), 0o700)
 	if err := unbindLocalServingStore(store, io.Discard); err == nil || !strings.Contains(err.Error(), "not group/world writable") {
 		t.Fatalf("writable serving-store lock directory error = %v", err)
-	}
-}
-
-func TestCodexLocalLaunchUsesBoundServingStore(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	store := accounts.DefaultCodexStore()
-	stateDir := filepath.Join(home, "candidate-state")
-	if err := os.MkdirAll(filepath.Join(stateDir, "codex", "accounts"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	writeLocalServingStoreBinding(t, store, stateDir)
-	servingStore := accounts.CodexStore{Dir: filepath.Join(stateDir, "codex", "accounts")}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
-		if request.URL.Path != "/_subrouter/health" {
-			http.NotFound(w, request)
-			return
-		}
-		writeLocalStoreAuthorityHealth(t, w, request, servingStore, "enabled")
-	}))
-	defer server.Close()
-	t.Setenv("SUBROUTER_LOCAL_BASE_URL", server.URL+"/v1")
-
-	record := filepath.Join(home, "record")
-	bin := filepath.Join(home, "codex-fake")
-	script := "#!/bin/sh\nprintf '%s\\n' \"$*\" > " + shellQuote(record) + "\n"
-	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("SUBROUTER_CODEX_BIN", bin)
-	if err := codex([]string{"exec", "prompt"}); err != nil {
-		t.Fatal(err)
-	}
-	if body, err := os.ReadFile(record); err != nil || !strings.Contains(string(body), "model_providers.subrouter.base_url") {
-		t.Fatalf("Codex launch record = %q err=%v", body, err)
 	}
 }
 

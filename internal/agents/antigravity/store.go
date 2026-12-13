@@ -386,17 +386,12 @@ func refreshWithClient(ctx context.Context, client *http.Client, credential Cred
 }
 
 const (
-	// accountID identifies the vendor CLI's single Keychain login. It remains
-	// outside serving pools; managed imports use a disjoint namespace.
-	accountID            = "antigravity"
 	managedIDPrefix      = "antigravity-subscription:"
 	maxManagedLabelBytes = 160
-	managedMarkerName    = ".managed-inventory"
 	maxGrantFingerprints = 16
 )
 
-// Store adapts the CLI's keychain credential to the proxy's OAuth account
-// source.
+// Store holds enrolled Antigravity OAuth profiles.
 type Store struct {
 	// ManagedDir holds Subrouter-owned OAuth profiles. Empty uses the portable
 	// Subrouter state directory.
@@ -404,34 +399,13 @@ type Store struct {
 	// RefreshTransaction serializes managed refresh writes with add/remove and
 	// overlapping supervisor generations.
 	RefreshTransaction func(context.Context, func() error) error
-	// managedOnly excludes the vendor CLI's fixed Keychain slot from serving.
-	managedOnly bool
-	// localFallback preserves the historical router-host login until the first
-	// managed profile is imported. Once managed state exists, the singleton is
-	// excluded to avoid routing the same refresh chain twice.
-	localFallback     bool
-	mu                sync.Mutex
-	cached            CredentialInfo
-	sourceFingerprint string
-	// cachedFromRefresh records that cached may contain a rotated refresh token
-	// which the unchanged CLI keychain entry cannot replace safely.
-	cachedFromRefresh bool
-	readCredential    func(context.Context, time.Time) (CredentialInfo, bool, error)
-	refreshCredential func(context.Context, *http.Client, CredentialInfo, time.Time) (CredentialInfo, error)
+	mu                 sync.Mutex
+	refreshCredential  func(context.Context, *http.Client, CredentialInfo, time.Time) (CredentialInfo, error)
 }
 
-// ServingStore returns the durable Subrouter-owned AGY profiles used by the
-// proxy. The vendor CLI's fixed Keychain slot is only an explicit import source.
+// ServingStore returns the managed Antigravity account store for the proxy.
 func ServingStore() *Store {
-	store := (&Store{}).ForServing()
-	store.localFallback = true
-	return store
-}
-
-// ForServing preserves custom storage while excluding the direct CLI login.
-func (s *Store) ForServing() *Store {
-	s.managedOnly = true
-	return s
+	return &Store{}
 }
 
 func (s *Store) managedDir() string {
@@ -461,8 +435,7 @@ func ManagedAccountID(label string) (string, error) {
 	return managedIDPrefix + strings.ToLower(label), nil
 }
 
-// IsManagedAccountID reports whether id belongs to Subrouter's isolated AGY
-// profile namespace rather than the vendor CLI's singleton Keychain login.
+// IsManagedAccountID reports whether id belongs to Subrouter's managed AGY profiles.
 func IsManagedAccountID(id string) bool {
 	_, ok := managedAccountLabel(id)
 	return ok
@@ -505,82 +478,6 @@ type managedCredentialFile struct {
 	Credential           CredentialInfo `json:"credential"`
 }
 
-func (s *Store) managedInventoryInitialized() (bool, error) {
-	info, err := os.Lstat(filepath.Join(s.managedDir(), managedMarkerName))
-	if os.IsNotExist(err) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	if !info.Mode().IsRegular() {
-		return false, errors.New("managed Antigravity inventory marker is not a regular file")
-	}
-	return true, nil
-}
-
-func (s *Store) initializeManagedInventory() error {
-	dir := s.managedDir()
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	path := filepath.Join(dir, managedMarkerName)
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if os.IsExist(err) {
-		initialized, checkErr := s.managedInventoryInitialized()
-		if checkErr != nil {
-			return checkErr
-		}
-		if initialized {
-			return nil
-		}
-	}
-	if err != nil {
-		return err
-	}
-	if _, err := file.WriteString("managed-v1\n"); err != nil {
-		_ = file.Close()
-		_ = os.Remove(path)
-		return err
-	}
-	if err := file.Sync(); err != nil {
-		_ = file.Close()
-		_ = os.Remove(path)
-		return err
-	}
-	if err := file.Close(); err != nil {
-		_ = os.Remove(path)
-		return err
-	}
-	if runtime.GOOS != "windows" {
-		directory, err := os.Open(dir)
-		if err != nil {
-			return err
-		}
-		if err := directory.Sync(); err != nil {
-			_ = directory.Close()
-			return err
-		}
-		return directory.Close()
-	}
-	return nil
-}
-
-func (s *Store) legacyFallbackRetired(ctx context.Context) (bool, error) {
-	initialized, err := s.managedInventoryInitialized()
-	if err != nil || initialized {
-		return initialized, err
-	}
-	ids, err := s.AccountInventoryIDs(ctx)
-	if err != nil || len(ids) == 0 {
-		return false, err
-	}
-	if err := s.initializeManagedInventory(); err != nil {
-		return false, err
-	}
-	return true, nil
-}
-
 func (s *Store) managedCredentialPath(id string) (string, error) {
 	filename, err := managedFilename(id)
 	if err != nil {
@@ -594,47 +491,19 @@ func (*Store) Provider() account.Provider {
 	return account.ProviderAntigravity
 }
 
-// ListAccounts returns managed profiles and, outside serving mode, the CLI's
-// singleton Keychain login. A malformed managed profile remains visible to
-// inventory accounting through AccountInventoryIDs.
-func (s *Store) ListAccounts(ctx context.Context) ([]account.Account, error) {
+// ListAccounts returns readable managed profiles. AccountInventoryIDs also
+// counts profiles whose credentials cannot be read.
+func (s *Store) ListAccounts(_ context.Context) ([]account.Account, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var result []account.Account
 	var listErrors []error
-	now := time.Now()
-	includeLocal := !s.managedOnly
-	if s.managedOnly && s.localFallback {
-		initialized, err := s.legacyFallbackRetired(ctx)
-		if err != nil {
-			listErrors = append(listErrors, err)
-		} else {
-			includeLocal = !initialized
-		}
-	}
-	if includeLocal {
-		credential, ok, err := s.read(ctx, now)
-		if err != nil {
-			listErrors = append(listErrors, err)
-		} else if ok {
-			fingerprint := credentialFingerprint(credential)
-			if s.cached.AccessToken != "" && s.sourceFingerprint == fingerprint &&
-				(s.cachedFromRefresh || !s.cached.NeedsRefresh(now)) {
-				credential = s.cached
-			} else {
-				s.cached = credential
-				s.sourceFingerprint = fingerprint
-				s.cachedFromRefresh = false
-			}
-			result = append(result, credentialAccount(accountID, credentialDisplayLabel(credential), "antigravity keychain", credential))
-		}
-	}
 	entries, err := os.ReadDir(s.managedDir())
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
 	if err != nil {
-		if !os.IsNotExist(err) {
-			listErrors = append(listErrors, err)
-		}
-		return result, errors.Join(listErrors...)
+		return nil, err
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 	for _, entry := range entries {
@@ -653,117 +522,60 @@ func (s *Store) ListAccounts(ctx context.Context) ([]account.Account, error) {
 			continue
 		}
 		if ok {
-			result = append(result, credentialAccount(id, stored.Label, "subrouter managed Antigravity credential", stored.Credential))
+			result = append(result, credentialAccount(id, stored.Label, stored.Credential))
 		}
 	}
 	return result, errors.Join(listErrors...)
 }
 
-// RefreshAccount refreshes near-expiry credentials. Managed profiles persist
-// the complete returned chain transactionally; the direct CLI's Keychain item
-// remains read-only and keeps only an in-process refreshed copy.
+// RefreshAccount persists the complete refresh chain in a single transaction.
 func (s *Store) RefreshAccount(ctx context.Context, client *http.Client, acct account.Account) (account.Account, error) {
-	now := time.Now()
-	if strings.HasPrefix(acct.ID, managedIDPrefix) {
-		var result account.Account
-		refresh := func() error {
-			refreshNow := time.Now()
-			path, err := s.managedCredentialPath(acct.ID)
-			if err != nil {
-				return err
-			}
-			stored, ok, err := readManagedCredential(path)
-			if err != nil {
-				return err
-			}
-			if !ok {
-				return fmt.Errorf("managed Antigravity credential %q is missing", acct.ID)
-			}
-			if stored.Credential.NeedsRefresh(refreshNow) {
-				previous := stored.Credential
-				refreshed, err := s.refresh(ctx, client, stored.Credential, refreshNow)
-				if err != nil {
-					return err
-				}
-				stored.IdentityFingerprints = canonicalGrantFingerprints(append([]string{
-					credentialGrantFingerprint(previous), credentialGrantFingerprint(refreshed),
-				}, managedGrantFingerprints(stored)...))
-				stored.IdentityFingerprint = ""
-				stored.Credential = refreshed
-				if err := writeManagedCredential(path, stored); err != nil {
-					return fmt.Errorf("persist refreshed Antigravity credential: %w", err)
-				}
-			}
-			result = credentialAccount(acct.ID, stored.Label, "subrouter managed Antigravity credential", stored.Credential)
-			return nil
-		}
-		var err error
-		if s.RefreshTransaction != nil {
-			err = s.RefreshTransaction(ctx, refresh)
-		} else {
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			err = refresh()
-		}
-		if err != nil {
-			return acct, err
-		}
-		return result, nil
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.managedOnly && !s.localFallback {
-		return acct, fmt.Errorf("Antigravity CLI credential is not routable; import it with 'sr agy add <label>'")
-	}
-	if s.managedOnly {
-		initialized, err := s.legacyFallbackRetired(ctx)
-		if err != nil {
-			return acct, err
-		}
-		if initialized {
-			return acct, fmt.Errorf("legacy Antigravity Keychain fallback was retired after managed profile import")
-		}
-	}
-	credential, ok, err := s.read(ctx, now)
+	path, err := s.managedCredentialPath(acct.ID)
 	if err != nil {
-		return acct, err
+		return acct, errors.New("Antigravity accounts must be enrolled with 'sr agy add <label>'")
 	}
-	if !ok {
-		s.cached = CredentialInfo{}
-		s.sourceFingerprint = ""
-		s.cachedFromRefresh = false
-		return acct, fmt.Errorf("Antigravity keychain credential is missing")
+	var result account.Account
+	refresh := func() error {
+		refreshNow := time.Now()
+		stored, ok, err := readManagedCredential(path)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("managed Antigravity credential %q is missing", acct.ID)
+		}
+		if stored.Credential.NeedsRefresh(refreshNow) {
+			previous := stored.Credential
+			refreshed, err := s.refresh(ctx, client, stored.Credential, refreshNow)
+			if err != nil {
+				return err
+			}
+			stored.IdentityFingerprints = canonicalGrantFingerprints(append([]string{
+				credentialGrantFingerprint(previous), credentialGrantFingerprint(refreshed),
+			}, managedGrantFingerprints(stored)...))
+			stored.IdentityFingerprint = ""
+			stored.Credential = refreshed
+			if err := writeManagedCredential(path, stored); err != nil {
+				return fmt.Errorf("persist refreshed Antigravity credential: %w", err)
+			}
+		}
+		result = credentialAccount(acct.ID, stored.Label, stored.Credential)
+		return nil
 	}
-	fingerprint := credentialFingerprint(credential)
-	if s.cached.AccessToken != "" && s.sourceFingerprint == fingerprint && !s.cached.NeedsRefresh(now) {
-		return credentialAccount(accountID, credentialDisplayLabel(s.cached), "antigravity keychain", s.cached), nil
-	}
-	// A prior refresh may have rotated the refresh token even though the CLI's
-	// keychain entry is unchanged. Continue from the in-process credential when
-	// available; otherwise the stale keychain token can force a refresh on every
-	// request or eventually fail after rotation.
-	if s.cached.RefreshToken != "" && s.sourceFingerprint == fingerprint {
-		credential = s.cached
+	if s.RefreshTransaction != nil {
+		err = s.RefreshTransaction(ctx, refresh)
 	} else {
-		s.sourceFingerprint = fingerprint
-		s.cachedFromRefresh = false
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		err = refresh()
 	}
-	if !credential.NeedsRefresh(now) {
-		s.cached = credential
-		return credentialAccount(accountID, credentialDisplayLabel(credential), "antigravity keychain", credential), nil
-	}
-	refreshed, err := s.refresh(ctx, client, credential, now)
 	if err != nil {
 		return acct, err
 	}
-	s.cached = refreshed
-	s.cachedFromRefresh = true
-	return credentialAccount(accountID, credentialDisplayLabel(refreshed), "antigravity keychain", refreshed), nil
+	return result, nil
 }
 
-// FetchUsageIdentity implements the proxy's identity-aware OAuth telemetry
-// source. The refreshed account token selects one managed profile; telemetry
-// never reads or mutates the vendor CLI's singleton login.
+// FetchUsageIdentity fetches telemetry using the managed account's OAuth token.
 func (s *Store) FetchUsageIdentity(ctx context.Context, client *http.Client, acct account.Account) (string, string, []accounts.UsageWindow, error) {
 	details, err := FetchUsage(ctx, client, acct.Token, time.Now())
 	plan := details.Plan
@@ -780,23 +592,6 @@ func (s *Store) FetchUsage(ctx context.Context, client *http.Client, acct accoun
 	return plan, windows, err
 }
 
-func credentialFingerprint(credential CredentialInfo) string {
-	if credential.RefreshToken != "" {
-		return "refresh:" + credential.RefreshToken
-	}
-	if credential.IDToken != "" {
-		return "id:" + credential.IDToken
-	}
-	return "access:" + credential.AccessToken
-}
-
-func (s *Store) read(ctx context.Context, now time.Time) (CredentialInfo, bool, error) {
-	if s.readCredential != nil {
-		return s.readCredential(ctx, now)
-	}
-	return ReadLocalCredential(ctx, now)
-}
-
 func (s *Store) refresh(ctx context.Context, client *http.Client, credential CredentialInfo, now time.Time) (CredentialInfo, error) {
 	if s.refreshCredential != nil {
 		return s.refreshCredential(ctx, client, credential, now)
@@ -804,14 +599,14 @@ func (s *Store) refresh(ctx context.Context, client *http.Client, credential Cre
 	return RefreshCredential(ctx, client, credential, now)
 }
 
-func credentialAccount(id, label, source string, credential CredentialInfo) account.Account {
+func credentialAccount(id, label string, credential CredentialInfo) account.Account {
 	return account.Account{
 		ID:       id,
 		Provider: account.ProviderAntigravity,
 		AuthMode: account.AuthModeOAuth,
 		Label:    label,
 		Token:    credential.AccessToken,
-		Source:   source,
+		Source:   "subrouter managed Antigravity credential",
 	}
 }
 
@@ -922,12 +717,9 @@ func (s *Store) SaveManagedCredentialFromGrant(label string, credential, grant C
 	}
 	fingerprint := credentialGrantFingerprint(grant)
 	fingerprints := []string{fingerprint, credentialGrantFingerprint(credential)}
-	var prior managedCredentialFile
-	var priorExists bool
 	if existing, ok, readErr := readManagedCredential(path); readErr != nil {
 		return account.Account{}, readErr
 	} else if ok {
-		prior, priorExists = existing, true
 		fingerprints = append(fingerprints, managedGrantFingerprints(existing)...)
 	}
 	fingerprints = canonicalGrantFingerprints(fingerprints)
@@ -956,15 +748,7 @@ func (s *Store) SaveManagedCredentialFromGrant(label string, credential, grant C
 	if err := writeManagedCredential(path, stored); err != nil {
 		return account.Account{}, err
 	}
-	if err := s.initializeManagedInventory(); err != nil {
-		if priorExists {
-			_ = writeManagedCredential(path, prior)
-		} else {
-			_ = os.Remove(path)
-		}
-		return account.Account{}, fmt.Errorf("initialize managed Antigravity inventory: %w", err)
-	}
-	return credentialAccount(id, display, "subrouter managed Antigravity credential", credential), nil
+	return credentialAccount(id, display, credential), nil
 }
 
 func managedGrantFingerprints(stored managedCredentialFile) []string {
@@ -1067,7 +851,7 @@ func (s *Store) RemoveManagedAccount(label string) (account.Account, bool, error
 	if readErr == nil {
 		labelOut, credential = stored.Label, stored.Credential
 	}
-	return credentialAccount(id, labelOut, "subrouter managed Antigravity credential", credential), true, nil
+	return credentialAccount(id, labelOut, credential), true, nil
 }
 
 func (s *Store) AccountInventoryIDs(_ context.Context) ([]string, error) {
@@ -1092,39 +876,4 @@ func (s *Store) AccountInventoryIDs(_ context.Context) ([]string, error) {
 func (s *Store) AccountInventoryCount(ctx context.Context) (int, error) {
 	ids, err := s.AccountInventoryIDs(ctx)
 	return len(ids), err
-}
-
-func credentialDisplayLabel(credential CredentialInfo) string {
-	for _, token := range []string{credential.IDToken, credential.AccessToken} {
-		parts := strings.Split(token, ".")
-		if len(parts) != 3 {
-			continue
-		}
-		body, err := base64.RawURLEncoding.DecodeString(parts[1])
-		if err != nil {
-			continue
-		}
-		var claims struct {
-			Email string `json:"email"`
-		}
-		if json.Unmarshal(body, &claims) != nil {
-			continue
-		}
-		email := strings.TrimSpace(claims.Email)
-		if len(email) == 0 || len(email) > 320 || !strings.Contains(email, "@") {
-			continue
-		}
-		valid := true
-		for _, char := range email {
-			if unicode.IsControl(char) || unicode.Is(unicode.Cf, char) ||
-				unicode.Is(unicode.Zl, char) || unicode.Is(unicode.Zp, char) {
-				valid = false
-				break
-			}
-		}
-		if valid {
-			return email
-		}
-	}
-	return "router agy login"
 }

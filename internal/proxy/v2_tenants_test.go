@@ -7,7 +7,6 @@ import (
 	"strings"
 	"testing"
 
-	"oddparts.dev/subrouter/internal/stackauth"
 	"oddparts.dev/subrouter/internal/tenant"
 )
 
@@ -86,68 +85,33 @@ func TestV2TenantKeyLifecycle(t *testing.T) {
 	}
 }
 
-func TestV2StackTenantProjectBindingAndDeletion(t *testing.T) {
-	registry := tenant.NewRegistry(t.TempDir())
-	base := Server{AdminToken: "test-stack-operator"}
-	claims := stackauth.Claims{Subject: "user", ProjectID: "wrong-project", SelectedTeamID: "team"}
-	multi := &MultiTenant{
-		Base: base, Registry: registry, PublicURL: "https://sr.example",
-		StackProjectID: "project", StackVerifier: fakeStackVerifier{claims: claims},
-		StackTeams:             fakeStackTeams{},
-		StackTenantKeySecret:   []byte("0123456789abcdef0123456789abcdef"),
-		StackTenantDeleteToken: []byte(testStackTenantDeleteToken),
+func TestV2RejectsRetiredLeaseCredential(t *testing.T) {
+	base := Server{}
+	handler := base.Handler()
+	tenants := (&MultiTenant{Base: base, Registry: tenant.NewRegistry(t.TempDir())}).Handler(handler)
+	for _, test := range []struct {
+		path    string
+		handler http.Handler
+	}{
+		{"/api/v2/health", handler},
+		{"/api/v2/admin/tenants", tenants},
+	} {
+		t.Run(test.path, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, test.path, nil)
+			req.Header.Set("X-Subrouter-Lease", "retired")
+			response := httptest.NewRecorder()
+			test.handler.ServeHTTP(response, req)
+			if response.Code != http.StatusUnauthorized {
+				t.Fatalf("status = %d, want %d", response.Code, http.StatusUnauthorized)
+			}
+			var payload struct {
+				Error struct {
+					Code string `json:"code"`
+				} `json:"error"`
+			}
+			if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil || payload.Error.Code != "authentication_error" {
+				t.Fatal("response did not contain a v2 authentication error")
+			}
+		})
 	}
-	handler := multi.Handler(base.Handler())
-	request := func(method, suffix, body, controlHeader string, want int) *httptest.ResponseRecorder {
-		t.Helper()
-		r := httptest.NewRequest(method, "/api/v2/auth/stack"+suffix, strings.NewReader(body))
-		r.Header.Set("Authorization", "Bearer stack-access")
-		r.Header.Set("Content-Type", "application/json")
-		if controlHeader != "" {
-			r.Header.Set(controlHeader, testStackTenantDeleteToken)
-		}
-		w := httptest.NewRecorder()
-		handler.ServeHTTP(w, r)
-		if w.Code != want {
-			t.Fatalf("Stack %s returned %d, want %d", method, w.Code, want)
-		}
-		return w
-	}
-	const exchangeControl = "X-Subrouter-Stack-Control-Token"
-	const deleteControl = "X-Subrouter-Tenant-Delete-Token"
-	body := `{"team_name":"Acme","capabilities":["use"]}`
-	request(http.MethodPost, "", body, exchangeControl, http.StatusUnauthorized)
-	request(http.MethodDelete, "/tenant", "", deleteControl, http.StatusUnauthorized)
-	claims.ProjectID = "project"
-	multi.StackVerifier = fakeStackVerifier{claims: claims}
-	request(http.MethodPost, "", body, "", http.StatusUnauthorized)
-	request(http.MethodPost, "", `{"team_id":"other-team"}`, exchangeControl, http.StatusForbidden)
-	response := request(http.MethodPost, "", body, exchangeControl, http.StatusOK)
-	var exchange struct {
-		ID       string `json:"tenant_id"`
-		Key      string `json:"tenant_key"`
-		ProxyURL string `json:"proxy_url"`
-	}
-	if json.Unmarshal(response.Body.Bytes(), &exchange) != nil || exchange.ID != "team" || !tenant.ValidKeyFormat(exchange.Key) || exchange.ProxyURL != "https://sr.example/api/v2" || response.Header().Get("Cache-Control") != "no-store" {
-		t.Fatal("Stack exchange did not return a separate bearer credential and API URL")
-	}
-	stored, key, ok, err := registry.ResolveFreshCredential(exchange.Key)
-	if err != nil || !ok || !key.Allows(tenant.CapabilityUse) || key.Allows(tenant.CapabilityManageAccounts) {
-		t.Fatal("Stack exchange did not issue the requested key scope")
-	}
-	path := "/api/v2/admin/tenants/" + stored.ID + "/keys/" + key.Reference(stored.ID)
-	revoke := httptest.NewRequest(http.MethodDelete, path, nil)
-	revoke.Header.Set("Authorization", "Bearer "+base.AdminToken)
-	revoke.Header.Set("If-Match", key.Revision(stored.ID))
-	w := httptest.NewRecorder()
-	handler.ServeHTTP(w, revoke)
-	if w.Code != http.StatusUnprocessableEntity {
-		t.Fatalf("Stack key revocation returned %d, want 422", w.Code)
-	}
-	request(http.MethodDelete, "/tenant", "", exchangeControl, http.StatusUnauthorized)
-	request(http.MethodDelete, "/tenant", "", deleteControl, http.StatusOK)
-	if _, ok, err := registry.ResolveFresh(exchange.Key); err != nil || ok {
-		t.Fatal("deleted Stack tenant's credential still resolves")
-	}
-	request(http.MethodPost, "", body, exchangeControl, http.StatusGone)
 }

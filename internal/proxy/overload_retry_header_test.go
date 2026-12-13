@@ -4,7 +4,6 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -87,31 +86,20 @@ func TestClaudeOverloadRetryHeaderNeedsOptIn(t *testing.T) {
 }
 
 // Codex: honored with SUBROUTER_CODEX_CAPACITY_RETRY_HEADER=1 or the
-// failover, ignored otherwise; a requested max-wait is explicit, so a
-// configured fallback does not shorten it.
+// the failover, ignored otherwise.
 func TestCodexOverloadRetryHeaderNeedsOptIn(t *testing.T) {
 	request := overloadRetryRequest("interval=2s,max-wait=20m")
 	for _, config := range []*CodexOverloadFailoverConfig{nil, {}, {StayInterval: 5 * time.Second}} {
-		stay, explicit := config.stayPolicy(config.codexCapacityRetryPolicyFor(request, nil))
-		if stay.interval == 2*time.Second || stay.maxWait == 20*time.Minute || explicit {
-			t.Fatalf("config %+v: stay = %+v explicit=%t, want the header ignored", config, stay, explicit)
+		stay := config.stayPolicy(config.codexCapacityRetryPolicyFor(request, nil))
+		if stay.interval == 2*time.Second || stay.maxWait == 20*time.Minute {
+			t.Fatalf("config %+v: stay = %+v, want the header ignored", config, stay)
 		}
 	}
 	for _, config := range []*CodexOverloadFailoverConfig{{CapacityRetryHeader: true}, {Enabled: true}} {
-		stay, explicit := config.stayPolicy(config.codexCapacityRetryPolicyFor(request, nil))
-		if stay.interval != 2*time.Second || stay.maxWait != 20*time.Minute || !explicit {
-			t.Fatalf("config %+v: stay = %+v explicit=%t, want 2s / 20m, explicit", config, stay, explicit)
+		stay := config.stayPolicy(config.codexCapacityRetryPolicyFor(request, nil))
+		if stay.interval != 2*time.Second || stay.maxWait != 20*time.Minute {
+			t.Fatalf("config %+v: stay = %+v, want 2s / 20m", config, stay)
 		}
-	}
-	server := &Server{
-		CodexOverloadFailover: &CodexOverloadFailoverConfig{CapacityRetryHeader: true},
-		CodexEgress:           &CodexEgressConfig{Proxies: []*url.URL{mustParseURL(t, "http://egress.example:3128")}},
-	}
-	if budget, unbounded := server.codexStayBudget(overloadRetryPolicy{maxWait: 20 * time.Minute}, true); budget != 20*time.Minute || unbounded {
-		t.Fatalf("explicit budget with a fallback = %v, want the requested 20m", budget)
-	}
-	if budget, _ := server.codexStayBudget(overloadRetryPolicy{interval: 2 * time.Second}, false); budget != codexCapacityFallbackStayRetryBudget {
-		t.Fatalf("interval-only budget with a fallback = %v, want the 10s fallback cap", budget)
 	}
 }
 

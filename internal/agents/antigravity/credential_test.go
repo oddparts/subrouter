@@ -12,8 +12,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"oddparts.dev/subrouter/account"
 )
 
 var reference = time.Date(2026, 8, 19, 12, 0, 0, 0, time.UTC)
@@ -127,124 +125,6 @@ func TestNeedsRefreshUsesTheSameLeadAsTheCLI(t *testing.T) {
 	}
 }
 
-func TestStoreCachesRefreshedCredentialUntilItExpires(t *testing.T) {
-	now := time.Now().UTC()
-	reads := 0
-	refreshes := 0
-	store := &Store{
-		readCredential: func(context.Context, time.Time) (CredentialInfo, bool, error) {
-			reads++
-			return CredentialInfo{AccessToken: "expired", RefreshToken: "refresh", ExpiresAt: now.Add(-time.Minute)}, true, nil
-		},
-		refreshCredential: func(_ context.Context, _ *http.Client, credential CredentialInfo, _ time.Time) (CredentialInfo, error) {
-			refreshes++
-			credential.AccessToken = "fresh"
-			credential.ExpiresAt = now.Add(time.Hour)
-			return credential, nil
-		},
-	}
-
-	first, err := store.RefreshAccount(t.Context(), http.DefaultClient, account.Account{Token: "expired"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	second, err := store.RefreshAccount(t.Context(), http.DefaultClient, first)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if first.Token != "fresh" || second.Token != "fresh" {
-		t.Fatalf("tokens = %q, %q, want cached fresh token", first.Token, second.Token)
-	}
-	if reads != 2 || refreshes != 1 {
-		t.Fatalf("keychain reads=%d refreshes=%d, want two authoritative reads and one refresh", reads, refreshes)
-	}
-}
-
-// Once an in-process refresh rotates the refresh token, the unchanged
-// keychain value is stale authority. ListAccounts must not resurrect it even
-// after the cached access token enters its refresh window.
-func TestListAccountsPreservesLocallyRotatedRefreshToken(t *testing.T) {
-	now := time.Now().UTC()
-	keychain := CredentialInfo{
-		AccessToken: "keychain-access", RefreshToken: "keychain-refresh",
-		ExpiresAt: now.Add(-time.Hour),
-	}
-	store := &Store{
-		readCredential: func(context.Context, time.Time) (CredentialInfo, bool, error) {
-			return keychain, true, nil
-		},
-		refreshCredential: func(_ context.Context, _ *http.Client, credential CredentialInfo, _ time.Time) (CredentialInfo, error) {
-			if credential.RefreshToken != "keychain-refresh" {
-				t.Fatalf("refresh input token = %q", credential.RefreshToken)
-			}
-			credential.AccessToken = "process-access"
-			credential.RefreshToken = "process-rotated-refresh"
-			// Keep the cached token inside the refresh window to prove that
-			// freshness cannot authorize restoring the stale keychain token.
-			credential.ExpiresAt = now.Add(time.Minute)
-			return credential, nil
-		},
-	}
-
-	refreshed, err := store.RefreshAccount(t.Context(), http.DefaultClient, account.Account{Token: "stale"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	listed, err := store.ListAccounts(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(listed) != 1 || refreshed.Token != "process-access" || listed[0].Token != "process-access" {
-		t.Fatalf("refreshed=%+v listed=%+v, want locally refreshed access token", refreshed, listed)
-	}
-	if store.cached.RefreshToken != "process-rotated-refresh" {
-		t.Fatalf("cached refresh token = %q, stale keychain token was resurrected", store.cached.RefreshToken)
-	}
-}
-
-func TestStoreReplacesCachedCredentialWhenKeychainAccountChanges(t *testing.T) {
-	now := time.Now().UTC()
-	keychain := CredentialInfo{AccessToken: "account-a", RefreshToken: "refresh-a", ExpiresAt: now.Add(time.Hour)}
-	store := &Store{readCredential: func(context.Context, time.Time) (CredentialInfo, bool, error) {
-		return keychain, true, nil
-	}}
-	first, err := store.ListAccounts(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	keychain = CredentialInfo{AccessToken: "account-b", RefreshToken: "refresh-b", ExpiresAt: now.Add(time.Hour)}
-	second, err := store.ListAccounts(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if first[0].Token != "account-a" || second[0].Token != "account-b" {
-		t.Fatalf("tokens = %q then %q, want keychain account switch", first[0].Token, second[0].Token)
-	}
-}
-
-func TestStoreRejectsCachedCredentialAfterKeychainLogout(t *testing.T) {
-	now := time.Now().UTC()
-	signedIn := true
-	store := &Store{readCredential: func(context.Context, time.Time) (CredentialInfo, bool, error) {
-		if !signedIn {
-			return CredentialInfo{}, false, nil
-		}
-		return CredentialInfo{AccessToken: "account-a", RefreshToken: "refresh-a", ExpiresAt: now.Add(time.Hour)}, true, nil
-	}}
-	accounts, err := store.ListAccounts(t.Context())
-	if err != nil || len(accounts) != 1 {
-		t.Fatalf("initial accounts = %+v err=%v", accounts, err)
-	}
-	signedIn = false
-	if _, err := store.RefreshAccount(t.Context(), http.DefaultClient, accounts[0]); err == nil || !strings.Contains(err.Error(), "missing") {
-		t.Fatalf("refresh after logout error = %v, want missing credential", err)
-	}
-	accounts, err = store.ListAccounts(t.Context())
-	if err != nil || len(accounts) != 0 {
-		t.Fatalf("accounts after logout = %+v err=%v", accounts, err)
-	}
-}
-
 // The current CLI wraps the JSON payload in the keychain as
 // "go-keyring-base64:" plus base64, and nests the oauth2.Token under "token"
 // next to an "auth_method" marker. Both the wrapped-nested shape and the older
@@ -262,21 +142,6 @@ func TestParseCredentialUnwrapsTheKeyringEnvelope(t *testing.T) {
 	}
 	if want := time.Date(2026, 8, 19, 13, 0, 0, 0, time.UTC); !credential.ExpiresAt.Equal(want) {
 		t.Fatalf("ExpiresAt = %s, want %s", credential.ExpiresAt, want)
-	}
-}
-
-func TestEncodeCredentialRoundTripsCurrentKeyringEnvelope(t *testing.T) {
-	want := CredentialInfo{AccessToken: "access", RefreshToken: "refresh", IDToken: "id", TokenType: "Bearer", Scope: "scope", ExpiresAt: time.Date(2026, 9, 3, 1, 2, 3, 0, time.UTC)}
-	body, err := EncodeCredential(want)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, err := ParseCredential(body, "test", time.Now())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.AccessToken != want.AccessToken || got.RefreshToken != want.RefreshToken || got.IDToken != want.IDToken || got.TokenType != want.TokenType || got.Scope != want.Scope || !got.ExpiresAt.Equal(want.ExpiresAt) {
-		t.Fatalf("round trip = %+v, want %+v", got, want)
 	}
 }
 
@@ -651,27 +516,5 @@ func TestOAuthClientFromEnvRequiresBothValues(t *testing.T) {
 	t.Setenv("SUBROUTER_ANTIGRAVITY_CLIENT_SECRET", "")
 	if _, ok := oauthClientFromEnv(); ok {
 		t.Fatal("a client id without a secret must not be used")
-	}
-}
-
-func TestCredentialDisplayLabelUsesSafeStoredIdentityClaim(t *testing.T) {
-	encode := func(claims string) string {
-		return "header." + base64.RawURLEncoding.EncodeToString([]byte(claims)) + ".signature"
-	}
-	if got := credentialDisplayLabel(CredentialInfo{IDToken: encode(`{"email":"person@example.test"}`)}); got != "person@example.test" {
-		t.Fatalf("label = %q", got)
-	}
-	for _, token := range []string{
-		"not-a-jwt",
-		encode(`{"email":"not-an-email"}`),
-		encode("{\"email\":\"unsafe@example.test\\nspoof\"}"),
-		encode("{\"email\":\"unsafe@example.test\\u202espoof\"}"),
-		encode("{\"email\":\"unsafe@example.test\\u200dspoof\"}"),
-		encode("{\"email\":\"unsafe@example.test\\u2028spoof\"}"),
-		encode("{\"email\":\"unsafe@example.test\\u2029spoof\"}"),
-	} {
-		if got := credentialDisplayLabel(CredentialInfo{IDToken: token}); got != "router agy login" {
-			t.Fatalf("unsafe token label = %q", got)
-		}
 	}
 }

@@ -526,29 +526,6 @@ func syncActiveCodexAuthIfAccountActive(account StoredCodexAccount) error {
 	return writeCodexActiveAuth(DefaultCodexAuthPath(), body)
 }
 
-func activeCodexAuthEmail() (string, bool, error) {
-	auth, ok, err := ReadActiveCodexAuth()
-	if err != nil || !ok || auth.Tokens == nil || auth.Tokens.IDToken == "" {
-		return "", false, err
-	}
-	email, err := ExtractEmailFromJWT(auth.Tokens.IDToken)
-	if err != nil || email == "" {
-		return "", false, err
-	}
-	return email, true, nil
-}
-
-func RefreshCodexAuthIfExpired(ctx context.Context, client *http.Client, auth CodexAuthFile) (CodexAuthFile, bool, error) {
-	if auth.Tokens == nil {
-		return auth, false, nil
-	}
-	if !IsJWTExpired(auth.Tokens.AccessToken, 60*time.Second) {
-		return auth, false, nil
-	}
-	refreshed, err := RefreshCodexAuth(ctx, client, auth)
-	return refreshed, err == nil, err
-}
-
 // codexRefreshRoundTripTimeout bounds a token refresh once it runs detached
 // from the caller's context.
 const codexRefreshRoundTripTimeout = 30 * time.Second

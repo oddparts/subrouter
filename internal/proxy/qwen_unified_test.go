@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"oddparts.dev/subrouter/internal/accounts"
-	"oddparts.dev/subrouter/internal/broker"
 	"oddparts.dev/subrouter/selectacct"
 	"oddparts.dev/subrouter/session"
 )
@@ -199,70 +198,6 @@ func TestQwenUnifiedDoesNotReplayClientErrorsOrPartialStreams(t *testing.T) {
 				t.Fatalf("client response changed or replayed: HTTP %d, fallback=%d, body=%s", rec.Code, fallback.Load(), rec.Body.String())
 			}
 		})
-	}
-}
-
-func TestQwenUnifiedLeaseBindsActualBackend(t *testing.T) {
-	for _, provider := range []accounts.Provider{accounts.ProviderQwenOAuth, accounts.ProviderQwenToken} {
-		t.Run(string(provider), func(t *testing.T) {
-			var calls atomic.Int32
-			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				calls.Add(1)
-				if r.URL.Path != "/v1/chat/completions" || r.Header.Get("Authorization") != "Bearer selected-key" {
-					t.Errorf("lease used wrong target %s", r.URL.Path)
-				}
-				io.WriteString(w, `{"choices":[{"message":{"content":"ok"}}]}`)
-			}))
-			defer upstream.Close()
-			mode := accounts.AuthModeAPIKey
-			id := "qwen-token:plan"
-			if provider == accounts.ProviderQwenOAuth {
-				mode = accounts.AuthModeOAuth
-				id = "qwen-subscription:member"
-			}
-			s := Server{Accounts: []accounts.Account{{ID: id, Provider: provider, AuthMode: mode, Token: "selected-key"}}, Sessions: newSessionStore(t), Scheduler: selectacct.NewScheduler(nil), sessionLeases: newSessionLeaseStore(), AdminToken: "service-admin-token", RequireSessionLease: true, QwenOAuthUpstream: mustParseURL(t, upstream.URL+"/v1"), QwenTokenUpstream: mustParseURL(t, upstream.URL+"/v1"), MaxBodyBytes: 4096}
-			handler := s.Handler()
-			lease, _ := issueSessionLease(t, handler, "qwen", "qwen3.8-max")
-			token := lease.Environment["CLOUDMUX_SUBROUTER_LEASE_TOKEN"]
-			if lease.Assignment.Provider != "qwen" || lease.Assignment.AccountID != id {
-				t.Fatalf("wrong lease assignment: %+v", lease.Assignment)
-			}
-			req := httptest.NewRequest("POST", "/qwen/chat/completions", strings.NewReader(`{"model":"qwen3.8-max","messages":[]}`))
-			req.Header.Set("Authorization", "Bearer "+token)
-			req.Header.Set("Content-Type", "application/json")
-			rec := httptest.NewRecorder()
-			handler.ServeHTTP(rec, req)
-			if rec.Code != 200 || calls.Load() != 1 {
-				t.Fatalf("bound lease HTTP=%d calls=%d body=%s", rec.Code, calls.Load(), rec.Body.String())
-			}
-		})
-	}
-}
-
-func TestQwenUnifiedBrokerLeaseSelectsAndReportsBackend(t *testing.T) {
-	oauth := accounts.Account{ID: "qwen-subscription:member", Provider: accounts.ProviderQwenOAuth, AuthMode: accounts.AuthModeOAuth, Token: "member-token"}
-	plan := accounts.Account{ID: "qwen-token:plan", Provider: accounts.ProviderQwenToken, AuthMode: accounts.AuthModeAPIKey, Token: "plan-key"}
-	server := tenantLeaseTestServer(oauth, plan)
-	server.Sessions = newSessionStore(t)
-	store := newTenantCredentialLeaseStore()
-	client := tenantLeaseTestBrokerClient(t, server, store)
-	input := broker.LeaseRequest{Provider: accounts.ProviderQwen, SessionID: "family-broker", Model: "qwen3.8-max"}
-	first, err := client.Lease(t.Context(), input)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if first.Account.Provider != oauth.Provider || first.Account.ID != oauth.ID {
-		t.Fatalf("first lease did not preserve subscription backend: %+v", first.Account)
-	}
-	if err := client.Report(t.Context(), first.ID, broker.LeaseReport{Outcome: broker.LeaseRateLimited, StatusCode: 402, CooldownScope: broker.LeaseCooldownAccount, RetryAt: time.Now().Add(time.Hour)}); err != nil {
-		t.Fatal(err)
-	}
-	second, err := client.Lease(t.Context(), input)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if second.Account.Provider != plan.Provider || second.Account.ID != plan.ID {
-		t.Fatalf("reported subscription did not yield to plan backend: %+v", second.Account)
 	}
 }
 

@@ -131,7 +131,7 @@ func TestCodexCapacityFailoverCommitsOwnSwitchOnlyOnCompletion(t *testing.T) {
 	failover := &CodexOverloadFailoverConfig{Enabled: true}
 	fastCapacityGaps(failover, time.Millisecond)
 	handler, store := codexStickyCommitServer(t, "overloaded@example.com", func(w http.ResponseWriter, _ *http.Request) {
-		codexEgressWriteOverloaded(w)
+		writeCodexOverloaded(w)
 	}, failover)
 	status, body := codexStickyCommitPost(t, handler)
 	if status != http.StatusOK || !strings.Contains(body, "partial") {
@@ -169,10 +169,10 @@ func TestCodexCapacityRetryAfterLowerLayerFailoverCommitsServingAccount(t *testi
 			var secondCalls atomic.Int32
 			second := func(w http.ResponseWriter, _ *http.Request) {
 				if secondCalls.Add(1) == 1 {
-					codexEgressWriteOverloaded(w)
+					writeCodexOverloaded(w)
 					return
 				}
-				codexEgressWriteCompleted(w, "second-token")
+				writeCodexCompleted(w, "second-token")
 			}
 			stay := &CodexOverloadFailoverConfig{}
 			fastCapacityGaps(stay, time.Millisecond)

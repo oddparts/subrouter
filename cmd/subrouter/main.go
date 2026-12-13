@@ -1,9 +1,7 @@
 package main
 
 import (
-	"bufio"
 	"context"
-	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -15,27 +13,23 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
-	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"oddparts.dev/subrouter/internal/accounts"
 	agentantigravity "oddparts.dev/subrouter/internal/agents/antigravity"
 	agentclaude "oddparts.dev/subrouter/internal/agents/claude"
 	agentgrok "oddparts.dev/subrouter/internal/agents/grok"
 	agentkimi "oddparts.dev/subrouter/internal/agents/kimi"
 	"oddparts.dev/subrouter/internal/agents/qwensubscription"
-	"oddparts.dev/subrouter/internal/broker"
 	"oddparts.dev/subrouter/internal/proxy"
-	"oddparts.dev/subrouter/internal/stackauth"
 	"oddparts.dev/subrouter/internal/storepath"
 	"oddparts.dev/subrouter/internal/tailnet"
 	"oddparts.dev/subrouter/internal/tenant"
+	"oddparts.dev/subrouter/internal/transcript"
 	"oddparts.dev/subrouter/selectacct"
 	"oddparts.dev/subrouter/session"
 )
@@ -43,13 +37,6 @@ import (
 func main() {
 	program := filepath.Base(os.Args[0])
 	configureDefaultLogger(program, os.Args[1:])
-	if handled, err := runHiddenSessionCommand(program, os.Args[1:]); handled {
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "subrouter:", err)
-			os.Exit(1)
-		}
-		return
-	}
 	if program == "cx" {
 		if err := cxAlias(os.Args[1:]); err != nil {
 			fmt.Fprintln(os.Stderr, "cx:", err)
@@ -77,7 +64,7 @@ func configureDefaultLogger(program string, args []string) {
 
 func shouldKeepProcessLogger(_ string, args []string) bool {
 	return isCodexIsolationCheckCommand(args) ||
-		(len(args) > 0 && (args[0] == "serve" || args[0] == "supervise" || args[0] == "front" || args[0] == "listener-transfer"))
+		(len(args) > 0 && args[0] == "serve")
 }
 
 func newCLIFileLogHandler(path string) slog.Handler {
@@ -140,32 +127,6 @@ func secretValue(explicit, valueName, fileName string) (string, error) {
 	return secretFromEnvironment(valueName, fileName)
 }
 
-func shadowHealthKeyFromEnvironment() ([]byte, error) {
-	const fileName = "SUBROUTER_SHADOW_HEALTH_KEY_FILE"
-	path := strings.TrimSpace(os.Getenv(fileName))
-	if path == "" {
-		return nil, nil
-	}
-	file, err := os.Open(path)
-	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", fileName, err)
-	}
-	defer file.Close()
-	body, err := io.ReadAll(io.LimitReader(file, maxSecretFileBytes+1))
-	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", fileName, err)
-	}
-	if len(body) > maxSecretFileBytes {
-		return nil, fmt.Errorf("read %s: key exceeds %d bytes", fileName, maxSecretFileBytes)
-	}
-	value := strings.TrimSpace(string(body))
-	key, err := hex.DecodeString(value)
-	if err != nil || len(key) != 32 {
-		return nil, fmt.Errorf("read %s: key must be exactly 32 bytes encoded as hexadecimal", fileName)
-	}
-	return key, nil
-}
-
 func run(args []string) error {
 	return runForProgram("subrouter", args)
 }
@@ -179,14 +140,10 @@ func runForProgram(program string, args []string) error {
 		usage(program)
 		return nil
 	}
-	if handled, err := runHiddenSessionCommand(program, args); handled {
-		return err
-	}
 	if isVersionCommand(args[0]) {
 		printVersion(versionOut, program)
 		return nil
 	}
-	maybeStartAutoUpdate(program, args)
 	switch args[0] {
 	case "update":
 		return runUpdateCommand(program, args[1:])
@@ -202,32 +159,14 @@ func runForProgram(program string, args []string) error {
 	}
 
 	switch args[0] {
-	case "naked", "direct":
-		return naked(args[1:])
 	case "serve":
 		return serve(args[1:])
-	case "supervise":
-		return supervise(args[1:])
-	case "front":
-		return runFront(args[1:])
-	case "listener-transfer":
-		return runListenerTransfer(args[1:])
 	case "probe":
 		return probe(args[1:])
 	case "accounts":
 		return listAccounts()
-	case "transcripts":
-		return runTranscriptsCommand(args[1:])
-	case "codex":
-		return codex(args[1:])
 	case "cx":
 		return cxAlias(args[1:])
-	case "install-daemon":
-		return installDaemon(args[1:])
-	case "install-systemd":
-		return installSystemd(args[1:])
-	case "install-launchd":
-		return installLaunchd(args[1:])
 	case "help", "-h", "--help":
 		usage(program)
 		return nil
@@ -299,35 +238,17 @@ var directSRCommands = map[string]struct{}{
 	"attach-project":   {},
 	"breadcrumbs":      {},
 	"claude":           {},
-	"claude-aws":       {},
-	"claude-direct":    {},
-	"cleanup":          {},
-	"cost":             {},
 	"daemon":           {},
 	"doctor":           {},
 	"key-credit":       {},
 	"key-credits":      {},
-	"g":                {},
-	"az":               {},
-	"azure":            {},
-	"oai":              {},
-	"openai":           {},
-	"gemini":           {},
-	"gui":              {},
-	"gui-switch":       {},
-	"gui-use":          {},
-	"host":             {},
-	"hosts":            {},
 	"import":           {},
 	"kimi":             {},
 	"list":             {},
 	"list-admin-keys":  {},
-	"login":            {},
 	"ls":               {},
-	"logout":           {},
 	"pick":             {},
 	"qwen":             {},
-	"recover":          {},
 	"remove":           {},
 	"remove-admin-key": {},
 	"remote":           {},
@@ -337,18 +258,13 @@ var directSRCommands = map[string]struct{}{
 	"server":           {},
 	"servers":          {},
 	"sessions":         {},
-	"setup":            {},
-	"spend":            {},
 	"status":           {},
 	"storage":          {},
-	"switch":           {},
 	"tenant":           {},
 	"tenants":          {},
-	"team":             {},
 	"trace":            {},
 	"whoami":           {},
 	"usage":            {},
-	"use":              {},
 	"why":              {},
 }
 
@@ -383,22 +299,9 @@ func serve(args []string) error {
 	qwenOAuthUpstreamRaw := flags.String("qwen-oauth-upstream", qwensubscription.DefaultUpstream, "Qwen.ai Plus/Pro upstream base URL")
 	qwenUpstreamRaw := flags.String("qwen-upstream", proxy.ProviderDefaultUpstream(accounts.ProviderQwen), "Alibaba Model Studio Coding Plan upstream base URL (Beijing: https://coding.dashscope.aliyuncs.com/v1)")
 	antigravityUpstreamRaw := flags.String("antigravity-upstream", "https://daily-cloudcode-pa.googleapis.com", "Antigravity subscription upstream base URL")
-	antigravityLocalCredential := flags.Bool("antigravity-local-credential", true, "serve managed Antigravity profiles, falling back to the invoking user's CLI credential until the first import")
 	sessionPath := flags.String("sessions", session.DefaultStorePath(), "session assignment store")
-	releaseStatePath := flags.String("release-state", os.Getenv("SUBROUTER_RELEASE_STATE"), "release-state.json written by the macOS deploy scripts; when set, /_subrouter/health reports it as \"release\" (env SUBROUTER_RELEASE_STATE)")
+	releaseStatePath := flags.String("release-state", os.Getenv("SUBROUTER_RELEASE_STATE"), "release state JSON file; when set, /_subrouter/health reports it as \"release\" (env SUBROUTER_RELEASE_STATE)")
 	transcriptDir := flags.String("transcripts", "", "directory for raw Subrouter transcript JSONL files")
-	transcriptGCSURI := flags.String("transcript-gcs-uri", "", "optional gs:// bucket/prefix for background transcript sync")
-	transcriptGCSSyncInterval := flags.Duration("transcript-gcs-sync-interval", 5*time.Minute, "interval for background transcript GCS sync; 0 disables")
-	transcriptGCSSyncTimeout := flags.Duration("transcript-gcs-sync-timeout", 30*time.Minute, "timeout for each transcript GCS sync command")
-	transcriptLocalRetention := flags.Duration("transcript-local-retention", 0, "delete local transcript files older than this after successful GCS sync; 0 disables")
-	transcriptMaxLocalBytesRaw := flags.String("transcript-max-local-bytes", "0", "max bytes to keep in the local transcript spool after successful GCS sync; supports KiB/MiB/GiB suffixes; 0 disables")
-	transcriptAzureRate := flags.String("transcript-azure-max-bytes-per-second", "2MiB", "cap on Azure transcript upload throughput; supports KiB/MiB/GiB suffixes; 0 disables the cap")
-	transcriptStoreURL := flags.String("transcript-azure-container-url", "", "stream transcripts straight to this Azure blob container (https://<account>.blob.core.windows.net/<container>), with no local files; credential from SUBROUTER_TRANSCRIPT_AZURE_SAS_FILE (create+write SAS) or SUBROUTER_TRANSCRIPT_AZURE_KEY_FILE; defaults to SUBROUTER_TRANSCRIPT_AZURE_CONTAINER_URL")
-	transcriptHost := flags.String("transcript-host", "", "host name recorded in transcript blob names and index rows; default the machine host name")
-	transcriptSegmentAge := flags.Duration("transcript-segment-max-age", time.Hour, "commit a session's transcript segment at this age")
-	transcriptSegmentIdle := flags.Duration("transcript-segment-idle", 15*time.Minute, "commit a session's transcript segment after this long without events")
-	transcriptIndexFlush := flags.Duration("transcript-index-flush", 10*time.Minute, "write transcript index rows this often")
-	transcriptAzureURL := flags.String("transcript-azure-url", "", "optional Azure blob container URL (https://<account>.blob.core.windows.net/<container>[/<prefix>]) for background transcript sync; defaults to SUBROUTER_TRANSCRIPT_AZURE_URL")
 	srSwitchInterval := defaultSRSwitchInterval
 	flags.DurationVar(&srSwitchInterval, "sr-switch-interval", defaultSRSwitchInterval, "interval for refreshing OAuth usage scores used by routing; non-positive disables scheduled refresh")
 	flags.Float64Var(&selectacct.MinNewSessionHeadroom, "min-new-session-headroom", selectacct.MinNewSessionHeadroom, "headroom fraction (0-1) an account needs to take a new session; lower spreads new sessions over more accounts")
@@ -413,28 +316,19 @@ func serve(args []string) error {
 	tailscaleAuthUsers := flags.String("tailscale-auth-users", "", "comma-separated tailnet logins allowed by --tailscale-auth; empty allows every tailnet peer")
 	tailscaleAuthTags := flags.String("tailscale-auth-tags", "", "comma-separated tailnet tags allowed by --tailscale-auth; empty allows every tailnet peer")
 	tailscaleCLI := flags.String("tailscale-cli", "", "path to the tailscale CLI used for peer identity")
-	requireSessionLeases := flags.Bool("require-session-leases", false, "reject proxy requests without a valid session lease; defaults to SUBROUTER_REQUIRE_SESSION_LEASES")
+	retiredLeaseRequirement := flags.Bool("require-session-leases", false, "retired; configure a pool key")
 	maxBodyBytes := flags.Int64("max-body-bytes", 1<<20, "max JSON request body bytes to inspect for session IDs")
 	fetchUsage := flags.Bool("fetch-usage", true, "fetch Codex usage on startup for account selection")
 	multiTenant := flags.Bool("multi-tenant", false, "reject unknown srt_ tenant keys even before the first tenant exists; tenant routing itself activates automatically once tenants exist")
-	publicURL := flags.String("public-url", "", "public Subrouter origin used in hosted tenant responses; defaults to SUBROUTER_PUBLIC_URL")
-	stackAPIURL := flags.String("stack-api-url", "", "Stack Auth API base URL; defaults to SUBROUTER_STACK_API_URL")
-	stackProjectID := flags.String("stack-project-id", "", "Stack Auth project ID enabling hosted login; defaults to SUBROUTER_STACK_PROJECT_ID")
-	stackPublishableClientKey := flags.String("stack-publishable-client-key", "", "Stack Auth publishable client key; defaults to SUBROUTER_STACK_PUBLISHABLE_CLIENT_KEY")
-	stackTenantKeySecret := flags.String("stack-tenant-key-secret", "", "local-development override for stable Stack-team tenant keys; deployments use SUBROUTER_STACK_TENANT_KEY_SECRET")
-	stackTenantDeleteToken := flags.String("stack-tenant-delete-token", "", "trusted cmux.com token required for hosted tenant exchange and deletion; deployments use SUBROUTER_STACK_TENANT_DELETE_TOKEN")
-	stackLegacyKeyGrace := flags.Duration("stack-legacy-key-grace", 30*24*time.Hour, "one-time grace for pre-broker Stack tenant keys; capped at 90 days")
-	bedrockEnable := flags.Bool("bedrock", false, "enable the /bedrock/* AWS SigV4 signing gateway for Claude Code Bedrock mode")
-	bedrockRegion := flags.String("bedrock-region", "us-east-1", "comma-separated AWS regions for the Bedrock signing gateway")
-	bedrockGatewayToken := flags.String("bedrock-gateway-token", "", "optional bearer token clients must present to the Bedrock gateway; defaults to SUBROUTER_BEDROCK_GATEWAY_TOKEN")
-	bedrockProfiles := flags.String("bedrock-profiles", "", "comma-separated AWS profiles for the Bedrock gateway; defaults to SUBROUTER_BEDROCK_PROFILES or discovered awN profiles")
-	bedrockAutoBump := flags.Bool("bedrock-autobump", false, "request a Service Quotas increase (2x, deduped) when Bedrock throttles Fable/Opus")
-	fableBedrockPrimary := flags.Bool("fable-bedrock-primary", false, "route Claude Fable to Bedrock first (before the subscription pool); defaults to SUBROUTER_FABLE_BEDROCK_PRIMARY")
-	cloudConfigPath := flags.String("cloud-config", "", "cmux.com team credential config; defaults to ~/.config/subrouter/cloud.json")
-	cloudBaseURL := flags.String("cloud-base-url", "", "override the cmux.com API origin loaded from the cloud config")
-	cloudCredentialSource := flags.String("cloud-credential-source", "", "override the credential source loaded from the cloud config: team, local, or legacy")
+	publicURL := flags.String("public-url", "", "public origin accepted in admin requests; defaults to SUBROUTER_PUBLIC_URL")
+	stackProjectID := flags.String("stack-project-id", "", "existing project ID for rejecting expired legacy tenant keys")
+	stackTenantKeySecret := flags.String("stack-tenant-key-secret", "", "existing key secret for rejecting expired legacy tenant keys")
+	cloudConfigPath := flags.String("cloud-config", "", "existing local daemon config path")
 	if err := flags.Parse(args); err != nil {
 		return err
+	}
+	if *retiredLeaseRequirement || envTrue("SUBROUTER_REQUIRE_SESSION_LEASES") {
+		return errors.New("session leases have been retired; configure pool keys before starting Subrouter")
 	}
 	admissionLimits, err := proxy.ParseAdmissionLimits(admissionLimitRaw)
 	if err != nil {
@@ -447,20 +341,6 @@ func serve(args []string) error {
 	if err != nil {
 		return err
 	}
-	if strings.TrimSpace(*transcriptGCSURI) != "" && strings.TrimSpace(*transcriptDir) == "" {
-		return errors.New("--transcripts is required when --transcript-gcs-uri is set")
-	}
-	transcriptAzureDestination := strings.TrimSpace(*transcriptAzureURL)
-	if transcriptAzureDestination == "" {
-		transcriptAzureDestination = strings.TrimSpace(os.Getenv("SUBROUTER_TRANSCRIPT_AZURE_URL"))
-	}
-	if transcriptAzureDestination != "" && strings.TrimSpace(*transcriptDir) == "" {
-		return errors.New("--transcripts is required when the Azure transcript destination is set")
-	}
-	transcriptMaxLocalBytes, err := parseByteSize(*transcriptMaxLocalBytesRaw)
-	if err != nil {
-		return fmt.Errorf("transcript-max-local-bytes: %w", err)
-	}
 	*adminToken, err = secretValue(*adminToken, "SUBROUTER_ADMIN_TOKEN", "SUBROUTER_ADMIN_TOKEN_FILE")
 	if err != nil {
 		return err
@@ -469,60 +349,26 @@ func serve(args []string) error {
 	if err != nil {
 		return err
 	}
-	shadowHealthKey, err := shadowHealthKeyFromEnvironment()
-	if err != nil {
-		return err
-	}
 	if *publicURL == "" {
 		*publicURL = strings.TrimSpace(os.Getenv("SUBROUTER_PUBLIC_URL"))
 	}
-	if *stackAPIURL == "" {
-		*stackAPIURL = strings.TrimSpace(os.Getenv("SUBROUTER_STACK_API_URL"))
-	}
-	if *stackAPIURL == "" {
-		*stackAPIURL = stackauth.DefaultAPIURL
-	}
+	*stackProjectID = strings.TrimSpace(*stackProjectID)
 	if *stackProjectID == "" {
 		*stackProjectID = strings.TrimSpace(os.Getenv("SUBROUTER_STACK_PROJECT_ID"))
 	}
-	if *stackPublishableClientKey == "" {
-		*stackPublishableClientKey = strings.TrimSpace(os.Getenv("SUBROUTER_STACK_PUBLISHABLE_CLIENT_KEY"))
-	}
-	*stackTenantKeySecret, err = secretValue(
-		*stackTenantKeySecret,
-		"SUBROUTER_STACK_TENANT_KEY_SECRET",
-		"SUBROUTER_STACK_TENANT_KEY_SECRET_FILE",
-	)
+	*stackTenantKeySecret, err = secretValue(*stackTenantKeySecret, "SUBROUTER_STACK_TENANT_KEY_SECRET", "SUBROUTER_STACK_TENANT_KEY_SECRET_FILE")
 	if err != nil {
 		return err
 	}
-	*stackTenantDeleteToken, err = secretValue(
-		*stackTenantDeleteToken,
-		"SUBROUTER_STACK_TENANT_DELETE_TOKEN",
-		"SUBROUTER_STACK_TENANT_DELETE_TOKEN_FILE",
-	)
+	tenantRegistry := tenant.NewRegistry(storepath.StateDir())
+	stackCutoff, err := tenantRegistry.LegacyCredentialCutoff()
 	if err != nil {
-		return err
+		return fmt.Errorf("read legacy Stack tenant cutoff: %w", err)
 	}
-	stackLoginValues := []string{
-		*stackProjectID,
-		*stackPublishableClientKey,
-		*stackTenantKeySecret,
-	}
-	stackLoginConfigured := 0
-	for _, value := range stackLoginValues {
-		if value != "" {
-			stackLoginConfigured++
+	if !stackCutoff.IsZero() || *stackProjectID != "" || *stackTenantKeySecret != "" {
+		if *stackProjectID == "" || len(*stackTenantKeySecret) < 32 {
+			return errors.New("legacy Stack tenant cutoff requires the existing project ID and tenant key secret")
 		}
-	}
-	if stackLoginConfigured != 0 && stackLoginConfigured != len(stackLoginValues) {
-		return errors.New("hosted Stack login requires all of --stack-project-id, --stack-publishable-client-key, and --stack-tenant-key-secret (or their SUBROUTER_STACK_* environment or secret-file equivalents)")
-	}
-	if *stackTenantKeySecret != "" && len(*stackTenantKeySecret) < 32 {
-		return errors.New("--stack-tenant-key-secret or SUBROUTER_STACK_TENANT_KEY_SECRET must be at least 32 bytes")
-	}
-	if *stackTenantDeleteToken != "" && len(*stackTenantDeleteToken) < 32 {
-		return errors.New("--stack-tenant-delete-token or SUBROUTER_STACK_TENANT_DELETE_TOKEN must be at least 32 bytes")
 	}
 	*publicURL, err = normalizePublicSubrouterURL(*publicURL)
 	if err != nil {
@@ -617,73 +463,24 @@ func serve(args []string) error {
 		return err
 	}
 
-	cloudConfig, err := broker.LoadConfig(*cloudConfigPath)
+	config, err := loadRoutingConfigAt(*cloudConfigPath)
 	if err != nil {
-		return fmt.Errorf("load cmux.com config: %w", err)
+		return err
 	}
-	if strings.TrimSpace(*cloudBaseURL) != "" {
-		cloudConfig.BaseURL = *cloudBaseURL
-	}
-	if strings.TrimSpace(*cloudCredentialSource) != "" {
-		cloudConfig.CredentialSource = broker.CredentialSource(*cloudCredentialSource)
-	}
-	cloudConfig = cloudConfig.Normalized()
-	if err := cloudConfig.Validate(); err != nil {
-		return fmt.Errorf("configure cmux.com client: %w", err)
-	}
-	if cloudConfig.EffectiveCredentialSource() == broker.CredentialSourceTeam &&
-		cloudConfig.LoggedIn() &&
-		cloudConfig.TeamID == "" {
-		return errors.New("cmux.com login has no selected team; run 'sr team use <team>'")
-	}
-	if cloudConfig.EffectiveCredentialSource() == broker.CredentialSourceTeam &&
-		!cloudConfig.TeamModeReady() {
-		return errors.New("team credential storage requires login and a hosted tenant; run 'sr login'")
-	}
-	if cloudConfig.TeamModeReady() &&
-		strings.TrimSpace(cloudConfig.LocalProxyToken) == "" {
-		return errors.New("team credential storage has no local proxy secret; run 'sr setup' to repair it")
-	}
-	localProxyToken := cloudServerProxyToken(cloudConfig)
+	localProxyToken := routingServerProxyToken(config)
 	configuredProxyToken, err := secretFromEnvironment("SUBROUTER_PROXY_TOKEN", "SUBROUTER_PROXY_TOKEN_FILE")
 	if err != nil {
 		return err
 	}
 	if configuredProxyToken != "" {
 		if localProxyToken != "" && localProxyToken != configuredProxyToken {
-			return errors.New("configured proxy secret does not match the cloud config proxy secret")
+			return errors.New("configured proxy secret does not match the local daemon proxy secret")
 		}
 		localProxyToken = configuredProxyToken
 	}
 	fableAPIKey := strings.TrimSpace(
 		os.Getenv("SUBROUTER_CLAUDE_FABLE_API_KEY"),
 	)
-	fableBedrockEnabled := *fableBedrockPrimary ||
-		envTrue("SUBROUTER_FABLE_BEDROCK_PRIMARY")
-	azureCodexConfig, err := azureCodexConfigFromEnvironment()
-	if err != nil {
-		return err
-	}
-	if cloudConfig.TeamModeReady() &&
-		(*bedrockEnable || fableAPIKey != "" || fableBedrockEnabled || azureCodexConfig != nil) {
-		return errors.New(
-			"team credential storage cannot use local Bedrock, personal Fable, or Azure Codex credential fallback; remove those options or run 'sr storage local'",
-		)
-	}
-	if azureCodexDisabled() {
-		// Say it once at startup. A route that is off by configuration looks
-		// identical to one that was never set up, and the difference matters
-		// when the pool runs out of quota and nothing catches the traffic.
-		slog.Info("azure codex fallback disabled by SUBROUTER_AZURE_CODEX_DISABLED",
-			"reenable", "unset SUBROUTER_AZURE_CODEX_DISABLED and restart")
-	}
-	codexEgressConfig, err := codexEgressConfigFromEnvironment(*sessionPath)
-	if err != nil {
-		return err
-	}
-	if codexEgressConfig != nil {
-		slog.Info("codex regional egress enabled", "proxy_count", len(codexEgressConfig.Proxies))
-	}
 	codexOverloadConfig, err := codexOverloadFailoverConfigFromEnvironment()
 	if err != nil {
 		return err
@@ -701,15 +498,6 @@ func serve(args []string) error {
 	claudeOverloadRetry, err := claudeOverloadRetryConfigFromEnvironment()
 	if err != nil {
 		return err
-	}
-	if azureCodexConfig != nil {
-		azureCodexConfig.CostLogPath = filepath.Join(filepath.Dir(*sessionPath), "azure-codex-cost.jsonl")
-		azureCodexConfig.PinStorePath = filepath.Join(filepath.Dir(*sessionPath), "azure-codex-pins.json")
-		slog.Info("azure codex fallback enabled", "endpoints", azureCodexEndpointNames(azureCodexConfig))
-	}
-	var credentialBroker proxy.CredentialBroker
-	if cloudConfig.TeamModeReady() {
-		credentialBroker = broker.NewClient(cloudConfig)
 	}
 	outboundTransport := proxy.NewOutboundTransport()
 
@@ -732,37 +520,34 @@ func serve(args []string) error {
 	// stores, so serve fails closed until each legacy account is re-added.
 	codexStore.RequireIsolatedOAuth = true
 	claudeStore := agentclaude.DefaultStoreForReadOnlyInspection()
-	oauthSources := []proxy.OAuthAccountSource{agentkimi.ServingStore(), agentgrok.DefaultStore(), qwensubscription.Store{}}
-	if *antigravityLocalCredential {
-		oauthSources = append(oauthSources, agentantigravity.ServingStore())
+	oauthSources := []proxy.OAuthAccountSource{
+		agentkimi.ServingStore(), agentgrok.DefaultStore(), qwensubscription.Store{}, agentantigravity.ServingStore(),
 	}
 	var accountRef *proxy.AccountRef
 	var accountGeneration uint64
 	var credentialRevision uint64
 	var initialAccounts []accounts.Account
 	var codexAccounts, claudeAccounts []accounts.Account
-	if credentialBroker == nil {
-		// Host claims are opt-in through SUBROUTER_HOST_ID. Stamping every
-		// account up front makes a state copy taken from this host refuse to
-		// refresh on another one instead of burning the chain (#129).
-		if claimed, err := codexStore.ClaimUnclaimedOAuth(); err != nil {
-			slog.Warn("codex host claim stamping failed", "host", accounts.LocalHostID(), "error", err)
-		} else if claimed > 0 {
-			slog.Info("codex host claims stamped", "host", accounts.LocalHostID(), "accounts", claimed)
-		}
-		accountRef, err = proxy.OpenAccountRefWithSources(context.Background(), codexStore, claudeStore, &http.Client{
-			Timeout:   15 * time.Second,
-			Transport: outboundTransport,
-		}, oauthSources)
-		if err != nil {
-			return err
-		}
-		var generation, revision uint64
-		initialAccounts, generation, revision = accountRef.CredentialSnapshot()
-		accountGeneration = generation
-		credentialRevision = revision
-		codexAccounts, claudeAccounts = schedulerAccountsByProvider(initialAccounts)
+	// Host claims are opt-in through SUBROUTER_HOST_ID. Stamping every
+	// account up front makes a state copy taken from this host refuse to
+	// refresh on another one instead of burning the chain (#129).
+	if claimed, err := codexStore.ClaimUnclaimedOAuth(); err != nil {
+		slog.Warn("codex host claim stamping failed", "host", accounts.LocalHostID(), "error", err)
+	} else if claimed > 0 {
+		slog.Info("codex host claims stamped", "host", accounts.LocalHostID(), "accounts", claimed)
 	}
+	accountRef, err = proxy.OpenAccountRefWithSources(context.Background(), codexStore, claudeStore, &http.Client{
+		Timeout:   15 * time.Second,
+		Transport: outboundTransport,
+	}, oauthSources)
+	if err != nil {
+		return err
+	}
+	var generation, revision uint64
+	initialAccounts, generation, revision = accountRef.CredentialSnapshot()
+	accountGeneration = generation
+	credentialRevision = revision
+	codexAccounts, claudeAccounts = schedulerAccountsByProvider(initialAccounts)
 	// Start with optimistic fallback scores so the proxy begins accepting
 	// connections immediately. Blocking startup on a synchronous usage fetch
 	// (an OAuth refresh per account) stalls socket-activated connections during
@@ -780,7 +565,7 @@ func serve(args []string) error {
 	}
 	activeGenerationCtx, stopActiveGenerationTasks := context.WithCancel(context.Background())
 	defer stopActiveGenerationTasks()
-	autoSwitchScoresEnabled := srSwitchInterval > 0 && *fetchUsage && credentialBroker == nil
+	autoSwitchScoresEnabled := srSwitchInterval > 0 && *fetchUsage
 	startupScores := &startupScoreReadiness{
 		required: autoSwitchScoresEnabled && requiresStartupScoreReadiness(initialAccounts),
 	}
@@ -790,9 +575,9 @@ func serve(args []string) error {
 	}
 	// With auto-switch enabled its immediate, leased sweep is the startup fetch.
 	// Running this standalone fetch too would duplicate every usage request and,
-	// during a supervisor overlap, bypass the cross-worker lease entirely. Keep
+	// during a container rollout, bypass the cross-worker lease entirely. Keep
 	// the standalone path for interval=0, where auto-switch is intentionally off.
-	if shouldStartStandaloneUsageFetch(*fetchUsage, credentialBroker != nil, srSwitchInterval) {
+	if shouldStartStandaloneUsageFetch(*fetchUsage, srSwitchInterval) {
 		scoreRevision := schedulerRef.ScoreRevision()
 		go func() {
 			fetchedScores, successful := fetchCodexScoresWithAccountRef(context.Background(), accountRef, codexAccounts)
@@ -809,37 +594,6 @@ func serve(args []string) error {
 			}
 		}()
 	}
-	var bedrockConfig *proxy.BedrockConfig
-	if *bedrockEnable {
-		token := strings.TrimSpace(*bedrockGatewayToken)
-		if token == "" {
-			token = strings.TrimSpace(os.Getenv("SUBROUTER_BEDROCK_GATEWAY_TOKEN"))
-		}
-		regions := parseBedrockRegions(*bedrockRegion)
-		if len(regions) == 0 {
-			return errors.New("bedrock: no AWS regions configured")
-		}
-		profileNames := bedrockAWSProfileNames(*bedrockProfiles)
-		awsCfg, sources, err := loadBedrockAWSSources(context.Background(), regions[0], profileNames, *bedrockAutoBump)
-		if err != nil {
-			return fmt.Errorf("bedrock: load AWS config: %w", err)
-		}
-		if len(sources) == 0 {
-			return errors.New("bedrock: no AWS credentials available")
-		}
-		bedrockConfig = &proxy.BedrockConfig{
-			Regions:      regions,
-			Sources:      sources,
-			GatewayToken: token,
-			Transport:    outboundTransport,
-			CostLogPath:  filepath.Join(filepath.Dir(*sessionPath), "bedrock-cost.jsonl"),
-		}
-		if *bedrockAutoBump {
-			bedrockConfig.Bumper = proxy.NewBedrockQuotaBumper(awsCfg, slog.Default())
-		}
-		slog.Info("bedrock gateway enabled", "regions", strings.Join(regions, ","), "auth", token != "", "autobump", *bedrockAutoBump, "profiles", strings.Join(bedrockSourceNames(sources), ","))
-	}
-
 	// Tailnet authentication is for self-hosted servers whose port is already
 	// restricted to a tailnet by ACL. It is deliberately incompatible with
 	// multi-tenant mode: a shared cloud deployment authenticates tenants, not
@@ -887,27 +641,6 @@ func serve(args []string) error {
 	errorEvents := proxy.NewErrorEventLog(filepath.Join(filepath.Dir(*sessionPath), "error-events.jsonl"), slog.Default())
 	go errorEvents.Run(tokenUsageCtx)
 
-	transcriptAzureKey, err := secretFromEnvironment("SUBROUTER_TRANSCRIPT_AZURE_KEY", "SUBROUTER_TRANSCRIPT_AZURE_KEY_FILE")
-	if err != nil {
-		return fmt.Errorf("transcript azure key: %w", err)
-	}
-	transcriptAzureMaxBytesPerSecond, err := parseByteSize(*transcriptAzureRate)
-	if err != nil {
-		return fmt.Errorf("transcript-azure-max-bytes-per-second: %w", err)
-	}
-	if transcriptAzureMaxBytesPerSecond == 0 {
-		// The syncer reads zero as "use the default", so an explicit 0 from the
-		// operator has to say "no cap" in the syncer's own terms.
-		transcriptAzureMaxBytesPerSecond = -1
-	}
-	transcriptRecorder, transcriptSegmentMode, err := newServeTranscriptRecorder(serveTranscriptOptions{
-		dir: *transcriptDir, storeURL: *transcriptStoreURL, host: *transcriptHost,
-		maxSegmentAge: *transcriptSegmentAge, idleSeal: *transcriptSegmentIdle, indexFlush: *transcriptIndexFlush,
-		whois: tokenUsageWhoIs,
-	})
-	if err != nil {
-		return err
-	}
 	server := proxy.Server{
 		AdmissionLimits:          admissionLimits,
 		StreamDrops:              &proxy.StreamDropStats{},
@@ -936,7 +669,6 @@ func serve(args []string) error {
 		LegacyStoreAttestation:   strings.TrimSpace(*localDataSocket) == "" && !envTrue("SUBROUTER_PRIVATE_DATA_ROUTER"),
 		Accounts:                 nil,
 		AccountRef:               accountRef,
-		CredentialBroker:         credentialBroker,
 		Sessions:                 store,
 		SchedulerRef:             schedulerRef,
 		UsageScoreTTL:            usageScoreTTLForServe(*fetchUsage, *usageScoreTTL),
@@ -946,43 +678,22 @@ func serve(args []string) error {
 		Lifecycle:                proxy.NewLifecycle(),
 		AdminToken:               *adminToken,
 		PublicURL:                *publicURL,
-		ShadowHealthKey:          shadowHealthKey,
 		AccountImportToken:       *accountImportToken,
 		TailnetAuth:              tailnetAuthorizer,
-		RequireSessionLease:      *requireSessionLeases || envTrue("SUBROUTER_REQUIRE_SESSION_LEASES"),
 		ForwardSessionHeaders:    envTrue("SUBROUTER_FORWARD_SESSION_HEADERS"),
 		LocalProxyToken:          localProxyToken,
 		MaxBodyBytes:             *maxBodyBytes,
-		Bedrock:                  bedrockConfig,
 		ClaudeFableAPIKey:        fableAPIKey,
-		// SUBROUTER_FABLE_CACHE_1H_OFF=1 disables the ephemeral->1h
-		// cache_control TTL upgrade on the Bedrock path.
-		ClaudeFableCacheTTLUpgradeOff: envTrue("SUBROUTER_FABLE_CACHE_1H_OFF"),
-		AzureCodex:                    azureCodexConfig,
-		CodexEgress:                   codexEgressConfig,
-		CodexCapacityEventsPath:       filepath.Join(filepath.Dir(*sessionPath), "codex-capacity-events.jsonl"),
-		CodexFaultInjection:           envTrue("SUBROUTER_CODEX_FAULT_INJECTION"),
-		CodexOverloadFailover:         codexOverloadConfig,
-		ClaudeOverloadReroute:         claudeOverloadReroute,
-		ClaudeOverloadRetry:           claudeOverloadRetry,
-		FableBedrockPrimary:           fableBedrockEnabled,
-		Transcripts:                   transcriptRecorder,
+		CodexCapacityEventsPath:  filepath.Join(filepath.Dir(*sessionPath), "codex-capacity-events.jsonl"),
+		CodexOverloadFailover:    codexOverloadConfig,
+		ClaudeOverloadReroute:    claudeOverloadReroute,
+		ClaudeOverloadRetry:      claudeOverloadRetry,
+		Transcripts:              transcript.NewRecorder(*transcriptDir),
 
 		ClaudeCodeClassifyWithSessionModel: envTrue("SUBROUTER_CLAUDE_CODE_CLASSIFY_WITH_SESSION_MODEL"),
 	}
 	if err := server.ValidateCredentialUpstreams(); err != nil {
 		return err
-	}
-	if !transcriptSegmentMode {
-		if err := startLegacyTranscriptSync(legacyTranscriptSyncOptions{
-			dir: *transcriptDir, gcsURI: *transcriptGCSURI, interval: *transcriptGCSSyncInterval, timeout: *transcriptGCSSyncTimeout,
-			retention: *transcriptLocalRetention, maxLocalBytes: transcriptMaxLocalBytes, azureDestination: transcriptAzureDestination,
-			azureKey: transcriptAzureKey, azureRate: transcriptAzureMaxBytesPerSecond,
-		}); err != nil {
-			return err
-		}
-	} else if strings.TrimSpace(*transcriptGCSURI) != "" {
-		slog.Warn("--transcript-gcs-uri only applies to --transcript-format jsonl; segments upload to Azure")
 	}
 	if autoSwitchScoresEnabled {
 		fetchScores := func(ctx context.Context, candidates []accounts.Account) ([]selectacct.Score, int) {
@@ -1029,7 +740,7 @@ func serve(args []string) error {
 			DelayFirstSweep:      true,
 			ScoreSnapshots:       sharedScoreStore,
 		})
-	} else if srSwitchInterval > 0 && credentialBroker == nil {
+	} else if srSwitchInterval > 0 {
 		slog.Info("sr auto-switch disabled because usage fetching is disabled", "interval", srSwitchInterval.String())
 	}
 
@@ -1050,8 +761,6 @@ func serve(args []string) error {
 	// when this worker retires or shuts down (activeGenerationCtx) or drains.
 	go server.RunUsageScoreRefresher(activeGenerationCtx)
 
-	tenantRegistry := tenant.NewRegistry(storepath.StateDir())
-
 	// Find reset credits worth spending now (see proxy.planResetCreditSpends)
 	// and, per --reset-credit-autospend, log them (warn, the default) or
 	// redeem them (spend). Off with --fetch-usage=false, since it reads live
@@ -1066,61 +775,27 @@ func serve(args []string) error {
 		go server.RunResetCreditSpender(activeGenerationCtx, resetCreditAutospend, *resetCreditInterval, tenantRoutingActive)
 	}
 	multiTenantHandler := &proxy.MultiTenant{
-		Base:          server,
-		Registry:      tenantRegistry,
-		TranscriptDir: *transcriptDir,
-		Enabled:       *multiTenant,
-		PublicURL:     *publicURL,
-	}
-	if *stackProjectID != "" {
-		stackHTTPClient := &http.Client{Timeout: 15 * time.Second}
-		multiTenantHandler.StackVerifier = &stackauth.Verifier{
-			APIURL: *stackAPIURL, ProjectID: *stackProjectID,
-			HTTPClient: stackHTTPClient,
-		}
-		multiTenantHandler.StackTeams = &stackauth.Client{
-			APIURL: *stackAPIURL, ProjectID: *stackProjectID,
-			PublishableClientKey: *stackPublishableClientKey,
-			HTTPClient:           stackHTTPClient,
-		}
-		multiTenantHandler.StackProjectID = *stackProjectID
-		multiTenantHandler.StackTenantKeySecret = []byte(*stackTenantKeySecret)
-		multiTenantHandler.StackTenantDeleteToken = []byte(*stackTenantDeleteToken)
-		cutoff, err := tenantRegistry.EnsureLegacyCredentialCutoff(
-			time.Now(),
-			*stackLegacyKeyGrace,
-		)
-		if err != nil {
-			return fmt.Errorf("initialize legacy Stack credential cutoff: %w", err)
-		}
-		multiTenantHandler.StackLegacyKeyCutoff = cutoff
-		slog.Info(
-			"legacy Stack tenant credentials have a fixed migration cutoff",
-			"cutoff", cutoff.Format(time.RFC3339),
-		)
+		Base:                 server,
+		Registry:             tenantRegistry,
+		TranscriptDir:        *transcriptDir,
+		Enabled:              *multiTenant,
+		StackProjectID:       *stackProjectID,
+		StackTenantKeySecret: []byte(*stackTenantKeySecret),
+		StackLegacyKeyCutoff: stackCutoff,
 	}
 	httpServer := &http.Server{
 		Addr:              *addr,
 		Handler:           multiTenantHandler.Handler(server.Handler()),
 		ConnContext:       proxy.LocalDataConnContext,
 		ReadHeaderTimeout: 10 * time.Second,
-		// Bound how long an idle client connection can pin this worker. The
-		// supervisor's drain waits for a retired generation's connections to
-		// close and never times out, so without this a client that simply holds
-		// a keep-alive connection keeps an obsolete worker alive forever: one
-		// from 4.5 hours and two upgrades earlier was still serving 64
-		// connections on a pool sizing that had since been fixed, so deployed
-		// fixes never reached it. Closing a connection that has been idle this
-		// long costs a client nothing (it reconnects on its next request, onto
-		// the current generation) and never interrupts work in flight, since
-		// IdleTimeout only applies between requests.
+		// Limit idle connections without interrupting accepted requests.
 		IdleTimeout: workerIdleTimeout,
 	}
 
 	if upstream != nil {
-		slog.Info("subrouter listening", "addr", *addr, "upstream", upstream.String(), "codex_accounts", len(codexAccounts), "claude_accounts", len(claudeAccounts), "cloud_team", cloudConfig.TeamID, "transcripts", *transcriptDir, "transcript_gcs_uri", *transcriptGCSURI)
+		slog.Info("subrouter listening", "addr", *addr, "upstream", upstream.String(), "codex_accounts", len(codexAccounts), "claude_accounts", len(claudeAccounts), "transcripts", *transcriptDir)
 	} else {
-		slog.Info("subrouter listening", "addr", *addr, "codex_upstream", codexUpstream.String(), "api_upstream", apiUpstream.String(), "claude_upstream", claudeUpstream.String(), "codex_accounts", len(codexAccounts), "claude_accounts", len(claudeAccounts), "cloud_team", cloudConfig.TeamID, "transcripts", *transcriptDir, "transcript_gcs_uri", *transcriptGCSURI)
+		slog.Info("subrouter listening", "addr", *addr, "codex_upstream", codexUpstream.String(), "api_upstream", apiUpstream.String(), "claude_upstream", claudeUpstream.String(), "codex_accounts", len(codexAccounts), "claude_accounts", len(claudeAccounts), "transcripts", *transcriptDir)
 	}
 	serveErr := listenAndServeWithSignalsAndLocalSocket(httpServer, *localDataSocket, server.Lifecycle, *shutdownTimeout, slog.Default(), stopActiveGenerationTasks)
 	if err := tokenUsage.Flush(); err != nil {
@@ -1186,206 +861,7 @@ func normalizePublicSubrouterURL(raw string) (string, error) {
 	return strings.TrimSuffix(normalized, "/"), nil
 }
 
-func loadProxyAccounts(
-	ctx context.Context,
-	teamMode bool,
-	codexStore accounts.CodexStore,
-	claudeStore agentclaude.Store,
-) ([]accounts.Account, []accounts.Account, error) {
-	if teamMode {
-		// Team mode never reads local provider credentials. Besides enforcing
-		// central refresh custody, this keeps a corrupt legacy file from taking
-		// down an otherwise healthy team daemon.
-		return nil, nil, nil
-	}
-	codexAccounts, err := codexStore.List()
-	if err != nil {
-		return nil, nil, err
-	}
-	claudeAccounts, err := claudeStore.ListAccounts(ctx)
-	if err != nil {
-		slog.Warn("Claude accounts skipped", "error", err)
-		claudeAccounts = nil
-	}
-	return codexAccounts, claudeAccounts, nil
-}
-
-func loadBedrockAWSSources(ctx context.Context, region string, profiles []string, autobump bool) (aws.Config, []proxy.BedrockCredentialSource, error) {
-	if len(profiles) == 0 {
-		cfg, err := awsconfig.LoadDefaultConfig(ctx, awsconfig.WithRegion(region))
-		if err != nil {
-			return aws.Config{}, nil, err
-		}
-		if cfg.Credentials == nil {
-			return cfg, nil, nil
-		}
-		source := proxy.BedrockCredentialSource{
-			Name:        "default",
-			Credentials: aws.NewCredentialsCache(cfg.Credentials),
-		}
-		if autobump {
-			source.Bumper = proxy.NewBedrockQuotaBumper(cfg, slog.Default())
-		}
-		return cfg, []proxy.BedrockCredentialSource{source}, nil
-	}
-
-	var first aws.Config
-	sources := make([]proxy.BedrockCredentialSource, 0, len(profiles))
-	for _, profile := range profiles {
-		cfg, err := awsconfig.LoadDefaultConfig(ctx, awsconfig.WithRegion(region), awsconfig.WithSharedConfigProfile(profile))
-		if err != nil {
-			return aws.Config{}, nil, fmt.Errorf("profile %s: %w", profile, err)
-		}
-		if first.Region == "" {
-			first = cfg
-		}
-		if cfg.Credentials == nil {
-			return aws.Config{}, nil, fmt.Errorf("profile %s: no AWS credentials available", profile)
-		}
-		source := proxy.BedrockCredentialSource{
-			Name:        profile,
-			Credentials: aws.NewCredentialsCache(cfg.Credentials),
-		}
-		if autobump {
-			source.Bumper = proxy.NewBedrockQuotaBumper(cfg, slog.Default())
-		}
-		sources = append(sources, source)
-	}
-	return first, sources, nil
-}
-
-func bedrockSourceNames(sources []proxy.BedrockCredentialSource) []string {
-	names := make([]string, 0, len(sources))
-	for _, source := range sources {
-		names = append(names, source.Name)
-	}
-	return names
-}
-
-func bedrockAWSProfileNames(flagValue string) []string {
-	if profiles := splitProfileList(flagValue); len(profiles) > 0 {
-		return profiles
-	}
-	if profiles := splitProfileList(os.Getenv("SUBROUTER_BEDROCK_PROFILES")); len(profiles) > 0 {
-		return profiles
-	}
-	return discoverBedrockAWSProfiles(awsSharedConfigPaths())
-}
-
-func parseBedrockRegions(raw string) []string {
-	seen := map[string]bool{}
-	var out []string
-	for _, part := range strings.Split(raw, ",") {
-		region := strings.TrimSpace(part)
-		if region == "" || seen[region] {
-			continue
-		}
-		seen[region] = true
-		out = append(out, region)
-	}
-	return out
-}
-
-func splitProfileList(raw string) []string {
-	seen := map[string]bool{}
-	var out []string
-	for _, part := range strings.FieldsFunc(raw, func(r rune) bool {
-		return r == ',' || r == ' ' || r == '\n' || r == '\t'
-	}) {
-		name := strings.TrimSpace(part)
-		if name == "" || seen[name] {
-			continue
-		}
-		seen[name] = true
-		out = append(out, name)
-	}
-	return out
-}
-
-func awsSharedConfigPaths() []string {
-	var paths []string
-	if path := strings.TrimSpace(os.Getenv("AWS_CONFIG_FILE")); path != "" {
-		paths = append(paths, path)
-	}
-	if path := strings.TrimSpace(os.Getenv("AWS_SHARED_CREDENTIALS_FILE")); path != "" {
-		paths = append(paths, path)
-	}
-	if len(paths) > 0 {
-		return paths
-	}
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		return nil
-	}
-	return []string{
-		filepath.Join(home, ".aws", "config"),
-		filepath.Join(home, ".aws", "credentials"),
-	}
-}
-
-func discoverBedrockAWSProfiles(paths []string) []string {
-	seen := map[string]bool{}
-	for _, path := range paths {
-		file, err := os.Open(path)
-		if err != nil {
-			continue
-		}
-		scanner := bufio.NewScanner(file)
-		for scanner.Scan() {
-			name, ok := awsProfileSectionName(scanner.Text())
-			if ok && isBedrockAWSProfileName(name) {
-				seen[name] = true
-			}
-		}
-		_ = file.Close()
-	}
-	out := make([]string, 0, len(seen))
-	for name := range seen {
-		out = append(out, name)
-	}
-	sort.Slice(out, func(i, j int) bool {
-		ai, aok := numericAWSProfileSuffix(out[i])
-		aj, jok := numericAWSProfileSuffix(out[j])
-		if aok && jok {
-			return ai < aj
-		}
-		if aok != jok {
-			return aok
-		}
-		return out[i] < out[j]
-	})
-	return out
-}
-
-func awsProfileSectionName(line string) (string, bool) {
-	trimmed := strings.TrimSpace(line)
-	if !strings.HasPrefix(trimmed, "[") || !strings.HasSuffix(trimmed, "]") {
-		return "", false
-	}
-	name := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(trimmed, "["), "]"))
-	name = strings.TrimPrefix(name, "profile ")
-	name = strings.TrimSpace(name)
-	return name, name != ""
-}
-
-func isBedrockAWSProfileName(name string) bool {
-	_, ok := numericAWSProfileSuffix(name)
-	return ok
-}
-
-func numericAWSProfileSuffix(name string) (int, bool) {
-	if !strings.HasPrefix(name, "aw") || len(name) == 2 {
-		return 0, false
-	}
-	n, err := strconv.Atoi(name[2:])
-	return n, err == nil
-}
-
-// workerIdleTimeout caps how long a client connection may sit idle on this
-// worker. Google Cloud's global Application Load Balancer keeps backend HTTP
-// connections idle for up to 600 seconds, so the worker must wait longer or a
-// GFE can reuse a connection just as the worker closes it and surface a 502.
-// Retired generations still drain once their load-balancer connections expire.
+// workerIdleTimeout bounds idle connections between requests.
 const workerIdleTimeout = 620 * time.Second
 
 func listenAndServeWithSignalsAndLocalSocket(server *http.Server, socket string, lifecycle *proxy.Lifecycle, shutdownTimeout time.Duration, logger *slog.Logger, stopActiveGenerationTasks ...func()) error {
@@ -1497,13 +973,7 @@ func listenAndServeWithSignalsExtra(server *http.Server, lifecycle *proxy.Lifecy
 			return nil
 		case sig := <-sigCh:
 			if retireSignal != nil && sig == retireSignal {
-				// Retired by the supervisor: a newer generation now owns new
-				// connections, but clients holding keep-alive connections would
-				// otherwise stay pinned to this worker indefinitely, since the
-				// drain has no timeout. Disabling keep-alives makes every
-				// response carry "Connection: close", so each client finishes
-				// its current request and reconnects onto the new generation.
-				// In-flight requests and streams are unaffected.
+				// Close idle connections after the rollout sends new traffic elsewhere.
 				retireServer(server, lifecycle, logger, stopActiveGenerationTasks...)
 				continue
 			}
@@ -1556,16 +1026,6 @@ func shutdownOnSignal(server *http.Server, lifecycle *proxy.Lifecycle, sig os.Si
 }
 
 func listenAndServeHTTP(server *http.Server, logger *slog.Logger) error {
-	listener, err := inheritedListenerFromEnv()
-	if err != nil {
-		return err
-	}
-	if listener != nil {
-		if logger != nil {
-			logger.Info("using inherited supervisor socket", "addr", listener.Addr().String())
-		}
-		return server.Serve(listener)
-	}
 	listeners, err := inheritedSystemdListeners()
 	if err != nil {
 		return err
@@ -1649,51 +1109,6 @@ func usageScoreTTLForServe(fetchUsage bool, ttl time.Duration) time.Duration {
 	return ttl
 }
 
-func parseByteSize(value string) (int64, error) {
-	trimmed := strings.TrimSpace(value)
-	if trimmed == "" || trimmed == "0" {
-		return 0, nil
-	}
-	lower := strings.ToLower(trimmed)
-	units := []struct {
-		suffix string
-		scale  int64
-	}{
-		{"gib", 1024 * 1024 * 1024},
-		{"gb", 1000 * 1000 * 1000},
-		{"g", 1024 * 1024 * 1024},
-		{"mib", 1024 * 1024},
-		{"mb", 1000 * 1000},
-		{"m", 1024 * 1024},
-		{"kib", 1024},
-		{"kb", 1000},
-		{"k", 1024},
-		{"b", 1},
-	}
-	scale := int64(1)
-	number := trimmed
-	for _, unit := range units {
-		if strings.HasSuffix(lower, unit.suffix) {
-			scale = unit.scale
-			number = strings.TrimSpace(trimmed[:len(trimmed)-len(unit.suffix)])
-			break
-		}
-	}
-	parsed, err := strconv.ParseFloat(number, 64)
-	if err != nil {
-		return 0, fmt.Errorf("invalid byte size %q", value)
-	}
-	if parsed < 0 {
-		return 0, fmt.Errorf("byte size must be non-negative")
-	}
-	return int64(parsed * float64(scale)), nil
-}
-
-func fetchCodexScores(ctx context.Context, codexAccounts []accounts.Account) []selectacct.Score {
-	scores, _ := fetchCodexScoresWithSuccess(ctx, codexAccounts)
-	return scores
-}
-
 func fetchCodexScoresWithSuccess(ctx context.Context, codexAccounts []accounts.Account) ([]selectacct.Score, int) {
 	return fetchCodexScoresWithStore(ctx, accounts.DefaultCodexStore(), codexAccounts)
 }
@@ -1727,8 +1142,8 @@ func fetchCodexScoresWithAccountRef(ctx context.Context, ref *proxy.AccountRef, 
 	})
 }
 
-func shouldStartStandaloneUsageFetch(fetchUsage, credentialBrokerConfigured bool, switchInterval time.Duration) bool {
-	return fetchUsage && !credentialBrokerConfigured && switchInterval <= 0
+func shouldStartStandaloneUsageFetch(fetchUsage bool, switchInterval time.Duration) bool {
+	return fetchUsage && switchInterval <= 0
 }
 
 const codexUsageFetchConcurrency = 4
@@ -1861,39 +1276,15 @@ func usageText(program string) string {
 	return fmt.Sprintf(`%[1]s routes AI coding-agent traffic across subscription accounts.
 
 Getting started:
-  %[1]s login              Sign in to cmux.com with Stack Auth and choose a team
-  %[1]s setup              Install and start the local proxy daemon, then verify it
-  %[1]s setup --storage local
-                           Set up this machine without shared credentials
-  %[1]s doctor             Diagnose login, team vault, daemon, and local egress
-  %[1]s cleanup            Remove the local daemon (--yes to apply, --purge for local credentials)
+  %[1]s doctor             Diagnose the selected server and account access
   %[1]s version            Print build version, commit, and build date
   %[1]s update             Install the latest release (--check, --version vX.Y.Z)
   %[1]s rollback           Restore the binary replaced by the last update (--to, --list)
 
 Credential storage:
   %[1]s storage            Show the active credential source
-  %[1]s storage hosted     Use credentials hosted for the selected Stack team
-  %[1]s storage local      Keep and use credentials only on this machine
-  %[1]s storage legacy     Use the selected legacy remote Subrouter server
-
-Team vault management:
-  %[1]s team list          List Stack Auth teams
-  %[1]s team current       Show the selected team
-  %[1]s team use <team>    Select the team whose credentials this machine leases
-  %[1]s account list       List credentials shared with the selected team
-  %[1]s account add <codex|claude|openai-key|anthropic-key>
-                           Add one credential to the selected team vault
-  %[1]s account import --only <label> [--dry-run]
-                           Copy one local credential for a canary
-  %[1]s account import --all --dry-run
-                           Copy local credentials into the selected team vault
-  %[1]s account import --all --yes
-                           Confirm the reviewed bulk upload
-  %[1]s account repair <id>
-                           Replace a broken shared credential in place
-  %[1]s account remove <id>
-  %[1]s logout             Revoke this machine's cmux.com session
+  %[1]s storage local      Use the workstation's account pool
+  %[1]s storage legacy     Use the selected named Subrouter server
 
 Usage:
   %[1]s                    Show usage across all configured providers
@@ -1903,27 +1294,15 @@ Usage:
   %[1]s add-key            Add an API key account
   %[1]s import             Import current ~/.codex/auth.json account
   %[1]s list [--ids]       List accounts; --ids adds exact identifiers
-  %[1]s switch [email]     Switch active Codex account and sync OpenCode/pi
-  %[1]s g [email]          Switch active account, sync OpenCode/pi, and restart Codex.app
-  %[1]s gui [email]        Switch active account, sync OpenCode/pi, and restart Codex.app
-  %[1]s gui-switch [email] Switch active account, sync OpenCode/pi, and restart Codex.app
   %[1]s remove <account>   Remove from an explicitly bound local state; selected-server removal is not yet supported
   %[1]s status [--json]    Show usage across all configured providers (non-interactive)
   %[1]s qwen login [--console-account <email-or-label>] <account>
                            Authorize live Qwen Token Plan quota status
-  %[1]s qwen [args]        Launch Qwen Code through the selected Token Plan pool
-  %[1]s qwen --account [account] [-- args]
-                           Pin one Qwen account with no account failover
-  %[1]s qwen proxy [args]  Explicit launcher alias for %[1]s qwen
   %[1]s kimi login <label> Add an isolated Kimi subscription account
-  %[1]s kimi [args]        Launch Kimi Code through the selected Kimi pool
-  %[1]s kimi --account [account] [-- args]
-                           Pin one Kimi account with no account failover
-  %[1]s kimi proxy [args]  Explicit launcher alias for %[1]s kimi
   %[1]s kimi list          List Kimi CLI and managed subscription accounts
   %[1]s kimi remove <label>
                            Remove one managed Kimi subscription account
-  %[1]s pick               Switch to the recommended account, failing if none has quota
+  %[1]s pick               Show the recommended account, failing if none has quota
   %[1]s reset [email]      Redeem a rate-limit reset credit (best candidate, or --all, or --dry-run)
   %[1]s usage [days]       Refresh and show API-key spend
   %[1]s trace <email>      Show OAuth refresh breadcrumbs for an account
@@ -1935,28 +1314,19 @@ Usage:
                            Enroll the full isolated candidate by default; repeat --only for
                            validation-only accounts (partial candidates cannot activate)
 
-  %[1]s remote -v          List local, cmux hosted, and self-hosted remotes
+  %[1]s remote -v          List local and named Subrouter servers
   %[1]s remote use local   Route agents through this computer
-  %[1]s remote use cmux    Route agents through hosted cmux
   %[1]s remote add <name> <url>
                            Add a self-hosted Subrouter
   %[1]s remote use <name>  Route agents through a self-hosted Subrouter
 
-  %[1]s daemon start       Start this machine's local proxy
-  %[1]s daemon stop        Stop this machine's local proxy
-  %[1]s daemon restart     Restart this machine's local proxy
   %[1]s daemon status      Show local proxy health
-  %[1]s daemon logs        Follow local proxy logs
 
-  %[1]s server             Manage legacy remote Subrouter servers
-  %[1]s server up          Compatibility alias for daemon start
-  %[1]s server down        Compatibility alias for daemon stop
-  %[1]s server restart     Compatibility alias for daemon restart
-  %[1]s server status      Compatibility health view
+  %[1]s server             Manage named Subrouter servers
+  %[1]s server status      Show server health
   %[1]s server add <name> --url <url> [--default]
-  %[1]s server use <name|local> [--no-codex-config]
+  %[1]s server use <name|local>
   %[1]s server rename <old> <new>
-  %[1]s server install <name>
   %[1]s server login <name> [--device-auth]
   %[1]s server sync <name> [--device-auth] [--yes]
 
@@ -1970,28 +1340,15 @@ Usage:
   %[1]s remove-admin-key <label>
   %[1]s attach-project <api-key-label> [--project-id <id-or-name>]
 
-  %[1]s claude             Interactively launch pooled Claude through Subrouter
-  %[1]s claude-aws [--model fable] [claude args...]
-                           Launch Claude Code on AWS Bedrock via the server (Fable 5)
-  %[1]s claude-direct [claude args...]
-                           Launch Claude Code directly on Anthropic (bypass subrouter)
-  %[1]s agy                Launch AGY through the pooled Cloud Code route (use --account to pin; plain agy stays direct)
+  %[1]s claude             Manage Claude accounts
+  %[1]s agy                Manage Antigravity accounts
   %[1]s agy add <label>    Import the current plain agy OAuth login as an isolated account
   %[1]s agy list           List isolated Antigravity accounts
-  %[1]s agy recover        Restore a native profile swap left by a crash
   %[1]s agy remove <label> Remove one isolated Antigravity account
-  %[1]s spend              Show AWS Bedrock spend tracked by the server
-  %[1]s gemini             Manage Gemini profiles (routing scaffold only)
 
-  %[1]s serve [--addr 127.0.0.1:31415] [--fetch-usage=true] [--multi-tenant] [--codex-upstream URL] [--claude-upstream URL] [--kimi-upstream URL] [--zai-upstream URL] [--openrouter-upstream URL] [--deepseek-upstream URL] [--together-upstream URL] [--fireworks-upstream URL] [--opencode-zen-upstream URL] [--grok-upstream URL] [--grok-subscription-upstream URL] [--qwen-oauth-upstream URL] [--qwen-upstream URL] [--qwen-token-upstream URL] [--qwen-anthropic-upstream URL] [--antigravity-upstream URL] [--openai-compatible name=URL] [--transcripts DIR] [--transcript-gcs-uri gs://bucket/prefix] [--transcript-gcs-sync-timeout 30m] [--transcript-local-retention 24h] [--transcript-max-local-bytes 2GiB]
-  %[1]s supervise --worker-bin PATH [--addr 127.0.0.1:31415] [--control-socket /var/run/subrouter-supervisor.sock] [--local-data-socket PATH] [--upgrade-inhibit-file PATH] [--expect-proxy-protocol] [--drain-timeout 10m] [--worker-stop-grace 30s] -- [serve flags]
-  %[1]s front --backend-id ID --backend-address ADDRESS [--backend-network tcp|unix] [--addr 127.0.0.1:31415] [--control-socket /var/run/subrouter-front.sock] [--listener-transfer-socket /var/run/subrouter-front-listener.sock]
+  %[1]s serve [--addr 127.0.0.1:31415] [--fetch-usage=true] [--multi-tenant] [--codex-upstream URL] [--claude-upstream URL] [--kimi-upstream URL] [--zai-upstream URL] [--openrouter-upstream URL] [--deepseek-upstream URL] [--together-upstream URL] [--fireworks-upstream URL] [--opencode-zen-upstream URL] [--grok-upstream URL] [--grok-subscription-upstream URL] [--qwen-oauth-upstream URL] [--qwen-upstream URL] [--qwen-token-upstream URL] [--qwen-anthropic-upstream URL] [--antigravity-upstream URL] [--openai-compatible name=URL] [--transcripts DIR]
   %[1]s probe [--url http://127.0.0.1:31415]
   %[1]s accounts
-  %[1]s codex [codex args...]
-  %[1]s install-daemon [--start=true]       macOS LaunchAgent
-  %[1]s install-systemd [--start=true]      Linux systemd service
-  %[1]s install-launchd [--start=true]      macOS shared-server credentials
 
 Session stickiness:
   Prefer sending X-Subrouter-Session per conversation.
@@ -1999,7 +1356,6 @@ Session stickiness:
   Send X-Subrouter-User-Email for teammate-level observability.
   Send X-Subrouter-Account-ID to force a specific account, including an API-key account.
   Subrouter refreshes routing scores every 10m by default; set --sr-switch-interval=0 to disable.
-  For %[1]s codex, set SUBROUTER_CODEX_USER_EMAIL and/or SUBROUTER_CODEX_ACCOUNT_ID instead.
   The proxy also checks common session headers, query params, and small JSON bodies.
 `, program)
 }

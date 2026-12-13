@@ -423,7 +423,7 @@ func TestForcedAccountTimeoutRetrySemantics(t *testing.T) {
 	}
 }
 
-func TestClaudeInvalidForcedAccountSelectorIsRejectedBeforeFallback(t *testing.T) {
+func TestClaudeInvalidForcedAccountSelectorMakesNoUpstreamRequest(t *testing.T) {
 	var upstreamHits int
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		upstreamHits++
@@ -439,11 +439,10 @@ func TestClaudeInvalidForcedAccountSelectorIsRejectedBeforeFallback(t *testing.T
 		t.Fatal(err)
 	}
 	handler := Server{
-		ClaudeUpstream:    upstreamURL,
-		ClaudeFableAPIKey: "must-not-fallback",
-		Sessions:          store,
-		Scheduler:         selectacct.NewScheduler(nil),
-		MaxBodyBytes:      1 << 20,
+		ClaudeUpstream: upstreamURL,
+		Sessions:       store,
+		Scheduler:      selectacct.NewScheduler(nil),
+		MaxBodyBytes:   1 << 20,
 	}.Handler()
 
 	tests := []struct {
@@ -471,7 +470,7 @@ func TestClaudeInvalidForcedAccountSelectorIsRejectedBeforeFallback(t *testing.T
 		})
 	}
 	if upstreamHits != 0 {
-		t.Fatalf("fallback upstream hits = %d, want 0", upstreamHits)
+		t.Fatalf("upstream hits = %d, want 0", upstreamHits)
 	}
 }
 
@@ -2226,9 +2225,7 @@ func TestPickClaudeExtraUsageFallbackRequiresWholePoolCookedAndBalance(t *testin
 		t.Fatalf("mixed model-pool fallback = %+v, %v; want paid metadata preserved on missing model overlay", got, ok)
 	}
 
-	// Cost order: extra usage (tier 3) comes before the client's paid
-	// Bedrock route, so a subscription that is unusable only on its 5h
-	// window no longer blocks it.
+	// A subscription exhausted on its 5h window can still take paid extra usage.
 	other.Headroom, other.ShortHeadroom, other.WeeklyHeadroom = 0.5, 0, 0.5
 	if got, ok := pickClaudeExtraUsageFallback(selectacct.NewScheduler([]selectacct.Score{paid, other}), accountsInPool); !ok || got.ID != "paid" {
 		t.Fatalf("session-cooked pool fallback = %+v, %v; want paid", got, ok)
@@ -2388,8 +2385,7 @@ func TestClaudeExtraUsageDoesNotRevisitCooldownAccount(t *testing.T) {
 }
 
 // A session-level 429 (no weekly evidence in the unified headers) unlocks the
-// paid fallback once every subscription is unusable: extra usage is tier 3 of
-// the cost order and the alternative is the client's paid Bedrock route.
+// paid extra usage once every subscription is unusable.
 func TestClaudeExtraUsageUnlockedBySessionOnlyRejection(t *testing.T) {
 	server, store := claudeFailoverServer(t)
 	if _, err := store.Put("claude", "session-paid-session-only", "fresh@example.com", ""); err != nil {

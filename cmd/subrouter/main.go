@@ -478,9 +478,6 @@ func serve(args []string) error {
 		}
 		localProxyToken = configuredProxyToken
 	}
-	fableAPIKey := strings.TrimSpace(
-		os.Getenv("SUBROUTER_CLAUDE_FABLE_API_KEY"),
-	)
 	codexOverloadConfig, err := codexOverloadFailoverConfigFromEnvironment()
 	if err != nil {
 		return err
@@ -683,7 +680,6 @@ func serve(args []string) error {
 		ForwardSessionHeaders:    envTrue("SUBROUTER_FORWARD_SESSION_HEADERS"),
 		LocalProxyToken:          localProxyToken,
 		MaxBodyBytes:             *maxBodyBytes,
-		ClaudeFableAPIKey:        fableAPIKey,
 		CodexCapacityEventsPath:  filepath.Join(filepath.Dir(*sessionPath), "codex-capacity-events.jsonl"),
 		CodexOverloadFailover:    codexOverloadConfig,
 		ClaudeOverloadReroute:    claudeOverloadReroute,

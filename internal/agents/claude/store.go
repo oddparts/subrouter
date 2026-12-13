@@ -4489,7 +4489,7 @@ func FetchFableUsageWindows(ctx context.Context, client *http.Client, accessToke
 	// A headerless 429 is a transient burst or bot-shape rejection, never an
 	// authoritative quota signal (the taxonomy that governs the proxy's own
 	// exhaustion marking). Synthesizing 100% here falsely cooked every
-	// account's fable pool and pushed all Fable traffic to Bedrock/API key.
+	// account's Fable pool.
 	// Return no windows so the caller keeps the last known state.
 	if result.Failure != nil {
 		return nil, result.Failure

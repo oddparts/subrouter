@@ -294,28 +294,3 @@ func TestClaudeExtraUsagePauseKeepsOtherFundedAccountsAvailable(t *testing.T) {
 		})
 	}
 }
-
-func TestClaudeTransient429StillUsesConfiguredFallback(t *testing.T) {
-	s := transientThrottleServer(6)
-	calls, fallbacks := 0, 0
-	transport := usageLimitRetryTransport{
-		server: &s, provider: accounts.ProviderClaude, account: "account-0", maxAttempts: 6,
-		method: http.MethodPost, path: "/v1/messages", poolModel: "claude-fable", budget: newAttemptBudget(20),
-		base: roundTripFunc(func(*http.Request) (*http.Response, error) {
-			calls++
-			return transientThrottleResponse("allowed", "10"), nil
-		}),
-		fableFallback: func() (*http.Response, bool) {
-			fallbacks++
-			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: http.NoBody}, true
-		},
-	}
-	resp, err := transport.RoundTrip(claudeOverloadRequest("account-0"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || calls != 2 || fallbacks != 1 {
-		t.Fatalf("status=%d calls=%d fallbacks=%d, want fallback after one alternate", resp.StatusCode, calls, fallbacks)
-	}
-}

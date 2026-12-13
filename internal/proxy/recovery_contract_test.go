@@ -252,27 +252,6 @@ func TestLogicalRecoveryKeepsLastProviderRefusalAtSendLimit(t *testing.T) {
 	}
 }
 
-func TestLogicalRecoveryBudgetCountsDirectFableSends(t *testing.T) {
-	body := []byte(`{"model":"fable","messages":[]}`)
-	calls := 0
-	transport := roundTripFunc(func(*http.Request) (*http.Response, error) {
-		calls++
-		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Header: make(http.Header)}, nil
-	})
-	server := Server{Transport: transport, ClaudeFableAPIKey: "test-key", ClaudeUpstream: mustParseURL(t, "https://example.test")}
-	ctx := withRecoveryBudget(t.Context(), 1)
-	send := func() (*http.Response, error) {
-		req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(string(body))).WithContext(ctx)
-		return server.claudeFableAPIKeyResponse(req, body)
-	}
-	if res, err := send(); err != nil || res.StatusCode != http.StatusOK {
-		t.Fatalf("first send = %v, %v", res, err)
-	}
-	if _, err := send(); err != errRecoveryBudgetExhausted || calls != 1 {
-		t.Fatalf("spent budget: err=%v calls=%d", err, calls)
-	}
-}
-
 func TestProviderFailureEvidenceSeparatesThrottleAndCredit(t *testing.T) {
 	for _, tc := range []struct {
 		name, body string

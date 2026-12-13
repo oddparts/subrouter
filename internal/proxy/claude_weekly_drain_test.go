@@ -262,7 +262,7 @@ func TestClaudeWeeklyDrainEvidenceAndGuards(t *testing.T) {
 }
 
 func TestClaudeWeeklyDrainActualFallbackAndCAS(t *testing.T) {
-	for _, kind := range []string{"quota-fallback", "cas", "truncated-json", "external-fallback", "outer-replay"} {
+	for _, kind := range []string{"quota-fallback", "cas", "truncated-json", "outer-replay"} {
 		t.Run(kind, func(t *testing.T) {
 			s := weeklyDrainFixture(t)
 			r, a := weeklyDrainRequest(t, s, "session")
@@ -292,11 +292,6 @@ func TestClaudeWeeklyDrainActualFallbackAndCAS(t *testing.T) {
 					s.Sessions.Put("claude", "session", "third", "")
 				case "truncated-json":
 					w.Header().Set("Content-Length", "100")
-				case "external-fallback":
-					w.Header().Set("Anthropic-Ratelimit-Unified-Status", "rejected")
-					w.WriteHeader(429)
-					io.WriteString(w, `{"error":{"type":"rate_limit_error"}}`)
-					return
 				case "outer-replay":
 					if calls == 1 {
 						w.WriteHeader(408)
@@ -313,12 +308,6 @@ func TestClaudeWeeklyDrainActualFallbackAndCAS(t *testing.T) {
 				s.SchedulerRef = selectacct.NewSchedulerRef(s.Scheduler)
 			}
 			usage := &usageLimitRetryTransport{maxAttempts: 3}
-			if kind == "external-fallback" {
-				usage.maxAttempts = 1
-				usage.fableFallback = func() (*http.Response, bool) {
-					return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{}`))}, true
-				}
-			}
 			layers := upstreamLayers{usageLimit: usage}
 			if kind == "outer-replay" {
 				layers.replayablePost = &replayablePostRetryTransport{maxAttempts: 2}

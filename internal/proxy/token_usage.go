@@ -42,7 +42,6 @@ const (
 	tokenUsageMaxKeysPerHour  = 2000
 	tokenUsageOverflowLabel   = "other"
 	tokenUsageUnknownClient   = "unknown"
-	tokenUsageFallbackAccount = "fallback"
 	tokenUsageMaxClientLength = 64
 	tokenUsageLineTailBytes   = 32 << 10
 	// tokenUsageLineKeepBytes is how much of an ordinary SSE line is kept;
@@ -1267,9 +1266,7 @@ func (t *TokenUsageRecorder) recordTurn(provider, accountID, model, client strin
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	// A turn the fallback chain answered has no subscription account and no
-	// cache on one, so it neither counts nor joins the session's set.
-	if turn.errorStatus == 0 && turn.sessionKey != "" && key.AccountID != tokenUsageFallbackAccount &&
+	if turn.errorStatus == 0 && turn.sessionKey != "" && strings.TrimSpace(accountID) != "" &&
 		t.noteSessionAccountLocked(tokenUsageSessionModelKey(turn.sessionKey, turn.sessionModel, key.Model), key.AccountID, now) {
 		counts.AccountSwitches = 1
 		// The cold part: what the new account could not read from cache.
@@ -1857,10 +1854,6 @@ func (s Server) wrapTokenUsageBody(response *http.Response, r *http.Request, req
 	resolve, blocking := s.TokenUsage.tokenUsageClient(r, request.userEmail)
 	recorder := s.TokenUsage
 	accountID := account.ID
-	if accountID == "" {
-		// A dedicated Fable API key may answer outside the managed pool.
-		accountID = tokenUsageFallbackAccount
-	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		recorder.recordWithClient(string(provider), accountID, request.requestModel, resolve, blocking, tokenUsage{}, false,
 			tokenUsageTurn{errorStatus: response.StatusCode})

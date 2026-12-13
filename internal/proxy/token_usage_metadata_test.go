@@ -115,9 +115,8 @@ func TestTokenUsageSwitchCountsOneFailoverAcrossConcurrentTurns(t *testing.T) {
 }
 
 // Each model keeps its own prompt cache, so a session's side calls on
-// another model and account are not switches, and fallback turns are not
-// counted at all.
-func TestTokenUsageSwitchIsPerModelAndSkipsFallback(t *testing.T) {
+// another model and account do not count as switches.
+func TestTokenUsageSwitchIsPerModel(t *testing.T) {
 	recorder, _ := newTestTokenUsageRecorder("")
 	key := tokenUsageSessionKey(accounts.ProviderClaude, "claude", "s1")
 	turn := func(account, model string) {
@@ -126,7 +125,6 @@ func TestTokenUsageSwitchIsPerModelAndSkipsFallback(t *testing.T) {
 	}
 	for range 3 {
 		turn("acct-a", "fable")
-		turn(tokenUsageFallbackAccount, "fable")
 		turn("acct-b", "haiku")
 	}
 	if switches, _, _ := tokenUsageSwitchTotals(t, recorder); switches != 0 {

@@ -25,8 +25,7 @@ import (
 //     own monthly spend limit and never used on an unknown balance. Used
 //     only when every plan is unusable for the request (5h, weekly, or model
 //     pool exhausted) and no untried, unheld API key can take it.
-//  4. not in subrouter: with tiers 1-3 spent the pool answers its own 503
-//     with Retry-After, which `cr claude` turns into its Bedrock route.
+//  4. exhausted: return 503 with Retry-After when a reset is known.
 //
 // The order is enforced in three places: selectacct's selection tiers rank
 // plan before API keys before exhausted plans; the placement and failover
@@ -40,7 +39,7 @@ const (
 )
 
 // ClaudeCostOrder is the human form of the order above, for status output.
-const ClaudeCostOrder = "plan > API credits > extra usage > 503 (client falls back to Bedrock)"
+const ClaudeCostOrder = "plan > API credits > extra usage > 503"
 
 // claudeCreditRefusalCooldown is how long a key Anthropic answered with
 // "credit balance is too low" sits out of routing. It is a cooldown, not a

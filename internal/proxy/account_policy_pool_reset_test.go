@@ -37,7 +37,7 @@ func TestClaudePoolExhaustedRetryAfterUsesEnabledAccountsAcrossPriorityTiers(t *
 	server.SchedulerRef = selectacct.NewSchedulerRef(selectacct.NewScheduler(scores))
 	transport := usageLimitRetryTransport{server: server, provider: accounts.ProviderClaude}
 	req := httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
-	response, ok := transport.claudePoolExhaustedResponse(nil, req, high.ID, "max_attempts")
+	response, ok := transport.claudePoolExhaustedResponse(nil, req)
 	if !ok || response == nil || response.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("pool response=%v ok=%v, want 503", response, ok)
 	}
@@ -58,7 +58,7 @@ func TestClaudePoolExhaustedPolicyFailurePreservesUpstreamResponse(t *testing.T)
 	original := &http.Response{StatusCode: http.StatusTooManyRequests, Body: io.NopCloser(strings.NewReader("upstream limit"))}
 	t.Cleanup(func() { _ = original.Body.Close() })
 	transport := usageLimitRetryTransport{server: server, provider: accounts.ProviderClaude}
-	response, ok := transport.claudePoolExhaustedResponse(original, httptest.NewRequest(http.MethodPost, "/v1/messages", nil), "plan", "max_attempts")
+	response, ok := transport.claudePoolExhaustedResponse(original, httptest.NewRequest(http.MethodPost, "/v1/messages", nil))
 	if ok || response != nil {
 		t.Fatalf("pool response=%v ok=%v, want original upstream response retained", response, ok)
 	}

@@ -51,37 +51,3 @@ func TestTenantProxyUsesTenantKeyWithProtectedDefaultPool(t *testing.T) {
 		t.Fatalf("physical requests = %d, want only the authenticated tenant request", calls)
 	}
 }
-
-func TestTenantCannotSpendOperatorFableKey(t *testing.T) {
-	registry := tenant.NewRegistry(t.TempDir())
-	_, key, err := registry.Create("empty-api")
-	if err != nil {
-		t.Fatal(err)
-	}
-	calls := 0
-	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		calls++
-		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"id":"fixture","type":"message","content":[],"output":[]}`))}, nil
-	})
-	base := Server{Transport: transport, Sessions: newSessionStore(t), MaxBodyBytes: 4096}
-	path, body := "/v1/messages", `{"model":"claude-fable-5-2","max_tokens":8,"messages":[{"role":"user","content":"ping"}]}`
-	base.ClaudeFableAPIKey = "operator-key"
-	multi := &MultiTenant{Base: base, Registry: registry}
-	handler := multi.Handler(base.Handler())
-	for _, tenantRequest := range []bool{false, true} {
-		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
-		req.Header.Set("Content-Type", "application/json")
-		if tenantRequest {
-			req.Header.Set("Authorization", "Bearer "+key)
-		}
-		response := httptest.NewRecorder()
-		handler.ServeHTTP(response, req)
-		if !tenantRequest {
-			if response.Code != 200 || calls != 1 {
-				t.Fatalf("operator fallback was not usable: status=%d calls=%d body=%s", response.Code, calls, response.Body.String())
-			}
-		} else if response.Code == 200 || calls != 1 {
-			t.Fatalf("empty tenant spent operator fallback: status=%d calls=%d", response.Code, calls)
-		}
-	}
-}

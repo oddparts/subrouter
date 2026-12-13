@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"oddparts.dev/subrouter/internal/accounts"
+	agentclaude "oddparts.dev/subrouter/internal/agents/claude"
 	"oddparts.dev/subrouter/selectacct"
 	"oddparts.dev/subrouter/session"
 )
@@ -44,7 +45,7 @@ func (a *upstreamAttempt) finishWeeklyDrain() {
 
 func (t usageLimitRetryTransport) preferWeeklyDrainQueue(ctx context.Context, accountID string) bool {
 	s := t.server
-	if t.skipWeeklyDrain || t.weeklyDrainNewPlacement || t.provider != accounts.ProviderClaude || claudeFableModel(t.poolModel) || s == nil || s.AccountRef == nil || t.method != http.MethodPost || (t.path != "/messages" && t.path != "/v1/messages") {
+	if t.skipWeeklyDrain || t.weeklyDrainNewPlacement || t.provider != accounts.ProviderClaude || claudePoolModel(t.poolModel) == agentclaude.FableFeature || s == nil || s.AccountRef == nil || t.method != http.MethodPost || (t.path != "/messages" && t.path != "/v1/messages") {
 		return false
 	}
 	now := time.Now()
@@ -63,7 +64,7 @@ func (t usageLimitRetryTransport) beginWeeklyDrain(req *http.Request) (*http.Req
 	if req.Method != http.MethodPost || (a.path != "/v1/messages" && a.path != "/messages") {
 		return nil, accounts.Account{}, false
 	}
-	if t.skipWeeklyDrain || claudeFableModel(t.poolModel) || t.provider != accounts.ProviderClaude || s == nil || s.AccountRef == nil || s.admission == nil || s.Sessions == nil || !a.replayable() || req.Context().Err() != nil {
+	if t.skipWeeklyDrain || claudePoolModel(t.poolModel) == agentclaude.FableFeature || t.provider != accounts.ProviderClaude || s == nil || s.AccountRef == nil || s.admission == nil || s.Sessions == nil || !a.replayable() || req.Context().Err() != nil {
 		return nil, accounts.Account{}, false
 	}
 	if forced, _, err := session.ExtractAccountIDWithPresence(req); err != nil || forced != "" {

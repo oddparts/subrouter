@@ -22,8 +22,7 @@ func TestTenantConstructionDoesNotInheritRootRuntimeAuthority(t *testing.T) {
 	rootCosts := newClaudeCostStore(filepath.Join(t.TempDir(), "root-costs.json"))
 	base := Server{
 		AdminToken: "root-admin", LocalProxyToken: "root-proxy", AccountImportToken: "root-import",
-		ClaudeFableAPIKey: "root-api-key",
-		admission:         rootAdmission, claudeCosts: rootCosts,
+		admission: rootAdmission, claudeCosts: rootCosts,
 		softMoveState: newSoftMoveState(), retryStatuses: newRetryStatusRegistry(),
 	}
 	multi := &MultiTenant{Base: base, Registry: registry}
@@ -36,8 +35,8 @@ func TestTenantConstructionDoesNotInheritRootRuntimeAuthority(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, s := range []*Server{a, b} {
-		if s.AdminToken != "" || s.LocalProxyToken != "" || s.AccountImportToken != "" || s.ClaudeFableAPIKey != "" {
-			t.Fatal("tenant inherited root authentication or inference fallback")
+		if s.AdminToken != "" || s.LocalProxyToken != "" || s.AccountImportToken != "" {
+			t.Fatal("tenant inherited root authentication")
 		}
 		if s.admission == rootAdmission || s.claudeCosts == rootCosts || s.softMoveState == base.softMoveState || s.retryStatuses == base.retryStatuses {
 			t.Fatal("tenant inherited mutable root account runtime")

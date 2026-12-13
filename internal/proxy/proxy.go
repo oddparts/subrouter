@@ -169,8 +169,6 @@ type Server struct {
 	// ErrorEvents records failed upstream attempts with the account pool
 	// state at that moment. Nil disables recording.
 	ErrorEvents *ErrorEventLog
-	// ClaudeFableAPIKey supplies the dedicated Anthropic Fable fallback.
-	ClaudeFableAPIKey string
 
 	// CodexCapacityEventsPath is the JSONL file of Codex capacity events
 	// (codex_capacity_events.go). Empty keeps them in memory only.
@@ -6340,13 +6338,9 @@ func (s Server) dispatchProvider(w http.ResponseWriter, r *http.Request, request
 	requestModel := session.ExtractModel(routingRequest, s.MaxBodyBytes)
 	requestPoolModel := ""
 	retryPoolModel := requestModel
-	fableFallbackConfigured := false
 	if requestProvider == accounts.ProviderClaude {
 		requestPoolModel = claudePoolModel(requestModel)
 		retryPoolModel = requestPoolModel
-		fableFallbackConfigured = r.Context().Value(piEligibilityKey{}) == nil && !noRetry && !autonomousRetry && !forcedAccountSelection &&
-			s.claudeFableEnabled() && claudeFableModel(requestModel) &&
-			r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/v1/messages")
 	}
 	sessionAgentType := agentTypeForProviderSession(agentType, requestProvider)
 	initialSessionAccount, hadInitialAssignment := "", false
@@ -6412,9 +6406,6 @@ func (s Server) dispatchProvider(w http.ResponseWriter, r *http.Request, request
 			// that is stopping work (see codexPoolLooksBlocked).
 			s.SchedulerRef.NoteUnserved(schedulerAccountProvider(requestProvider))
 		}
-		if fableFallbackConfigured && s.serveClaudeFableFallback(w, r) {
-			return
-		}
 		if forcedAccountSelection && pinnedAccountNeedsReauth(err) {
 			// A pinned account whose credential is dead cannot recover by
 			// retrying, and a 503 makes Claude Code and Codex retry it ten
@@ -6449,9 +6440,6 @@ func (s Server) dispatchProvider(w http.ResponseWriter, r *http.Request, request
 
 	auth := account.AuthorizationHeader()
 	if auth == "" {
-		if fableFallbackConfigured && s.serveClaudeFableFallback(w, r) {
-			return
-		}
 		http.Error(w, "selected account has no usable credential", http.StatusServiceUnavailable)
 		return
 	}
@@ -6578,22 +6566,11 @@ func (s Server) dispatchProvider(w http.ResponseWriter, r *http.Request, request
 		defer attempt.finishWeeklyDrain()
 		var layers upstreamLayers
 		if installUsageFailover {
-			var fableFallback func() (*http.Response, bool)
-			if fableFallbackConfigured {
-				fableFallback = func() (*http.Response, bool) {
-					fallbackBody, ok := attempt.body()
-					if !ok {
-						return nil, false
-					}
-					return s.claudeFableFallbackResponse(proxyRequest, fallbackBody)
-				}
-			}
 			layers.usageLimit = &usageLimitRetryTransport{
 				logger:                  s.Logger,
 				method:                  r.Method,
 				upstream:                upstream.Host,
 				maxAttempts:             usageRetryMaxAttempts,
-				fableFallback:           fableFallback,
 				commitFirstSuccess:      pendingSessionCommit,
 				skipWeeklyDrain:         forcedAccountSelection || preferredAccountID != "",
 				weeklyDrainNewPlacement: !hadInitialAssignment,
@@ -9405,9 +9382,8 @@ func (s Server) accountForSessionProvider(provider accounts.Provider, agentType,
 }
 
 type accountSelectionOptions struct {
-	allowFableAPIKeyPool bool
-	oauthOnly            bool
-	preferredAccountID   string
+	oauthOnly          bool
+	preferredAccountID string
 	// pendingSessionCommit is set when an existing sticky assignment is
 	// provisionally rerouted. Request-serving callers commit it only after the
 	// replacement account succeeds; nil preserves eager assignment for direct
@@ -9466,10 +9442,6 @@ func (s Server) accountForSessionProviderWithOptions(provider accounts.Provider,
 		return account, sessionID, assignment.UserEmail, nil
 	}
 	if provider == accounts.ProviderCodex && codexOAuthRequiredPath(r.URL.Path) {
-		availablePolicies = oauthAccountPolicies(availablePolicies)
-	}
-	if provider == accounts.ProviderClaude && !options.allowFableAPIKeyPool && s.claudeFableEnabled() && claudeFableModel(model) {
-		// Prefer the subscription pool before the dedicated Anthropic Fable key.
 		availablePolicies = oauthAccountPolicies(availablePolicies)
 	}
 	enabledPolicies := accounts.FilterAvailable(availablePolicies, time.Now())
@@ -11127,8 +11099,6 @@ type usageLimitRetryTransport struct {
 	// account whose pool is cooked but whose base windows are healthy is not
 	// retried for a model it cannot serve.
 	poolModel string
-	// fableFallback uses the dedicated Anthropic key after subscription attempts.
-	fableFallback func() (*http.Response, bool)
 	// budget and attempt: see replayablePostRetryTransport.
 	budget  *attemptBudget
 	attempt *upstreamAttempt
@@ -11203,41 +11173,10 @@ func routedResponseAccount(response *http.Response) (accounts.Account, bool) {
 	return routed, ok
 }
 
-// fableFallbackResponse replaces an exhausted pool response on a successful fallback.
-func (t usageLimitRetryTransport) fableFallbackResponse(giveUp *http.Response, accountID, reason string) (*http.Response, bool) {
-	if t.fableFallback == nil {
-		return nil, false
-	}
-	fallback, ok := t.fableFallback()
-	if !ok {
-		return nil, false
-	}
-	if t.logger != nil {
-		giveUpStatus := 0
-		if giveUp != nil {
-			giveUpStatus = giveUp.StatusCode
-		}
-		t.logger.Warn("serving claude fable via fallback chain",
-			"agent", t.agent,
-			"session", t.session,
-			"account", accountID,
-			"reason", reason,
-			"pool_status", giveUpStatus,
-			"fallback_status", fallback.StatusCode)
-	}
-	if giveUp != nil && giveUp.Body != nil {
-		_ = giveUp.Body.Close()
-	}
-	// The fallback chain is not the subscription account that produced the
-	// rejected response, so prevent passive response capture from attributing
-	// the fallback result to that account.
-	return tagRoutedResponseAccount(fallback, accounts.Account{Provider: t.provider}), true
-}
-
 // claudePoolExhaustedResponse turns a failover give-up into sr's own 503. The
 // provider's last 429 may describe only one account and can advertise a reset
 // several days away even when another account recovers sooner.
-func (t usageLimitRetryTransport) claudePoolExhaustedResponse(giveUp *http.Response, req *http.Request, accountID, reason string) (*http.Response, bool) {
+func (t usageLimitRetryTransport) claudePoolExhaustedResponse(giveUp *http.Response, req *http.Request) (*http.Response, bool) {
 	if t.server == nil || t.provider != accounts.ProviderClaude {
 		return nil, false
 	}
@@ -11247,9 +11186,6 @@ func (t usageLimitRetryTransport) claudePoolExhaustedResponse(giveUp *http.Respo
 	}
 	allCandidates := accountsFromPolicyCandidates(accounts.FilterAvailable(policies, time.Now()))
 	poolErr := t.server.poolExhaustedError(t.provider, allCandidates, t.poolModel)
-	if fallback, ok := t.fableFallbackResponse(giveUp, accountID, reason); ok {
-		return fallback, true
-	}
 	if giveUp != nil && giveUp.Body != nil {
 		_ = giveUp.Body.Close()
 	}
@@ -12059,7 +11995,7 @@ func (t usageLimitRetryTransport) RoundTrip(req *http.Request) (*http.Response, 
 						return claudeThirdPartyExtraUsageResponse(nil, attemptReq), nil
 					}
 				} else {
-					next, pickErr = t.server.oauthRetryCandidate(req.Context(), t.provider, t.agent, t.session, t.userEmail, t.poolModel, tried, t.fableFallback != nil, false)
+					next, pickErr = t.server.oauthRetryCandidate(req.Context(), t.provider, t.agent, t.session, t.userEmail, t.poolModel, tried, false, false)
 				}
 				if pickErr != nil {
 					var exhausted *poolExhaustedError
@@ -12157,7 +12093,7 @@ func (t usageLimitRetryTransport) RoundTrip(req *http.Request) (*http.Response, 
 					return claudeThirdPartyExtraUsageResponse(nil, attemptReq), nil
 				}
 			} else {
-				next, pickErr = t.server.oauthRetryCandidate(req.Context(), t.provider, t.agent, t.session, t.userEmail, t.poolModel, tried, t.fableFallback != nil, false)
+				next, pickErr = t.server.oauthRetryCandidate(req.Context(), t.provider, t.agent, t.session, t.userEmail, t.poolModel, tried, false, false)
 			}
 			if pickErr == nil {
 				if nextReq, replayErr := a.replay(replayReq, &next); replayErr == nil {
@@ -12270,9 +12206,6 @@ func (t usageLimitRetryTransport) RoundTrip(req *http.Request) (*http.Response, 
 			if claudeOverload && overloadRerouted {
 				// The one opt-in reroute already ran and the other account is
 				// overloaded too: stop here rather than fan out.
-				if fallback, ok := t.fableFallbackResponse(response, accountID, "overload"); ok {
-					return fallback, nil
-				}
 				return response, nil
 			}
 			if claudeOverload && !claudeThirdPartyKeyOnly && t.claudeOverloadRerouteEnabled() && !claudeHold.reroutedOnce() &&
@@ -12313,9 +12246,6 @@ func (t usageLimitRetryTransport) RoundTrip(req *http.Request) (*http.Response, 
 				if !ok {
 					if t.logger != nil {
 						t.logger.Warn("claude overload wait exhausted; passing the overload through", "agent", t.agent, "session", t.session, "account", accountID, "status", response.StatusCode, "overload_retries", step.retry, "elapsed", step.elapsed.Round(time.Second).String())
-					}
-					if fallback, ok := t.fableFallbackResponse(response, accountID, "overload"); ok {
-						return fallback, nil
 					}
 					return response, nil
 				}
@@ -12680,9 +12610,6 @@ func (t usageLimitRetryTransport) RoundTrip(req *http.Request) (*http.Response, 
 			// One alternate is enough for a request-scoped throttle. Returning
 			// here lets the client/upstream retry policy provide the next backoff
 			// instead of fanning this burst through every account.
-			if fallback, ok := t.fableFallbackResponse(response, accountID, "transient_throttle"); ok {
-				return fallback, nil
-			}
 			return response, nil
 		}
 		budgetExhausted := false
@@ -12707,13 +12634,10 @@ func (t usageLimitRetryTransport) RoundTrip(req *http.Request) (*http.Response, 
 				reason = "retry_budget"
 			}
 			if quota429 {
-				t.logClaudeFailoverExhausted(response, accountID, reason, attempt, maxAttempts, len(tried))
-				if poolResponse, ok := t.claudePoolExhaustedResponse(response, attemptReq, accountID, reason); ok {
+				if poolResponse, ok := t.claudePoolExhaustedResponse(response, attemptReq); ok {
+					t.logClaudeFailoverExhausted(response, accountID, reason, attempt, maxAttempts, len(tried))
 					return poolResponse, nil
 				}
-			}
-			if fallback, ok := t.fableFallbackResponse(response, accountID, reason); ok {
-				return fallback, nil
 			}
 			t.logClaudeFailoverExhausted(response, accountID, reason, attempt, maxAttempts, len(tried))
 			return response, nil
@@ -12728,9 +12652,9 @@ func (t usageLimitRetryTransport) RoundTrip(req *http.Request) (*http.Response, 
 			}
 		} else if !modelUnsupported {
 			if t.provider == accounts.ProviderClaude {
-				nextAccount, nextReservation, pickErr = t.server.oauthRetryCandidateWithReservation(req.Context(), t.provider, t.agent, t.session, t.userEmail, t.poolModel, tried, t.fableFallback != nil, !claudeExtraUsageRetried)
+				nextAccount, nextReservation, pickErr = t.server.oauthRetryCandidateWithReservation(req.Context(), t.provider, t.agent, t.session, t.userEmail, t.poolModel, tried, false, !claudeExtraUsageRetried)
 			} else {
-				nextAccount, pickErr = t.server.oauthRetryCandidate(req.Context(), t.provider, t.agent, t.session, t.userEmail, t.poolModel, tried, t.fableFallback != nil, !claudeExtraUsageRetried)
+				nextAccount, pickErr = t.server.oauthRetryCandidate(req.Context(), t.provider, t.agent, t.session, t.userEmail, t.poolModel, tried, false, !claudeExtraUsageRetried)
 			}
 		}
 		if pickErr != nil {
@@ -12746,12 +12670,9 @@ func (t usageLimitRetryTransport) RoundTrip(req *http.Request) (*http.Response, 
 			}
 			var poolErr *poolExhaustedError
 			if quota429 && errors.As(pickErr, &poolErr) {
-				if poolResponse, ok := t.claudePoolExhaustedResponse(response, attemptReq, accountID, "no_alternate_account"); ok {
+				if poolResponse, ok := t.claudePoolExhaustedResponse(response, attemptReq); ok {
 					return poolResponse, nil
 				}
-			}
-			if fallback, ok := t.fableFallbackResponse(response, accountID, "no_alternate_account"); ok {
-				return fallback, nil
 			}
 			t.logClaudeFailoverExhausted(response, accountID, "no_alternate_account", attempt, maxAttempts, len(tried))
 			return response, nil

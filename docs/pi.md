@@ -7,6 +7,35 @@ the supported operations and `GET /api/v2/capabilities` for client interfaces.
 This release supports pool credentials. Broker and lease clients continue
 using their existing routes.
 
+## Integrating pi-ai
+
+The [OpenAPI document](../internal/proxy/v2.openapi.json) describes the
+released surface. Use the existing pool URL, such as
+`https://subrouter.loreland.org/api/v2`. Pass the bearer credential in a
+header. Never put the credential in a query string.
+
+1. Read the `data` array from `GET /models`. Group rows by `(api, base_path)`
+   when registering SDK clients. Display one picker entry per canonical ID.
+2. Join the SDK base with string concatenation after trimming a trailing slash
+   from the configured base. A leading slash passed to `new URL` would drop
+   `/api/v2`. OpenAI appends the operation directly. Anthropic adds its own
+   `/v1` and may send `?beta=true`.
+3. Forward the caller's session ID in `X-Subrouter-Session`. Omit account,
+   preferred account, provider and model override headers. Keep previous
+   reasoning and tool history intact across turns. Never resume a broken
+   stream by trying a different backend.
+4. Index `GET /usage` by `accounts[].id`. Join each model's `quota[]` to
+   the matching account and window using `account_id` and `window_id`.
+   Use the opaque ID itself in the UI. A serving account can have zero
+   remaining quota. There is no separate display label.
+
+For example, this native body goes to `POST /c/openai/chat/completions`
+relative to the v2 base.
+
+```json
+{"model":"k3","stream":true,"messages":[{"role":"user","content":"Hello"}]}
+```
+
 ## Choose a model
 
 Read `GET /api/v2/models` and select a row by ID or alias. Store the canonical
@@ -39,6 +68,22 @@ Use pi-ai's `onResponse` hook for `X-Subrouter-Account-ID` and
 empty-choices chunk before `[DONE]`. Messages and Responses carry it in
 the terminal event. A broken stream ends in an error. Treat an EOF without
 a terminal event as a failure.
+
+The terminal event's `subrouter` field has this shape. Values are illustrative.
+
+```json
+{
+  "request_id": "example",
+  "account_id": "k7m4xp2n",
+  "cost": {"kind": "unknown", "debits": []}
+}
+```
+
+The SDK's normalized message can discard this field. The HTTP header
+`X-Subrouter-Cost: pending` means the final event carries the result.
+For an HTTP error read `error.code` and the sibling `subrouter` object.
+Honor `Retry-After` on quota errors. The first test build can also send
+a 503 with this header when it detects an exhausted pool before sending.
 
 Account IDs are opaque eight-character strings. A local refusal can have
 no account and `no_charge`. An API credit estimate carries its unit and

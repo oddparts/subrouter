@@ -18,16 +18,13 @@ The second shows which limits qualify for a reset. The third shows the
 account's remaining credit and expiration. Each command requires the
 corresponding permission on the selected server.
 
-Ordinary pool views use API v2 account IDs in quota snapshots and exact
-session lookups when advertised. An opaque ID identifies a session's
-last observed account. Legacy Claude launch preferences require the
-server's internal account selector.
+Pool status uses API v2 account IDs when available. Use `sr sessions`
+to read assignments from the selected server.
 
-Operator status reads its detailed account view for profile names,
-grants and serving holds. `sr status --refresh` requests quota
-collection through the established usage endpoint. `sr spend` and the
-status spend sections use the legacy summary for all-time totals. The
-v2 cost report covers time ranges up to 30 days.
+Operator status shows profile names, grants and serving holds.
+`sr status --refresh` requests fresh provider quota and can update the
+prepaid Claude balance from a local Claude website session. The client
+sends only the balance to the server.
 
 The CLI checks legacy health for API v2 support and reads capabilities
 under the current credentials. For commands that have both versions, an

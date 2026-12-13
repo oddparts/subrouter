@@ -579,10 +579,8 @@ lists. Use opaque IDs even in nested snapshots.
 | /traffic | How many requests and responses of each status were observed? |
 | /streams | How often did streams terminate early? |
 | /metrics | Prometheus exposition for existing counters with bounded label cardinality |
-| /transcript-stats | How much transcript data is retained? |
+| /transcript-stats | How many transcript events were dropped? |
 
-Detailed transcripts contain private content. Keep the existing restricted
-reader and dashboard outside the general API. Do not create a second route
-to conversation bodies. Keep deployment controls on their existing trusted
-interfaces. The existing dashboard, transcript reader, rollout controls, migration and
-broker endpoints keep their original paths and access checks.
+Detailed transcripts contain private content. Use the restricted
+`/_subrouter/transcripts` endpoints to inspect them. Deployment controls
+remain on the interfaces described in the [production guide](production.md).

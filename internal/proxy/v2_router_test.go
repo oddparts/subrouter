@@ -35,7 +35,7 @@ func TestV2RouteContract(t *testing.T) {
 			}
 		}
 	}
-	const expectedOperations = 63
+	const expectedOperations = 62
 	if seen != len(v2Routes) || seen != expectedOperations {
 		t.Errorf("registered %d, documented %d, want %d", len(v2Routes), seen, expectedOperations)
 	}

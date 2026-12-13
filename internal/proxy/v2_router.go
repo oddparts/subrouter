@@ -91,7 +91,6 @@ func init() {
 		{"GET", "/admin/imports", "import", "", Server.v2Imports},
 		{"POST", "/admin/imports", "import", "", Server.v2Imports},
 		{"POST", "/admin/accounts/{id}/qwen-console", "import", "", Server.v2Imports},
-		{"POST", "/admin/accounts/{id}/claude-web-balance", "manage", "", Server.v2Imports},
 
 		{"GET", "/admin/accounts/{id}/credit", "read", "", Server.v2Billing},
 		{"PUT", "/admin/accounts/{id}/credit", "manage", "", Server.v2Billing},

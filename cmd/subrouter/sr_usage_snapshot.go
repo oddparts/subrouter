@@ -41,12 +41,7 @@ func (r srRunner) fetchUsageRowsRefresh(ctx context.Context) ([]srUsageRow, erro
 	if err != nil {
 		return nil, err
 	}
-	rows, err := r.localUsageRows(statuses)
-	if err != nil {
-		return nil, err
-	}
-	enrichClaudeRowsWithWebBalancesForStatus(withSRObservationRefresh(ctx, true), rows)
-	return rows, nil
+	return r.localUsageRows(statuses)
 }
 
 func (r srRunner) localUsageRows(statuses []proxy.AccountUsageStatus) ([]srUsageRow, error) {

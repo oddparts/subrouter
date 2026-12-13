@@ -913,7 +913,7 @@ func (r srRunner) serverStatusFor(ctx context.Context, server srServerConfig) er
 	ctx, cancel := context.WithCancel(withSRV2Discovery(ctx))
 	defer cancel()
 	// The trailing sections are independent server reads. Start them now so
-	// they overlap the usage fetch and the Claude balance enrichment instead
+	// they overlap the usage fetch instead
 	// of adding one round trip each after the table prints.
 	sections := r.startServerStatusSections(ctx, server,
 		srRunner.printDeploymentVisibilityStatus,
@@ -926,7 +926,6 @@ func (r srRunner) serverStatusFor(ctx context.Context, server srServerConfig) er
 	}
 	if available {
 		rows := usageRowsFromServerUsageStatuses(usage)
-		fresh := enrichClaudeRowsWithWebBalancesForStatus(ctx, rows)
 		fmt.Fprintln(r.out, r.serverHeading(server))
 		displayUsageRowsPerGroup(r.out, rows)
 		printAccountCountSummary(r.out, rows)
@@ -934,7 +933,6 @@ func (r srRunner) serverStatusFor(ctx context.Context, server srServerConfig) er
 			<-section.done
 			_, _ = r.out.Write(section.out.Bytes())
 		}
-		r.pushClaudeWebBalances(ctx, server, fresh)
 		return nil
 	}
 	res, err := r.fetchServerAccountsResponse(ctx, server)
@@ -1805,44 +1803,6 @@ func serverAdminToken(server srServerConfig) string {
 func addServerBearer(req *http.Request, token string) {
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
-	}
-}
-
-// pushClaudeWebBalances fans freshly fetched Claude prepaid balances out to
-// the server so clients without a local claude.ai web session still see them
-// in usage-status. Display-only: every failure is silent, and the whole push
-// runs under its own short timeout off the status display path.
-func (r srRunner) pushClaudeWebBalances(ctx context.Context, server srServerConfig, balances map[string]float64) {
-	if len(balances) == 0 {
-		return
-	}
-	baseURL, err := protectedServerControlBaseURL(server)
-	if err != nil {
-		return
-	}
-	secured, err := r.securedRequestClientForServer(server, baseURL, 2*time.Second)
-	if err != nil {
-		return
-	}
-	pushCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	for email, cents := range balances {
-		body, err := json.Marshal(map[string]any{"email": email, "balance_cents": cents})
-		if err != nil {
-			continue
-		}
-		req, err := http.NewRequestWithContext(pushCtx, http.MethodPost, baseURL+"/_subrouter/claude-web-balance", bytes.NewReader(body))
-		if err != nil {
-			continue
-		}
-		req.Header.Set("Content-Type", "application/json")
-		addServerAdminAuth(req, server)
-		res, err := secured.Do(req)
-		if err != nil {
-			continue
-		}
-		_, _ = io.Copy(io.Discard, res.Body)
-		res.Body.Close()
 	}
 }
 

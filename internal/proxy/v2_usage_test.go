@@ -190,12 +190,16 @@ func TestV2UsageRecentHistorySurvivesRestart(t *testing.T) {
 }
 
 func TestV2PrepaidBalanceWithoutQuotaWindow(t *testing.T) {
-	store := newClaudeWebBalanceStore(filepath.Join(t.TempDir(), "balances.json"))
-	if err := store.set("user@example.test", 365, "test"); err != nil {
-		t.Fatal(err)
+	balance := 365.0
+	a := accounts.Account{ID: "a", Provider: accounts.ProviderClaude, AuthMode: accounts.AuthModeOAuth}
+	s := Server{
+		Accounts: []accounts.Account{a},
+		v2IDs:    newV2Identities(""),
+		AccountRef: &AccountRef{usageStatusCache: []AccountUsageStatus{{
+			AccountStatus: AccountStatus{ID: a.ID, Provider: a.Provider},
+			ExtraUsage:    &accounts.ExtraUsageInfo{CreditsBalance: &balance},
+		}}},
 	}
-	a := accounts.Account{ID: "a", Email: "user@example.test", Provider: accounts.ProviderClaude, AuthMode: accounts.AuthModeOAuth, Token: "test"}
-	s := Server{Accounts: []accounts.Account{a}, v2IDs: newV2Identities(""), claudeWebBalances: store}
 	rows, err := s.piUsage(decorateAccountsWithDefaultPolicy(s.Accounts), nil, time.Now())
 	if err != nil || len(rows) != 1 || rows[0].PrepaidBalanceCents == nil || *rows[0].PrepaidBalanceCents != 365 || len(rows[0].Windows) != 0 {
 		t.Fatal("prepaid balance lost or synthesized a quota")

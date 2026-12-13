@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"slices"
 	"strings"
-	"time"
 
 	"oddparts.dev/subrouter/internal/accounts"
 	agentantigravity "oddparts.dev/subrouter/internal/agents/antigravity"
@@ -53,9 +52,6 @@ func (s Server) v2Imports(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case strings.HasSuffix(r.URL.Path, "/qwen-console"):
 		s.v2QwenConsole(w, r)
-		return
-	case strings.HasSuffix(r.URL.Path, "/claude-web-balance"):
-		s.v2ClaudeWebBalance(w, r)
 		return
 	}
 	if s.AccountRef == nil {
@@ -196,46 +192,6 @@ func (s Server) v2QwenConsole(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.AccountRef != nil {
 		s.AccountRef.InvalidateUsageStatusCache()
-	}
-	writeJSON(w, map[string]any{"ok": true, "account_id": id})
-}
-
-func (s Server) v2ClaudeWebBalance(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	selected, err := s.v2Account(r, id)
-	if err != nil {
-		v2ImportAccountError(w, err)
-		return
-	}
-	account := selected.Account
-	email := strings.ToLower(strings.TrimSpace(account.Email))
-	if account.Provider != accounts.ProviderClaude || account.AuthMode != accounts.AuthModeOAuth || !strings.Contains(email, "@") || len(email) > 254 {
-		piError(w, "", http.StatusUnprocessableEntity, "unsupported_action", "Balance observations require a Claude OAuth account with a known email")
-		return
-	}
-	if s.claudeWebBalances == nil {
-		piError(w, "", http.StatusServiceUnavailable, "balance_unavailable", "Balance storage is unavailable")
-		return
-	}
-	var input struct {
-		BalanceCents *float64  `json:"balance_cents"`
-		ObservedAt   time.Time `json:"observed_at"`
-	}
-	if err := v2Decode(r, &input, 1<<16); err != nil {
-		v2ImportDecodeError(w, err)
-		return
-	}
-	if input.BalanceCents == nil || *input.BalanceCents < 0 || input.ObservedAt.IsZero() || input.ObservedAt.After(s.claudeWebBalances.now().Add(5*time.Minute)) {
-		piError(w, "", http.StatusBadRequest, "invalid_request", "A nonnegative balance and a valid observation time are required")
-		return
-	}
-	if err := s.claudeWebBalances.save(email, *input.BalanceCents, "push", input.ObservedAt.UTC()); err != nil {
-		if errors.Is(err, errClaudeWebBalanceConflict) {
-			piError(w, "", http.StatusConflict, "balance_conflict", "A newer or conflicting balance was already recorded")
-		} else {
-			piError(w, "", http.StatusInternalServerError, "balance_write_failed", "Could not save the balance observation")
-		}
-		return
 	}
 	writeJSON(w, map[string]any{"ok": true, "account_id": id})
 }

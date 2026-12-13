@@ -19,14 +19,6 @@ func srObservationRefresh(ctx context.Context) bool {
 	return refresh
 }
 
-// Optional browser-backed telemetry is never collected just to render status.
-func enrichClaudeRowsWithWebBalancesForStatus(ctx context.Context, rows []srUsageRow) map[string]float64 {
-	if srObservationRefresh(ctx) {
-		return enrichClaudeRowsWithWebBalancesFresh(ctx, rows)
-	}
-	return nil
-}
-
 func usageGridObservationCell(row srUsageRow) usageGridCell {
 	meta := row.usageObservation
 	if meta == nil {

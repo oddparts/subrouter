@@ -549,7 +549,6 @@ a new operation. The server cannot return the original one-time key.
 | GET /imports | import | Supported import methods and current import availability |
 | POST /imports | import | Validated provider enrollment or tenant upload through the existing importer |
 | POST /accounts/{id}/qwen-console | import | Renew Qwen telemetry access for the selected account |
-| POST /accounts/{id}/claude-web-balance | manage | Numeric balance observation only. Browser cookies stay local. |
 | GET /accounts/{id}/credit | read | Read grant, spend, expiry and estimate source |
 | PUT /accounts/{id}/credit | manage | Set an absolute Claude API-key grant, expiry and optional spent amount |
 | GET /reset-credits | operator | Available provider reset credits |

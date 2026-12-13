@@ -22,9 +22,8 @@ Pool status uses API v2 account IDs when available. Use `sr sessions`
 to read assignments from the selected server.
 
 Operator status shows profile names, grants and serving holds.
-`sr status --refresh` requests fresh provider quota and can update the
-prepaid Claude balance from a local Claude website session. The client
-sends only the balance to the server.
+`sr status --refresh` requests fresh provider quota and shows provider-reported
+credit balances when available.
 
 The CLI checks legacy health for API v2 support and reads capabilities
 under the current credentials. For commands that have both versions, an

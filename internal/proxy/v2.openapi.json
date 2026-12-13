@@ -1225,38 +1225,6 @@
         }
       }
     },
-    "/admin/accounts/{id}/claude-web-balance": {
-      "post": {
-        "summary": "Numeric balance observation only. Browser cookies stay local.",
-        "x-permission": "manage",
-        "description": "Requires a Claude OAuth account. Observation timestamps may be at most five minutes in the future.",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/AccountID"
-            }
-          }
-        ],
-        "requestBody": {
-          "$ref": "#/components/requestBodies/Balance"
-        },
-        "responses": {
-          "200": {
-            "$ref": "#/components/responses/AccountObservation"
-          },
-          "409": {
-            "$ref": "#/components/responses/Error",
-            "description": "A newer or conflicting observation already exists"
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        }
-      }
-    },
     "/admin/accounts/{id}/credit": {
       "get": {
         "summary": "Read grant, spend, expiry and estimate source",
@@ -1928,17 +1896,6 @@
           "application/json": {
             "schema": {
               "$ref": "#/components/schemas/Refresh"
-            }
-          }
-        }
-      },
-      "Balance": {
-        "required": true,
-        "description": "JSON body up to 64 KiB",
-        "content": {
-          "application/json": {
-            "schema": {
-              "$ref": "#/components/schemas/Balance"
             }
           }
         }
@@ -4714,23 +4671,6 @@
                 }
               }
             }
-          }
-        }
-      },
-      "Balance": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "balance_cents",
-          "observed_at"
-        ],
-        "properties": {
-          "balance_cents": {
-            "type": "number",
-            "minimum": 0
-          },
-          "observed_at": {
-            "$ref": "#/components/schemas/Date"
           }
         }
       },

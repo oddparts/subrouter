@@ -207,9 +207,6 @@ type Server struct {
 	codexWebSocketTurnRetryDelay func(attempt int) time.Duration
 	codexPersistLoops            *codexPersistLoops
 	codexShedding                *codexSheddingTracker
-	// claudeWebBalances holds CLI-pushed Claude prepaid balances for the
-	// usage-status overlay; initialized in Handler from the account store dir.
-	claudeWebBalances *claudeWebBalanceStore
 	// claudeCosts holds Claude API-credit grants, metered spend, pacing, and
 	// revoked OAuth credentials (claude_credit_state.go). Nil disables
 	// credit pacing; keys then route in their ordinary tier.
@@ -3121,9 +3118,6 @@ func (s Server) initHandler() Server {
 	if s.retryStatuses == nil {
 		s.retryStatuses = newRetryStatusRegistry()
 	}
-	if s.claudeWebBalances == nil && s.AccountRef != nil {
-		s.claudeWebBalances = newClaudeWebBalanceStore(filepath.Join(s.AccountRef.store.Dir, "claude-web-balances.json"))
-	}
 	if s.claudeCosts == nil && s.AccountRef != nil {
 		s.claudeCosts = s.AccountRef.claudeCostStore()
 		if s.claudeCosts == nil {
@@ -3177,7 +3171,6 @@ func (s Server) registerLegacyAPI(mux *http.ServeMux) {
 	mux.HandleFunc("/_subrouter/accounts/", s.requireAdmin(s.handleAccountPolicy))
 	mux.HandleFunc("/_subrouter/account-status", s.requireAdmin(s.handleAccountStatus))
 	mux.HandleFunc("/_subrouter/usage-status", s.requireAdmin(s.handleUsageStatus))
-	mux.HandleFunc("/_subrouter/claude-web-balance", s.requireAdmin(s.handleClaudeWebBalance))
 	mux.HandleFunc("/_subrouter/claude-key-credit", s.requireAdmin(s.handleClaudeKeyCredit))
 	mux.HandleFunc("/_subrouter/qwen-console", s.requireAccountImportAuth(s.handleQwenConsoleImport))
 	mux.HandleFunc("/_subrouter/rate-limit-reset", s.requireAdmin(s.handleRateLimitReset))
@@ -3777,7 +3770,7 @@ func (s Server) handleUsageStatus(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		statuses = s.withObservationMetadata(statuses)
-		writeStatuses(s.withCodexCapacityMarks(s.withClaudeCostTiers(s.AccountRef.withResetAdvice(withWeeklyCooked(s.withSessionActivity(s.withSessionCounts(s.withRequestTimeExhaustionWindows(s.withClaudeWebBalances(statuses)))))))))
+		writeStatuses(s.withCodexCapacityMarks(s.withClaudeCostTiers(s.AccountRef.withResetAdvice(withWeeklyCooked(s.withSessionActivity(s.withSessionCounts(s.withRequestTimeExhaustionWindows(statuses))))))))
 		return
 	}
 	accounts := s.accountListContext(r.Context())

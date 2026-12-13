@@ -222,7 +222,7 @@ func (s Server) v2Discovery(w http.ResponseWriter, r *http.Request, usageOnly bo
 	var partial bool
 	requestedID := r.PathValue("id")
 	switch {
-	case usageOnly:
+	case usageOnly && (r.URL.Query().Get("snapshot") == "1" || !s.v2Allowed(r, v2Route{permission: "pool"})):
 		models, partial = s.piCachedCatalog(r)
 	case requestedID == "":
 		models, partial = s.piCatalog(r)

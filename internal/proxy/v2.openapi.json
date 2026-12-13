@@ -839,6 +839,15 @@
         "x-permission": "read",
         "parameters": [
           {
+            "in": "query",
+            "name": "snapshot",
+            "description": "Use cached model observations only. Without pool access this is always enabled. Quota readings always come from the latest sweep.",
+            "schema": {
+              "type": "string",
+              "enum": ["1"]
+            }
+          },
+          {
             "$ref": "#/components/parameters/IfNoneMatch"
           }
         ],

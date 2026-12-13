@@ -113,7 +113,7 @@ func TestSRV2StatusUsesAdvertisedSnapshotAndKeepsLegacyPrivilege(t *testing.T) {
 	if err != nil || !ok || len(statuses) != 1 || statuses[0].Email != "visible@example.com" {
 		t.Fatalf("privileged snapshot = %v, %v, %v", statuses, ok, err)
 	}
-	want := []string{"/_subrouter/health", "/api/v2/capabilities", "/api/v2/usage", "/_subrouter/usage-status?snapshot=1"}
+	want := []string{"/_subrouter/health", "/api/v2/capabilities", "/api/v2/usage?snapshot=1", "/_subrouter/usage-status?snapshot=1"}
 	if !reflect.DeepEqual(requests, want) {
 		t.Fatalf("requests = %v, want %v", requests, want)
 	}

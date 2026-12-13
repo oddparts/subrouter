@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -35,6 +36,9 @@ func piRequest(h http.Handler, path, body string) *httptest.ResponseRecorder {
 func TestPiCatalogAndNativeStreams(t *testing.T) {
 	var lists, calls atomic.Int32
 	chat := func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/qwen/v1/chat/completions" && session.ExtractModel(r, 4096) != "qwen4-max" {
+			t.Error("expected the stable Qwen wire ID")
+		}
 		n := calls.Add(1)
 		w.Header().Set("Content-Type", "text/event-stream")
 		io.WriteString(w, "data: {\"choices\":[]}\n\n")
@@ -55,7 +59,7 @@ func TestPiCatalogAndNativeStreams(t *testing.T) {
 			}
 		},
 		"/kimi/v1/models":           jsonHandler(`{"data":[{"id":"k3"}]}`),
-		"/qwen/v1/models":           jsonHandler(`{"data":[{"id":"qwen4-max"},{"id":"qwen4.0-max-preview"},{"id":"qwen4-max-preview"}]}`),
+		"/qwen/v1/models":           jsonHandler(`{"data":[{"id":"qwen4-max-preview"},{"id":"qwen4.0-max-preview"},{"id":"qwen4-max"}]}`),
 		"/qwen/v1/chat/completions": chat,
 		"/kimi/v1/chat/completions": chat,
 		"/codex/responses": func(w http.ResponseWriter, r *http.Request) {
@@ -81,7 +85,7 @@ func TestPiCatalogAndNativeStreams(t *testing.T) {
 		Data    []piModel
 		Partial bool
 	}
-	if json.Unmarshal(w.Body.Bytes(), &result) != nil || result.Partial || len(result.Data) != 5 || result.Data[0].ID != "gpt-6.3-astra" || result.Data[0].Context != 40000 || len(result.Data[4].Aliases) != 1 {
+	if json.Unmarshal(w.Body.Bytes(), &result) != nil || result.Partial || len(result.Data) != 4 || result.Data[0].ID != "gpt-6.3-astra" || result.Data[0].Context != 40000 {
 		up.mu.Lock()
 		defer up.mu.Unlock()
 		for path := range up.bodies {
@@ -89,10 +93,14 @@ func TestPiCatalogAndNativeStreams(t *testing.T) {
 		}
 		t.Fatalf("catalog status %d %s", w.Code, w.Body.String())
 	}
+	qwen := slices.IndexFunc(result.Data, func(model piModel) bool { return model.ID == "qwen4-max" })
+	if qwen < 0 || !slices.Contains(result.Data[qwen].Aliases, "qwen4-max-preview") || !slices.Contains(result.Data[qwen].Aliases, "qwen4.0-max-preview") {
+		t.Fatalf("Qwen catalog aliases = %#v", result.Data)
+	}
 	if len(store.All()) != 0 {
 		t.Error("discovery created a session")
 	}
-	for i, model := range []string{"qwen4-max", "k3", "k3"} {
+	for i, model := range []string{"qwen4-max-preview", "k3", "k3"} {
 		w = piRequest(h, "c/openai/chat/completions", `{"model":"`+model+`","messages":[],"stream":true}`)
 		if w.Code != 200 || !publicAccountPattern.MatchString(w.Header().Get("X-Subrouter-Account-ID")) || w.Header().Get("X-Subrouter-Account-Label") != "" || !strings.Contains(w.Body.String(), `"subrouter"`) || strings.Contains(w.Body.String(), "interrupted") != (i == 2) {
 			t.Fatalf("%s status %d account %q body %s", model, w.Code, w.Header().Get("X-Subrouter-Account-ID"), w.Body.String())

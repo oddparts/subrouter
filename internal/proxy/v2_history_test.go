@@ -75,7 +75,7 @@ func TestV2AccountHistoryRetainsBucketsAcrossRestart(t *testing.T) {
 	if len(readings) != 3 || *readings[0].Used != 12 || *readings[1].Used != 21 || *readings[2].Used != 34 {
 		t.Fatalf("unexpected 30-day buckets or inclusion of the exclusive end: %s", w.Body.String())
 	}
-	w = piRequest(h, "usage", "")
+	w = piRequest(h, "usage?snapshot=1", "")
 	var current struct {
 		Accounts []piAccount `json:"accounts"`
 	}

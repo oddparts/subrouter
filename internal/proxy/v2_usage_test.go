@@ -100,7 +100,7 @@ func TestV2UsageWireFields(t *testing.T) {
 	})
 	a := accounts.Account{ID: "private@example.com", Email: "private@example.com", Label: "Private label", Provider: accounts.ProviderKimi, AuthMode: accounts.AuthModeAPIKey, Token: "test-key"}
 	h := Server{Accounts: []accounts.Account{a}, KimiUpstream: up.url(t, "/kimi"), Sessions: newSessionStore(t), MaxBodyBytes: 1 << 20}.Handler()
-	w := piRequest(h, "usage", "")
+	w := piRequest(h, "usage?snapshot=1", "")
 	if w.Code != http.StatusOK {
 		t.Fatalf("usage status %d: %s", w.Code, w.Body.String())
 	}
@@ -122,24 +122,28 @@ func TestV2UsageWireFields(t *testing.T) {
 		t.Error("usage disclosed personal account data")
 	}
 	if modelLists.Load() != 0 {
-		t.Fatal("usage read triggered upstream model discovery")
+		t.Fatal("snapshot read triggered upstream model discovery")
 	}
+	checkUsage := func() {
+		t.Helper()
+		w := piRequest(h, "usage", "")
+		var usage struct{ Accounts []piAccount }
+		if err := json.Unmarshal(w.Body.Bytes(), &usage); err != nil || w.Code != http.StatusOK ||
+			len(usage.Accounts) != 1 || len(usage.Accounts[0].Models) != 1 || usage.Accounts[0].Models[0] != "k3" ||
+			usage.Accounts[0].ModelsAsOf == nil || modelLists.Load() != 1 {
+			t.Fatalf("usage did not expose the account model: status %d, lists %d, err %v", w.Code, modelLists.Load(), err)
+		}
+	}
+	checkUsage()
 	var catalog struct {
 		Data []piModel `json:"data"`
 	}
 	w = piRequest(h, "models", "")
 	if err := json.Unmarshal(w.Body.Bytes(), &catalog); err != nil || w.Code != http.StatusOK ||
-		modelLists.Load() == 0 || len(catalog.Data) != 1 || catalog.Data[0].ID != "k3" {
-		t.Fatalf("catalog fixture did not observe a model, status %d: %s", w.Code, w.Body.String())
+		modelLists.Load() != 1 || len(catalog.Data) != 1 || catalog.Data[0].ID != "k3" {
+		t.Fatalf("unexpected catalog: status %d, lists %d", w.Code, modelLists.Load())
 	}
-	w = piRequest(h, "usage", "")
-	var warm struct {
-		Accounts []piAccount `json:"accounts"`
-	}
-	if err := json.Unmarshal(w.Body.Bytes(), &warm); err != nil || len(warm.Accounts) != 1 ||
-		len(warm.Accounts[0].Models) != 1 || warm.Accounts[0].Models[0] != "k3" || warm.Accounts[0].ModelsAsOf == nil {
-		t.Fatalf("usage did not expose the cached model observation, status %d: %s", w.Code, w.Body.String())
-	}
+	checkUsage()
 }
 
 func TestV2UsageRecentHistorySurvivesRestart(t *testing.T) {

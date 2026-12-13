@@ -60,24 +60,52 @@ func TestV2ModelNamesDisambiguateNewCollisionsDeterministically(t *testing.T) {
 	}
 }
 
-func TestV2ModelNamesUseOnlyVerifiedQwenVariant(t *testing.T) {
+func TestV2ModelNamesUseOnlyVerifiedQwenAliases(t *testing.T) {
 	names := newV2ModelNames("")
 	qwen, err := names.assign([]v2ModelNameInput{
 		{publisher: "qwen", wireID: "qwen4-max-preview"},
 		{publisher: "qwen", wireID: "qwen4.0-max-preview"},
 		{publisher: "qwen", wireID: "qwen4-max"},
+		{publisher: "lookalike", wireID: "qwen4-max-preview"},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if qwen[0].id != "qwen4-max-preview" || qwen[1].id != qwen[0].id || qwen[2].id != "qwen4-max" {
+	if qwen[0].id != "qwen4-max" || qwen[1].id != qwen[0].id || qwen[2].id != qwen[0].id || qwen[3].id == qwen[0].id {
 		t.Fatalf("Qwen exact variant map = %#v", qwen)
 	}
-	if names.resolve("qwen4.0-max-preview") != "qwen4-max-preview" {
-		t.Fatal("verified Qwen spelling did not resolve")
+	if names.resolve("qwen4-max") != "qwen4-max" || names.resolve("qwen4-max-preview") != "qwen4-max-preview" {
+		t.Fatal("Qwen alias replaced a registered lookalike ID")
 	}
-	if names.resolve("qwen4-max") != "qwen4-max" {
-		t.Fatal("distinct Qwen model was merged")
+	withoutLookalike := newV2ModelNames("")
+	if _, err := withoutLookalike.assign([]v2ModelNameInput{{publisher: "qwen", wireID: "qwen4-max"}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, alias := range []string{"qwen4-max-preview", "qwen4.0-max-preview"} {
+		if withoutLookalike.resolve(alias) != "qwen4-max" {
+			t.Fatalf("verified Qwen spelling %q did not resolve", alias)
+		}
+	}
+}
+
+func TestV2ModelNamesMigrateStoredQwenPreviewAliases(t *testing.T) {
+	data := emptyV2ModelNamesData()
+	oldKey := v2ModelNameSourceKey("qwen", "qwen4-max-preview")
+	data.Names[oldKey] = "qwen4-max-preview"
+	data.Names[v2ModelNameSourceKey("qwen", "qwen4-max")] = "qwen4-max"
+	data.Aliases[v2ModelAliasKey("qwen4-max-preview")] = "qwen4-max-preview"
+	data.Aliases[v2ModelAliasKey("qwen4.0-max-preview")] = "qwen4-max-preview"
+	got, err := assignV2ModelNames(&data, []v2ModelNameInput{{publisher: "qwen", wireID: "qwen4.0-max-preview"}}, []string{v2ModelNameSourceKey("qwen", "qwen4-max")}, []string{"qwen4-max"})
+	if err != nil || got[0].id != "qwen4-max" {
+		t.Fatalf("migrated Qwen name = %#v err=%v", got, err)
+	}
+	if _, exists := data.Names[oldKey]; exists {
+		t.Fatal("legacy Qwen source mapping was not replaced")
+	}
+	for _, alias := range []string{"qwen4-max-preview", "qwen4.0-max-preview"} {
+		if data.Aliases[v2ModelAliasKey(alias)] != "qwen4-max" {
+			t.Fatalf("stored alias %q was not migrated", alias)
+		}
 	}
 }
 
@@ -143,7 +171,7 @@ func TestV2ModelStoreErrorDoesNotPublishNames(t *testing.T) {
 	if _, err := names.assign(inputs); err != nil {
 		t.Fatal(err)
 	}
-	if got := names.resolve("qwen4.0-max-preview"); got != "qwen4-max-preview" {
+	if got := names.resolve("qwen4.0-max-preview"); got != "qwen4-max" {
 		t.Fatalf("old spelling resolved to %q", got)
 	}
 }

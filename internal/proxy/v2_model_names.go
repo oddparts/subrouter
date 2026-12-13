@@ -71,8 +71,8 @@ func piModelPublisher(route claudeCodeRoute) string {
 }
 
 func v2CanonicalModelID(publisher, wireID string) string {
-	if publisher == "qwen" && wireID == "qwen4.0-max-preview" {
-		return "qwen4-max-preview"
+	if publisher == "qwen" && (wireID == "qwen4-max-preview" || wireID == "qwen4.0-max-preview") {
+		return "qwen4-max"
 	}
 	return wireID
 }
@@ -162,8 +162,8 @@ func normalizeV2ModelNameInput(input v2ModelNameInput) (v2ModelNameInput, error)
 	if canonicalID != input.wireID {
 		input.aliases = append(input.aliases, input.wireID)
 	}
-	if input.publisher == "qwen" && canonicalID == "qwen4-max-preview" {
-		input.aliases = append(input.aliases, "qwen4.0-max-preview")
+	if input.publisher == "qwen" && canonicalID == "qwen4-max" {
+		input.aliases = append(input.aliases, "qwen4-max-preview", "qwen4.0-max-preview")
 	}
 	input.wireID = canonicalID
 	aliases := make([]string, 0, len(input.aliases))
@@ -268,6 +268,7 @@ func assignV2ModelNames(data *v2ModelNamesData, inputs []v2ModelNameInput, keys,
 			reserved[id] = key
 		}
 	}
+	migrateV2QwenPreviewName(data, reserved)
 	if len(data.Names) > v2ModelNameMaxEntries {
 		return nil, errors.New("v2 model name store is full")
 	}
@@ -281,7 +282,7 @@ func assignV2ModelNames(data *v2ModelNamesData, inputs []v2ModelNameInput, keys,
 		if id != baseIDs[i] {
 			aliases = append(aliases, input.publisher+"/"+input.wireID)
 		}
-		aliases = slices.DeleteFunc(aliases, func(alias string) bool { return alias == id })
+		aliases = slices.DeleteFunc(aliases, func(alias string) bool { return reserved[alias] != "" })
 		aliases = slices.Compact(slices.Sorted(slices.Values(aliases)))
 		for _, alias := range aliases {
 			aliasKey := v2ModelAliasKey(alias)
@@ -297,6 +298,23 @@ func assignV2ModelNames(data *v2ModelNamesData, inputs []v2ModelNameInput, keys,
 		return nil, errors.New("v2 model alias store is full")
 	}
 	return out, nil
+}
+
+func migrateV2QwenPreviewName(data *v2ModelNamesData, reserved map[string]string) {
+	oldKey := v2ModelNameSourceKey("qwen", "qwen4-max-preview")
+	oldID := data.Names[oldKey]
+	id := data.Names[v2ModelNameSourceKey("qwen", "qwen4-max")]
+	if oldID == "" || id == "" {
+		return
+	}
+	delete(data.Names, oldKey)
+	delete(reserved, oldID)
+	data.Aliases[v2ModelAliasKey(oldID)] = id
+	for key, target := range data.Aliases {
+		if target == oldID {
+			data.Aliases[key] = id
+		}
+	}
 }
 
 func (s *v2ModelNames) resolve(name string) string {

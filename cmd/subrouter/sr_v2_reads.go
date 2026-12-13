@@ -157,7 +157,7 @@ func (c *srV2Client) fetchUsage(ctx context.Context) ([]remoteServerUsageStatus,
 		AsOf     time.Time     `json:"as_of"`
 		Accounts []srV2Account `json:"accounts"`
 	}
-	if err := c.do(ctx, http.MethodGet, srV2Usage, nil, &snapshot); err != nil {
+	if err := c.do(ctx, http.MethodGet, srV2Usage+"?snapshot=1", nil, &snapshot); err != nil {
 		return nil, err
 	}
 	if snapshot.Accounts == nil || snapshot.AsOf.IsZero() {

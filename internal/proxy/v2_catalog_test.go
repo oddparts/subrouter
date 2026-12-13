@@ -82,12 +82,12 @@ func TestV2PiCatalogPublishesNativeOperationAndModelFacts(t *testing.T) {
 		})
 	}
 
-	qwen := piMetadata(tests[0].row, tests[0].route, "qwen4-max-preview")
-	named, err := newV2ModelNames("").assign([]v2ModelNameInput{{publisher: "qwen", wireID: qwen.ID}})
-	if err != nil || !slices.Contains(named[0].aliases, "qwen4.0-max-preview") {
+	qwen := piMetadata(tests[0].row, tests[0].route, "qwen4-max")
+	named, err := newV2ModelNames("").assign([]v2ModelNameInput{{publisher: "qwen", wireID: "qwen4.0-max-preview"}})
+	if err != nil || named[0].id != qwen.ID || !slices.Contains(named[0].aliases, "qwen4-max-preview") || !slices.Contains(named[0].aliases, "qwen4.0-max-preview") {
 		t.Fatalf("Qwen aliases = %#v err=%v", named, err)
 	}
-	if qwen.Family != "qwen-max-preview" || !slices.Equal(qwen.Version, []int{4, 0}) {
+	if qwen.Family != "qwen*-max" || !slices.Equal(qwen.Version, []int{4}) {
 		t.Fatalf("Qwen family/version = %q %#v", qwen.Family, qwen.Version)
 	}
 	if qwen.Settings["supportsDeveloperRole"] != false || qwen.Settings["supportsReasoningEffort"] != false || qwen.Settings["thinkingFormat"] != "qwen" {

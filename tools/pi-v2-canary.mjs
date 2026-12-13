@@ -7,18 +7,25 @@ const interfaces = new Map([
 
 export async function registerV2(pi, read) {
   if (!(await read("/_subrouter/health")).api_v2) throw Error("Subrouter v2 is not available");
+  const report = process.env.PI_V2_CANARY_REPORT === "1";
+  if (report) {
+    const { accounts } = await read("/api/v2/usage");
+    const supported = accounts.filter(a => a.models?.length).length;
+    console.log("V2 initial usage " + JSON.stringify({accounts:accounts.length, accountsWithModels:supported}));
+  }
   const { data } = await read("/api/v2/models");
   const { accounts } = await read("/api/v2/usage");
   if (!accounts.length || accounts.some(a => !/^[0-9abcdefghjkmnpqrstvwxyz]{8}$/.test(a.id) || !Array.isArray(a.windows))) {
     throw Error("Invalid v2 usage inventory");
   }
   if (!data.length || new Set(data.map(m => m.id)).size !== data.length) throw Error("Invalid model inventory");
-  if (process.env.PI_V2_CANARY_REPORT === "1") {
+  if (report) {
+    const summary = summarize(data, accounts);
     const spec = await read("/api/v2/openapi.json");
     const capabilities = await read("/api/v2/capabilities");
     const advertised = capabilities.operations.map(op => op.split(" ")[1]);
     if (advertised.some(path=>!spec.paths[path])) throw Error("unpublished operation");
-    console.log("V2 report " + JSON.stringify({...summarize(data, accounts), paths:Object.keys(spec.paths).length}));
+    console.log("V2 report " + JSON.stringify({...summary, paths:Object.keys(spec.paths).length}));
   }
   if (process.env.PI_V2_CANARY_CHAT === "1") {
     for (const model of ["k3","qwen4-max"]) console.log("V2 chat " + JSON.stringify(await probeChat(model,accounts)));
@@ -64,11 +71,13 @@ export function summarize(data, accounts) {
   const windows = accounts.flatMap(a => a.windows);
   return {
     models:data.length, accounts:accounts.length,
+    accountsWithModels:accounts.filter(a => a.models?.length).length,
     uniqueAccounts:new Set(accounts.map(a => a.id)).size,
     windows:windows.length, readings:windows.reduce((n,w) => n+(w.readings?.length ?? 0),0),
     astra:data.filter(m => m.id === "gpt-6.3-astra").length,
     preview:data.filter(m => /^qwen4(\.0)?-max-preview$/.test(m.id)).length,
-    previewAlias:data.some(m => m.id === "qwen4-max-preview" && m.aliases?.includes("qwen4.0-max-preview")),
+    previewAlias:data.some(m => m.id === "qwen4-max" &&
+      ["qwen4-max-preview","qwen4.0-max-preview"].every(id => m.aliases?.includes(id))),
     qwen:accounts.filter(a => ["qwen","qwen-token","qwen-oauth"].includes(a.pool)).map(a => ({
       pool:a.pool, state:a.state, supportsMax:a.models?.includes("qwen4-max") ?? null,
       windows:a.windows.map(({remaining,unit,reset_at})=>({remaining,unit,reset_at})),

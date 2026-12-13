@@ -38,8 +38,10 @@ test("the installed client gets native SDK bases and the registered chat flags",
 test("usage report matches native IDs without exposing identities", async () => {
   const { summarize } = await import("./pi-v2-canary.mjs");
   const accounts = [{id:"k7m4xp2n",state:"serving",pool:"qwen-token",models:["qwen4-max"],windows:[{id:"weekly",remaining:0,unit:"percentage_point",reset_at:"2026-12-15T00:00:00Z",readings:[{}]}]}];
-  const report = summarize([{id:"qwen4-max"},{id:"gpt-6.3-astra"}],accounts);
+  const report = summarize([{id:"qwen4-max",aliases:["qwen4-max-preview","qwen4.0-max-preview"]},{id:"gpt-6.3-astra"}],accounts);
   assert.equal(report.accounts,1);
+  assert.equal(report.accountsWithModels,1);
+  assert.equal(report.previewAlias,true);
   assert.equal(report.readings,1);
   assert.equal(report.astra,1);
   assert.equal(report.qwen[0].windows[0].remaining,0);

@@ -96,8 +96,10 @@ the same authentication to look up a missing final receipt. Never log it.
 If `GET /events` is available, use its notifications to recheck the catalog
 and usage. A `resync` event means refresh both.
 
-Read `GET /api/v2/usage` after discovery. It uses the cached catalog and
-usage sweep. A cold or expired catalog leaves model support unknown.
+Read `GET /api/v2/usage` alongside discovery or on its own. Pool callers
+share the same model discovery as `GET /models`. Both reuse recent results.
+Usage windows come from the latest sweep. For a cache-only read, use
+`?snapshot=1`. A null `models` field means support is unknown.
 Each account has one state, its pool, plan, models and measured windows.
 Recent history contains up to 60 observations per window from the last
 hour, retained with the credential-bound usage snapshot. Compare rates only

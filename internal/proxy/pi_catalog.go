@@ -202,10 +202,6 @@ func piMetadata(row map[string]any, route claudeCodeRoute, id string) piModel {
 		Thinking: slices.Clone(facts.Efforts), Settings: map[string]any{}, Aliases: []string{}, Quota: []piQuota{},
 		allowed: piEligibility{},
 	}
-	if id == "qwen4-max-preview" {
-		m.Family = "qwen-max-preview"
-		m.Version = []int{4, 0}
-	}
 	if m.API == claudeCodeAPIChat {
 		m.Settings["supportsDeveloperRole"] = false
 	}
@@ -506,20 +502,28 @@ func (s Server) piCatalogRequest(r *http.Request, requestedID string) ([]piModel
 		}
 		binding := src.binding
 		binding.publicID = publicID
+		publisher := piModelPublisher(src.route)
+		positions := make(map[string]int)
 		for _, row := range src.rows {
 			name := cmp.Or(stringField(row, "id"), stringField(row, "slug"))
 			visibility := stringField(row, "visibility")
 			if name == "" || claudeCodeNotChat.MatchString(name) || visibility != "" && visibility != "list" {
 				continue
 			}
-			publisher := piModelPublisher(src.route)
 			id := v2CanonicalModelID(publisher, name)
 			if logical := s.claudeCodeLogical(r); logical != nil && logical.lease != nil && logical.lease.Model != "" && session.NormalizeModel(id) != logical.lease.Model {
 				continue
 			}
-			binding.model = name
-			candidates = append(candidates, modelCandidate{src: src, row: row, wireID: name, baseID: id, binding: binding})
-			nameInputs = append(nameInputs, v2ModelNameInput{publisher: publisher, wireID: name})
+			candidate := modelCandidate{src: src, row: row, wireID: name, baseID: id, binding: binding}
+			if pos, ok := positions[id]; ok {
+				if name == id {
+					candidates[pos] = candidate
+				}
+				continue
+			}
+			positions[id] = len(candidates)
+			candidates = append(candidates, candidate)
+			nameInputs = append(nameInputs, v2ModelNameInput{publisher: publisher, wireID: id})
 		}
 	}
 	namedModels, err := nameStore.assign(nameInputs)

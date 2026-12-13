@@ -238,9 +238,9 @@ Values below illustrate the schema and make no live entitlement claim.
 
 ```json
 {
-  "id": "qwen4-max-preview",
-  "display_name": "Qwen 4 Max Preview",
-  "aliases": ["qwen4.0-max-preview"],
+  "id": "qwen4-max",
+  "display_name": "Qwen 4 Max",
+  "aliases": ["qwen4-max-preview", "qwen4.0-max-preview"],
   "api": "openai-completions",
   "base_path": "/c/openai",
   "path": "/c/openai/chat/completions",
@@ -254,8 +254,8 @@ Values below illustrate the schema and make no live entitlement claim.
     "supportsReasoningEffort": false,
     "thinkingFormat": "qwen"
   },
-  "family": "qwen-max-preview",
-  "version": [4, 0],
+  "family": "qwen*-max",
+  "version": [4],
   "created_at": null,
   "quota": [
     {"account_id":"k7m4xp2n","window_id":"weekly","remaining_percent":62,
@@ -278,9 +278,10 @@ numeric version components within a family. Publish dates only with evidence.
   second one's access. Apply known plan restrictions and observed incompatibility.
 - Match on verified publisher, model family, variant, version, release channel
   and snapshot. Parse aliases with provider-specific rules before comparison.
-  For example, Qwen's known `4.0` and `4` spellings of Max Preview map to
-  `qwen4-max-preview`. Keep `qwen4-max`, other versions, dated releases and
-  different variants separate. Preserve each provider's accepted wire name.
+  Qwen's `qwen4-max-preview` and `qwen4.0-max-preview` resolve to
+  `qwen4-max`. Use the stable name when the account advertises it and
+  the account's own spelling otherwise. Other versions and dated releases
+  remain separate.
   Neither equal strings nor a similarity score prove equivalence. Treat fuzzy
   matches as candidates until a verified mapping or adapter rule resolves them.
 - Persist aliases for reads and writes. When distinct models collide, keep
@@ -443,8 +444,14 @@ Use a persistent random eight-character lowercase Crockford Base32 account ID
 such as `k7m4xp2n` throughout v2. Never include personal labels, email, key
 prefixes, vendor account IDs or credential fingerprints in account references.
 The `auth_mode` field describes authentication. Pool and plan describe
-the account separately. The example below shows one account in
-`GET /usage`. All values are illustrative.
+the account separately.
+
+For pool callers, `GET /usage` shares model discovery with `GET /models`.
+Use `GET /usage?snapshot=1` to skip discovery. Callers without pool access
+always get a cache-only read. Both modes use the latest quota readings.
+A null `models` field means support is unknown.
+
+The example below shows one account in `GET /usage`. All values are illustrative.
 
 ```json
 {

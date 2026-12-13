@@ -213,3 +213,42 @@ func TestV2TenantErrorsUseNativeEnvelope(t *testing.T) {
 		}
 	}
 }
+
+func TestV2WorksWithoutLegacyPublicRoutes(t *testing.T) {
+	up := newCCFakeUpstream(t, map[string]http.HandlerFunc{
+		"/kimi/v1/models":           jsonHandler(`{"data":[{"id":"k3"}]}`),
+		"/kimi/v1/chat/completions": jsonHandler(`{"choices":[{"message":{"content":"ok"}}]}`),
+	})
+	s := Server{LocalProxyToken: "fixture", Sessions: newSessionStore(t), MaxBodyBytes: 4096, KimiUpstream: up.url(t, "/kimi"),
+		Accounts: []accounts.Account{{ID: "private", Provider: accounts.ProviderKimi, AuthMode: accounts.AuthModeAPIKey, Token: "fixture-key"}}}
+	s = s.initHandler()
+	mux := http.NewServeMux()
+	s.registerV2(mux)
+	call := func(path, body string) *httptest.ResponseRecorder {
+		method := "GET"
+		if body != "" {
+			method = "POST"
+		}
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer fixture")
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+		return w
+	}
+	for _, path := range []string{"/_subrouter/usage-status", "/v1/models", "/kimi/v1/models", "/claude-code/v1/models"} {
+		if w := call(path, ""); w.Code != 404 {
+			t.Fatalf("%s still registered", path)
+		}
+	}
+	for _, path := range []string{"/api/v2", "/api/v2/models", "/api/v2/p/kimi/models", "/api/v2/usage", "/api/v2/accounts"} {
+		if w := call(path, ""); w.Code != 200 {
+			t.Fatalf("%s returned %d", path, w.Code)
+		}
+	}
+	for _, path := range []string{"/api/v2/c/openai/chat/completions", "/api/v2/p/kimi/chat/completions"} {
+		w := call(path, `{"model":"k3","messages":[]}`)
+		if w.Code != 200 || !strings.Contains(w.Body.String(), `"content":"ok"`) || !publicAccountPattern.MatchString(w.Header().Get("X-Subrouter-Account-ID")) {
+			t.Fatalf("%s failed: %d", path, w.Code)
+		}
+	}
+}

@@ -3094,7 +3094,7 @@ func (r *AccountRef) replace(account accounts.Account) {
 	r.mu.Unlock()
 }
 
-func (s Server) Handler() http.Handler {
+func (s Server) initHandler() Server {
 	FreezeOpenAICompatibleProviders()
 	if s.AccountRef != nil {
 		s.AccountRef.usageWindowsMu.Lock()
@@ -3242,7 +3242,24 @@ func (s Server) Handler() http.Handler {
 		s.claudeHealthFallback = newClaudeCredentialHealth(dir, s.Logger)
 	}
 	s.claudeHealth().setLogger(s.Logger)
+	return s
+}
+
+func (s Server) Handler() http.Handler {
+	s = s.initHandler()
 	mux := http.NewServeMux()
+	s.registerV2(mux)
+	s.registerOperations(mux)
+	s.registerLegacyAPI(mux)
+	mux.HandleFunc("/_subrouter/", http.NotFound)
+	if s.Bedrock != nil && !s.RequireSessionLease {
+		mux.Handle("/bedrock/", s.bedrockHandler())
+	}
+	mux.Handle("/", s.proxyHandler())
+	return s.Traffic.trafficCounted(mux)
+}
+
+func (s Server) registerOperations(mux *http.ServeMux) {
 	mux.HandleFunc("/internal/v1/session-leases", s.requireSessionLeaseAdmin(s.handleSessionLeases))
 	mux.HandleFunc("/internal/v1/session-leases/", s.requireSessionLeaseAdmin(s.handleSessionLease))
 	mux.HandleFunc("/_subrouter/health", s.handleHealth)
@@ -3254,6 +3271,14 @@ func (s Server) Handler() http.Handler {
 	mux.HandleFunc("/_subrouter/drain-status", s.requireAdmin(s.handleDrainStatus))
 	mux.HandleFunc("/_subrouter/quiesce", s.requireAdmin(s.handleQuiesce))
 	mux.HandleFunc("/_subrouter/resume", s.requireAdmin(s.handleResume))
+	mux.HandleFunc("/_subrouter/reload-accounts", s.requireAdmin(s.handleReloadAccounts))
+	mux.HandleFunc("/_subrouter/cutover-challenge", s.requireAdmin(s.handleCutoverChallenge))
+	mux.HandleFunc("/_subrouter/dashboard", s.requireAdmin(s.handleDashboard))
+	mux.HandleFunc("/_subrouter/transcripts", s.requireAdmin(s.handleTranscriptList))
+	mux.HandleFunc("/_subrouter/transcripts/", s.requireAdmin(s.handleTranscriptDetail))
+}
+
+func (s Server) registerLegacyAPI(mux *http.ServeMux) {
 	mux.HandleFunc("/_subrouter/accounts", s.requireAdmin(s.handleAccounts))
 	mux.HandleFunc("/_subrouter/accounts/", s.requireAdmin(s.handleAccountPolicy))
 	mux.HandleFunc("/_subrouter/account-status", s.requireAdmin(s.handleAccountStatus))
@@ -3263,13 +3288,8 @@ func (s Server) Handler() http.Handler {
 	mux.HandleFunc("/_subrouter/qwen-console", s.requireAccountImportAuth(s.handleQwenConsoleImport))
 	mux.HandleFunc("/_subrouter/rate-limit-reset", s.requireAdmin(s.handleRateLimitReset))
 	mux.HandleFunc("/_subrouter/reset-credits", s.requireAdmin(s.handleResetCredits))
-	mux.HandleFunc("/_subrouter/reload-accounts", s.requireAdmin(s.handleReloadAccounts))
 	mux.HandleFunc("/_subrouter/account-import", s.requireAccountImportAuth(s.handleAccountImport))
 	mux.HandleFunc("/_subrouter/sessions", s.requireAdmin(s.handleSessions))
-	mux.HandleFunc("/_subrouter/cutover-challenge", s.requireAdmin(s.handleCutoverChallenge))
-	mux.HandleFunc("/_subrouter/dashboard", s.requireAdmin(s.handleDashboard))
-	mux.HandleFunc("/_subrouter/transcripts", s.requireAdmin(s.handleTranscriptList))
-	mux.HandleFunc("/_subrouter/transcripts/", s.requireAdmin(s.handleTranscriptDetail))
 	mux.HandleFunc("/_subrouter/transcript-stats", s.requireAdmin(s.handleTranscriptStats))
 	mux.HandleFunc("/_subrouter/bedrock-cost", s.requireAdmin(s.handleBedrockCost))
 	mux.HandleFunc("/_subrouter/azure-codex-cost", s.requireAdmin(s.handleAzureCodexCost))
@@ -3281,12 +3301,6 @@ func (s Server) Handler() http.Handler {
 	mux.HandleFunc(AccountStatePath, s.requireAdmin(s.handleAccountState))
 	mux.HandleFunc(ClaudeCredentialDeathsPath, s.requireAdmin(s.handleClaudeCredentialDeaths))
 	mux.HandleFunc("/_subrouter/device-usage", s.requireAdmin(s.handleDeviceUsage))
-	mux.HandleFunc("/_subrouter/", http.NotFound)
-	if s.Bedrock != nil && !s.RequireSessionLease {
-		mux.Handle("/bedrock/", s.bedrockHandler())
-	}
-	mux.Handle("/", s.proxyHandler())
-	return s.Traffic.trafficCounted(mux)
 }
 
 func normalizedCredentialBroker(value CredentialBroker) CredentialBroker {
@@ -6309,10 +6323,6 @@ func (s Server) proxyHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Token usage latency runs from here, when the request arrived.
 		requestStarted := time.Now()
-		if v2Path(r.URL.Path) {
-			s.serveV2(w, r)
-			return
-		}
 		r, claudeCodeMode := claudeCodeMounted(r)
 		r = withModelMetadataIntent(r)
 		if baseURLProbeRequest(r) {

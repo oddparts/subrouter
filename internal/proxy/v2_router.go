@@ -460,3 +460,8 @@ func tenantRequestError(w http.ResponseWriter, r *http.Request, message string, 
 	op := v2Match(probe)
 	piError(w, v2APIs[op.path], status, piErrorType(status), message)
 }
+
+func (s Server) registerV2(mux *http.ServeMux) {
+	mux.HandleFunc(v2Base, s.serveV2)
+	mux.HandleFunc(v2Base+"/", s.serveV2)
+}

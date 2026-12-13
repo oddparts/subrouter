@@ -4,7 +4,7 @@ Check the running server's `GET /api/v2/capabilities` before enabling an
 operation. The first private pi test build exposes nine operations. This
 [OpenAPI document](../internal/proxy/v2.openapi.json) covers the full interface
 in this checkout. See [pi integration](pi.md) for native clients and
-[sr migration](sr-v2.md) for command-line usage.
+[sr migration](sr-v2.md) for command-line usage. The [retirement guide](api-v2-migration.md) tracks remaining legacy dependencies.
 
 Configure one base URL ending in `/api/v2`. A client reads `GET /models`, chooses
 an ID and sends a native request to the advertised path. It can read `GET /usage`

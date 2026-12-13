@@ -14,7 +14,6 @@ import (
 
 	"oddparts.dev/subrouter/internal/accounts"
 	"oddparts.dev/subrouter/selectacct"
-	"oddparts.dev/subrouter/session"
 )
 
 const piCodexVersion = "0.177.3"
@@ -463,9 +462,6 @@ func (s Server) piCatalogRequest(r *http.Request, requestedID string) ([]piModel
 			if scoped && !providerScope.allows(a) {
 				continue
 			}
-			if logical := s.claudeCodeLogical(r); logical != nil && logical.lease != nil && !logical.lease.allowsAccount(a) {
-				continue
-			}
 			src := &source{route: route, account: a, binding: piBinding{credential: usageStatusCredentialKey(a)}}
 			if index >= len(s.Accounts) {
 				src.binding.owner = s.AccountRef
@@ -517,9 +513,6 @@ func (s Server) piCatalogRequest(r *http.Request, requestedID string) ([]piModel
 				continue
 			}
 			id := v2CanonicalModelID(publisher, name)
-			if logical := s.claudeCodeLogical(r); logical != nil && logical.lease != nil && logical.lease.Model != "" && session.NormalizeModel(id) != logical.lease.Model {
-				continue
-			}
 			candidate := modelCandidate{src: src, row: row, wireID: name, baseID: id, binding: binding}
 			if pos, ok := positions[id]; ok {
 				if name == id {

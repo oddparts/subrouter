@@ -2366,7 +2366,7 @@
         }
       },
       "Capacity": {
-        "description": "Codex capacity and regional health",
+        "description": "Codex capacity and account health",
         "content": {
           "application/json": {
             "schema": {
@@ -4198,7 +4198,6 @@
           "persistent_rule",
           "taint_rule",
           "accounts",
-          "regions",
           "events"
         ],
         "properties": {
@@ -4285,15 +4284,6 @@
               }
             }
           },
-          "regions": {
-            "type": [
-              "array",
-              "null"
-            ],
-            "items": {
-              "$ref": "#/components/schemas/CapacityRegion"
-            }
-          },
           "events": {
             "oneOf": [
               {
@@ -4333,55 +4323,6 @@
             "minimum": -1,
             "maximum": 1,
             "description": "A value of -1 means the window contained no turns"
-          }
-        }
-      },
-      "CapacityRegion": {
-        "type": "object",
-        "required": [
-          "model",
-          "region",
-          "cooling",
-          "failures_15m",
-          "successes_15m",
-          "failures_1h",
-          "successes_1h",
-          "total_failures",
-          "total_successes"
-        ],
-        "properties": {
-          "model": {
-            "type": "string"
-          },
-          "region": {
-            "type": "string"
-          },
-          "cooling": {
-            "type": "boolean"
-          },
-          "failures_15m": {
-            "$ref": "#/components/schemas/Count"
-          },
-          "successes_15m": {
-            "$ref": "#/components/schemas/Count"
-          },
-          "failures_1h": {
-            "$ref": "#/components/schemas/Count"
-          },
-          "successes_1h": {
-            "$ref": "#/components/schemas/Count"
-          },
-          "total_failures": {
-            "$ref": "#/components/schemas/Count"
-          },
-          "total_successes": {
-            "$ref": "#/components/schemas/Count"
-          },
-          "last_failure": {
-            "$ref": "#/components/schemas/Date"
-          },
-          "last_success": {
-            "$ref": "#/components/schemas/Date"
           }
         }
       },
@@ -4649,17 +4590,9 @@
       "TranscriptStats": {
         "type": "object",
         "required": [
-          "segment_mode",
-          "stats",
           "dropped_events"
         ],
         "properties": {
-          "segment_mode": {
-            "type": "boolean"
-          },
-          "stats": {
-            "$ref": "#/components/schemas/Counts"
-          },
           "dropped_events": {
             "$ref": "#/components/schemas/Count"
           }

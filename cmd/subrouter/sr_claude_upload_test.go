@@ -117,6 +117,10 @@ func TestClaudePushTransfersOAuthOwnershipAfterServerAcknowledges(t *testing.T) 
 	}
 	var acknowledge, sharedStore atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method == http.MethodGet && req.URL.Path == "/_subrouter/health" {
+			_, _ = io.WriteString(w, `{"ok":true}`)
+			return
+		}
 		if req.URL.Path != serverAccountImportPath {
 			t.Errorf("unexpected account import path %q", req.URL.Path)
 			http.NotFound(w, req)

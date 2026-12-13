@@ -205,7 +205,8 @@ func (s Server) v2TokenReport(w http.ResponseWriter, r *http.Request, from, to t
 		accountKey := v2ReportAccountKey{accounts.Provider(row.Provider), row.AccountID}
 		public, cached := publicAccounts[accountKey]
 		if !cached {
-			if row.AccountID != tokenUsageFallbackAccount && row.AccountID != "unknown" {
+			// Old fallback records have no enrolled account.
+			if row.AccountID != "fallback" && row.AccountID != "unknown" {
 				public, err = s.v2ReportAccount(index, accountKey.pool, accountKey.id)
 				if err != nil {
 					piError(w, "", http.StatusInternalServerError, "identity_unavailable", "Account references could not be read")

@@ -44,8 +44,7 @@ func (s Server) v2Diagnostics(w http.ResponseWriter, r *http.Request) {
 	case "/diagnostics/metrics":
 		s.v2DiagnosticMetrics(w, r, ids)
 	case "/diagnostics/transcript-stats":
-		stats, segmentMode := s.Transcripts.SegmentStats()
-		writeJSON(w, map[string]any{"segment_mode": segmentMode, "stats": stats, "dropped_events": s.Transcripts.DroppedEvents()})
+		s.handleTranscriptStats(w, r)
 	default:
 		piError(w, "", http.StatusNotFound, "not_found_error", "Unknown endpoint")
 	}
@@ -335,7 +334,7 @@ func (s Server) v2DiagnosticCapacity(w http.ResponseWriter, r *http.Request, ids
 	}
 	writeJSON(w, map[string]any{"generated_at": report.GeneratedAt, "retry_window": report.RetryWindow,
 		"persistent_rule": report.PersistentRule, "taint_rule": report.TaintRule,
-		"accounts": capacityAccounts, "regions": report.Regions, "events": events})
+		"accounts": capacityAccounts, "events": events})
 }
 
 func (s Server) v2DiagnosticPlacements(w http.ResponseWriter, r *http.Request, ids v2DiagnosticIDs) {

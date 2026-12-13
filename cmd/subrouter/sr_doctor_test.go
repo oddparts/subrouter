@@ -23,6 +23,7 @@ func isolateCloudConfig(t *testing.T) {
 
 func TestDoctorFailsWithoutAccounts(t *testing.T) {
 	isolateCloudConfig(t)
+	t.Setenv("SUBROUTER_SERVER", "local")
 	local := healthServer(t, http.StatusOK)
 	t.Setenv("SUBROUTER_LOCAL_BASE_URL", local.URL+"/v1")
 

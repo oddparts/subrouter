@@ -71,13 +71,36 @@ and quota status. Enrollment and administration have separate authority.
 Subrouter owns the provider credentials and uses them to make upstream
 requests on the client's behalf.
 
+## Collect provider usage
+
+Start with the provider's usage API and an enrolled credential. Evaluate
+each account type and signal separately. A credential that can serve
+inference may lack access to quota windows, reset grants, or balances.
+When a provider requires separate authorization for usage, make it an
+explicit enrollment for the selected account and pool.
+
+A provider-specific browser flow is a last resort when the account type
+needs a usage signal that the normal authorization cannot supply. Keep
+it in an isolated client-side enrollment tool with a fresh, disposable
+profile. Explain what the grant can access before enrollment. Bind the
+grant to the verified account through the protected enrollment interface.
+Routine inference and status refresh use the server's enrolled credentials.
+They never open a browser, inspect workstation profiles, or read Keychain.
+
 ## Report usage and export telemetry
 
-Show operators quota windows, reset times, rate of consumption, token usage,
-and metered spend. Attribute usage to the pool, provider account, and labeled
-client credential so an operator can explain a spike. Keep detailed account
-and client reporting under operator access. Distinguish measured provider
-quota from estimates.
+Show quota windows and their reset times, available reset grants, credit
+balances, token usage, rate of consumption, and metered spend. Keep those
+measurements distinct. Attribute them to the pool, provider account, and
+labeled client credential where applicable. Keep detailed account and client
+reporting under operator access.
+
+Report the source and observation time. Distinguish provider measurements
+from estimates. When a poll fails, mark the last good reading as stale. Use
+unknown when there is no usable reading. A missing grant, denied permission,
+or telemetry failure supplies no evidence that inference quota is exhausted.
+Apply confirmed quota evidence only to the accounts, models, and windows
+it covers.
 
 Export operational telemetry through standard interfaces that an operator can
 connect to their monitoring stack. Cover request rates, errors, latency,
@@ -97,6 +120,7 @@ will rely on after the change.
 | Simplify quota handling | Exhaust one account while another plan can serve the same model. Verify automatic failover and the model that actually answered. Exhaust both and check that the harness receives the quota error and next known reset time. Check that recovery preserves output already delivered. |
 | Change pool isolation or credentials | Create separate API and subscription pools. Reuse a session identifier in both. Exhaust one pool, then verify that the other stays usable and its accounts are never charged by the exhausted pool. Revoke one of two labeled keys and confirm that the other still works. |
 | Change permissions | Use an inference key to read quota in its own pool and send a request. Exercise account enrollment and administration with their respective credentials and verify that each credential's authority stays scoped. |
+| Change provider usage collection | Verify fresh, stale, and unknown readings. Deny a telemetry grant while inference remains available, then test a confirmed quota refusal for the affected account and model. If enrollment requires a browser, verify that only the explicit client action opens it and that refresh works after the profile is removed. |
 | Change reporting or telemetry | Turn transcript recording off. Verify that a harness can read pool quota, that the operator can attribute usage to the right pool and key, and that a standard collector receives operational metrics. |
 
 Use synthetic accounts and mock upstreams for automated regression checks.

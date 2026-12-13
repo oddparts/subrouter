@@ -20,6 +20,7 @@ import (
 func usageCollectionTestRef(t *testing.T) *AccountRef {
 	t.Helper()
 	ref := &AccountRef{store: accounts.CodexStore{Dir: filepath.Join(t.TempDir(), "accounts")}}
+	joinTestAccountRefHealthWrites(t, ref)
 	return ref
 }
 

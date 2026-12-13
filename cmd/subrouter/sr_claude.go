@@ -52,10 +52,11 @@ type claudeRunner struct {
 	// one is configured. nil when the claude runner is built without server
 	// support (tests). pushAfterAdd is the same upload but no-ops silently
 	// when no default server is configured.
-	pushToServer       func(ctx context.Context, name string) error
-	pushAfterAdd       func(ctx context.Context, name string) error
-	pushStagedAfterAdd func(context.Context, string, claude.CredentialInfo) (bool, error)
-	pick               func(ctx context.Context) error
+	pushToServer        func(ctx context.Context, name string) error
+	pushAfterAdd        func(ctx context.Context, name string) error
+	pushStagedAfterAdd  func(context.Context, string, claude.CredentialInfo) (bool, error)
+	attestedLocalUpload bool
+	pick                func(ctx context.Context) error
 	// afterAuthVerified is a test seam for cancellation and publication-failure
 	// races after Claude has durably written a credential.
 	afterAuthVerified func()
@@ -539,35 +540,39 @@ func (r claudeRunner) addOAuth(ctx context.Context, name string) (returnErr erro
 		return ctx.Err()
 	}
 	targetConfigDir := r.store.PreferredInstancePath(r.store.InstancePath(name))
-	remote := false
+	uploaded := false
 	var previousFile os.FileInfo
 	if r.pushStagedAfterAdd != nil {
-		if exists {
+		if exists && !r.attestedLocalUpload {
 			previousFile, err = r.store.CredentialFileInfo(targetConfigDir)
 			if err != nil {
 				return err
 			}
 		}
-		remote, err = r.pushStagedAfterAdd(ctx, name, *credential)
+		uploaded, err = r.pushStagedAfterAdd(ctx, name, *credential)
 		if err != nil {
 			return fmt.Errorf("upload staged Claude credential: %w", err)
 		}
 	}
-	if remote {
+	if uploaded {
 		// The server owns the grant after acknowledging the upload.
 		if err := r.cleanupTemporaryInstance(ctx, tempDir); err != nil {
 			return fmt.Errorf("Claude credential uploaded; remove staged grant: %w", err)
 		}
 		tempDir = ""
+		if r.attestedLocalUpload {
+			fmt.Fprintf(r.out, "\nAdded Claude profile %q (%s).\n", name, email)
+			return nil
+		}
 	}
-	if remote && !exists {
+	if uploaded && !exists {
 		_, tempDir, err = r.store.CreateTempInstance()
 		if err != nil {
 			return fmt.Errorf("Claude credential uploaded; create local profile record: %w", err)
 		}
 	}
 	publicationCtx := ctx
-	if remote {
+	if uploaded {
 		var cancel context.CancelFunc
 		publicationCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), claudeProfileReconcileTimeout)
 		defer cancel()
@@ -577,7 +582,7 @@ func (r claudeRunner) addOAuth(ctx context.Context, name string) (returnErr erro
 		if found != exists || (found && (current.Dir != profile.Dir || current.CreatedAt != profile.CreatedAt || current.OAuthEmail != profile.OAuthEmail || current.RemoteOAuth != profile.RemoteOAuth)) {
 			return false, fmt.Errorf("Claude profile %q changed during login", name)
 		}
-		if !remote && exists {
+		if !uploaded && exists {
 			previous, err := r.store.ReadCredential(ctx, targetConfigDir)
 			if err != nil {
 				return false, err
@@ -595,7 +600,7 @@ func (r claudeRunner) addOAuth(ctx context.Context, name string) (returnErr erro
 		if exists {
 			dir = filepath.Base(r.store.InstancePath(name))
 		}
-		if remote {
+		if uploaded {
 			configToClear := ""
 			if exists {
 				if err := checkClaudeCredentialFile(r.store, targetConfigDir, previousFile); err != nil {
@@ -614,7 +619,7 @@ func (r claudeRunner) addOAuth(ctx context.Context, name string) (returnErr erro
 		return exists || registered, err
 	})
 	if publishErr != nil {
-		if remote {
+		if uploaded {
 			return fmt.Errorf("Claude credential uploaded; local profile publication failed: %w", publishErr)
 		}
 		if committed {

@@ -437,7 +437,7 @@ func (r srRunner) run(ctx context.Context, args []string) error {
 		}
 		return r.status(ctx, opts)
 	case "sessions", "whoami":
-		return r.sessions(ctx, args[1:])
+		return r.sessions(ctx, args[1:], source)
 	case "codex":
 		return r.codexAccount(ctx, args[1:])
 	case "qwen":

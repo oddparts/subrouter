@@ -20,7 +20,7 @@ type serverSessionAssignment struct {
 	Retry  *proxy.RetryStatus `json:"retry,omitempty"`
 }
 
-func (r srRunner) sessions(ctx context.Context, args []string) error {
+func (r srRunner) sessions(ctx context.Context, args []string, source credentialSource) error {
 	flags := flag.NewFlagSet("sr sessions", flag.ContinueOnError)
 	flags.SetOutput(r.errOut)
 	all := flags.Bool("all", false, "include sessions older than a day")
@@ -32,9 +32,14 @@ func (r srRunner) sessions(ctx context.Context, args []string) error {
 		return fmt.Errorf("usage: sr sessions [--all] [--json]")
 	}
 
-	server, remote, err := r.selectedRemoteServer()
-	if err != nil {
-		return err
+	var server srServerConfig
+	var remote bool
+	var err error
+	if explicitServerTarget() != "" || (source == credentialSourceNamedServer && !explicitLocalStateAuthority()) {
+		server, remote, err = r.selectedRemoteServer()
+		if err != nil {
+			return err
+		}
 	}
 	if !remote {
 		server, err = r.readyLocalServingServer(ctx)

@@ -2,8 +2,11 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -125,6 +128,60 @@ func TestClaudeOAuthIgnoresConcurrentRefreshAndPartialNativeWrites(t *testing.T)
 		t.Fatal("cancelled login did not stop")
 	}
 	assertWorkingOAuthCredential(t, runner, rotated)
+}
+
+func TestClaudeOAuthEnrollmentToAttestedLocalServer(t *testing.T) {
+	for _, destination := range []string{"same store", "separate store"} {
+		t.Run(destination, func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("HOME", root)
+			t.Setenv("SUBROUTER_STATE_DIR", root)
+			const name = "work@example.test"
+			installSuccessfulClaudeLoginCLI(t, root, name)
+			localStore := claude.DefaultStore()
+			servingStore := localStore
+			if destination == "separate store" {
+				servingStore = claude.Store{Dir: filepath.Join(root, "serving")}
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if req.Method == http.MethodPost {
+					var input serverAccountImportRequest
+					if err := json.NewDecoder(req.Body).Decode(&input); err != nil || input.Claude == nil || input.Claude.Name != name {
+						http.Error(w, "unexpected import", http.StatusBadRequest)
+						return
+					}
+					if err := servingStore.ImportProfileCredential(name, input.Claude.Credential); err != nil {
+						t.Error(err)
+						http.Error(w, "import failed", http.StatusInternalServerError)
+						return
+					}
+				}
+				_, _ = io.WriteString(w, `{"ok":true}`)
+			}))
+			defer server.Close()
+			runner := srRunner{in: strings.NewReader(""), out: io.Discard, errOut: io.Discard}
+			target := srServerConfig{Name: "local", URL: server.URL, requestClient: server.Client()}
+			if err := runner.addClaudeToServer(t.Context(), target, []string{"--oauth", name}); err != nil {
+				t.Fatal(err)
+			}
+			serving, err := servingStore.ListAccounts(t.Context())
+			if err != nil || len(serving) != 1 || serving[0].ID != name {
+				t.Fatalf("serving grant unavailable: %v", err)
+			}
+			if destination == "separate store" && len(localStore.ListProfiles()) != 0 {
+				t.Fatal("enrollment wrote a remote alias to the CLI store")
+			}
+			entries, err := os.ReadDir(localStore.InstancesDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, entry := range entries {
+				if entry.IsDir() && strings.HasPrefix(entry.Name(), "_p") {
+					t.Fatal("enrollment left its staged grant behind")
+				}
+			}
+		})
+	}
 }
 
 func TestClaudeOAuthRemoteHandoffPublishesNoLocalRefreshChain(t *testing.T) {

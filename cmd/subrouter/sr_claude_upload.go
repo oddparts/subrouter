@@ -21,6 +21,7 @@ func (r srRunner) addClaudeToServer(ctx context.Context, server srServerConfig, 
 	store := claude.DefaultStore()
 	cr := claudeRunner{
 		store: store, in: r.in, out: r.out, errOut: r.errOut, client: r.client,
+		attestedLocalUpload: server.requestClient != nil,
 		pushStagedAfterAdd: func(ctx context.Context, name string, credential claude.CredentialInfo) (bool, error) {
 			return r.uploadStagedClaudeToServer(ctx, server, name, credential)
 		},

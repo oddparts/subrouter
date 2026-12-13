@@ -17,6 +17,25 @@ network.
 Keep provider credentials and account state on the serving instance. Mount
 the same state when replacing a container.
 
+## Operate a pool
+
+Register a server and select it for operator commands:
+
+```sh
+sr server add work --url https://subrouter.example
+sr server use work
+sr server status work
+```
+
+Configure the named server with the appropriate enrollment or admin
+credential for changes. See [providers](provider-adapters.md) for enrollment
+commands. Use `sr tenant create` and `sr tenant key` to manage pool keys.
+
+`sr account list` shows account IDs and policy. Enable or disable accounts,
+set priority, and record subscription end and renewal dates with
+`sr account`. Routing selects the highest eligible priority tier before
+balancing quota. A recorded renewal date is informational.
+
 ## Codex account host claims
 
 OAuth refresh tokens are single use. If the same account state is copied to a second live server, both hosts redeem the same token and the account is burned with `refresh_token_reused` until someone signs in again.
@@ -55,7 +74,17 @@ rollback.
 
 ## Reporting
 
-Use account quota status and token usage for routine monitoring. Enable local
-transcript capture with `--transcripts DIR` when debugging conversations.
-Transcripts contain request and response bodies. Keep the directory and the
-dashboard and transcript endpoints behind operator access.
+Use `sr status` for saved quota windows and reset times, and `sr sessions`
+and `sr errors` to inspect assignments and failures. Add `--refresh` to
+status for a live quota check.
+
+| Endpoint | What it reports |
+| --- | --- |
+| `/_subrouter/usage-status?snapshot=1` | Saved account health, limits, and observations |
+| `/_subrouter/token-usage` | Hourly request and token counters |
+| `/_subrouter/device-usage` | Usage grouped by serving account, model, and client label |
+
+Keep detailed account and client reports under operator access. Monitoring
+works with transcript capture off. Enable `--transcripts DIR` for local
+conversation capture and protect the resulting files as request and response
+data.

@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "subrouter"
 version = "0.1.33"
-description = "Routes AI coding-agent traffic across subscription accounts and API keys."
+description = "Self-hosted model routing for coding harnesses."
 readme = "README.md"
 requires-python = ">=3.9"
 license = "MIT"
@@ -22,9 +22,9 @@ classifiers = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/manaflow-ai/subrouter"
-Repository = "https://github.com/manaflow-ai/subrouter"
-Issues = "https://github.com/manaflow-ai/subrouter/issues"
+Homepage = "https://github.com/oddparts/subrouter"
+Repository = "https://github.com/oddparts/subrouter"
+Issues = "https://github.com/oddparts/subrouter/issues"
 
 [project.scripts]
 subrouter = "subrouter_cli:subrouter"

@@ -1,15 +1,15 @@
 {
   "name": "subrouter",
   "version": "0.1.33",
-  "description": "Routes AI coding-agent traffic across subscription accounts and API keys.",
+  "description": "Self-hosted model routing for coding harnesses.",
   "license": "MIT",
-  "homepage": "https://github.com/manaflow-ai/subrouter#readme",
+  "homepage": "https://github.com/oddparts/subrouter#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/manaflow-ai/subrouter.git"
+    "url": "git+https://github.com/oddparts/subrouter.git"
   },
   "bugs": {
-    "url": "https://github.com/manaflow-ai/subrouter/issues"
+    "url": "https://github.com/oddparts/subrouter/issues"
   },
   "bin": {
     "subrouter": "npm/bin/subrouter.js",

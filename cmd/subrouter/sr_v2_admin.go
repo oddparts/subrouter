@@ -15,7 +15,11 @@ import (
 	"oddparts.dev/subrouter/internal/accounts"
 )
 
-const srV2AccountSelectorPrefix = "id:"
+const (
+	srV2AccountSelectorPrefix = "id:"
+	srV2AdminAccounts         = "/admin/accounts/"
+	srV2Imports               = "/admin/imports"
+)
 
 var srV2AccountIDPattern = regexp.MustCompile(`^[0-9abcdefghjkmnpqrstvwxyz]{8}$`)
 
@@ -32,19 +36,7 @@ func (r srRunner) serverV2ImportClient(ctx context.Context, server srServerConfi
 	if err != nil {
 		return nil, err
 	}
-	return r.serverV2ClientAt(ctx, server, base, 30*time.Second, addServerAccountImportAuth)
-}
-
-func (r srRunner) serverV2ClientAt(ctx context.Context, server srServerConfig, base string, timeout time.Duration, auth func(*http.Request, srServerConfig)) (*srV2Client, error) {
-	client, err := r.securedRequestClientForServer(server, base, timeout)
-	if err != nil {
-		return nil, err
-	}
-	v2, err := srV2ClientForAuth(ctx, base, func(req *http.Request) { auth(req, server) }, client)
-	if err != nil {
-		return nil, redactServerRequestError(err, server)
-	}
-	return v2, nil
+	return r.serverV2ClientAt(ctx, server, base, 30*time.Second, serverAccountImportToken(server))
 }
 
 func srV2IdempotencyHeaders() http.Header {
@@ -58,8 +50,8 @@ func (r srRunner) serverV2AccountPolicyRequest(ctx context.Context, server srSer
 	if err != nil {
 		return err
 	}
-	path := "/admin/accounts/" + id
-	template := "/admin/accounts/{id}"
+	path := srV2AdminAccounts + id
+	template := srV2AdminAccounts + "{id}"
 	if method == http.MethodPatch {
 		path += "/policy"
 		template += "/policy"
@@ -67,21 +59,16 @@ func (r srRunner) serverV2AccountPolicyRequest(ctx context.Context, server srSer
 		path += "/rename"
 		template += "/rename"
 	}
-	if v2 == nil || !v2.supports(http.MethodGet, "/accounts") || !v2.supports(http.MethodGet, "/admin/accounts/{id}/policy") || !v2.supports(method, template) {
+	if !v2.supports(http.MethodGet, srV2Accounts) || !v2.supports(http.MethodGet, srV2AdminAccounts+"{id}/policy") || !v2.supports(method, template) {
 		return fmt.Errorf("server %s does not advertise this operation for an opaque account ID", server.Name)
 	}
-	var inventory struct {
-		Accounts []struct {
-			ID   string `json:"id"`
-			Pool string `json:"pool"`
-		} `json:"accounts"`
-	}
-	if err := v2.do(ctx, http.MethodGet, srV2Base+"/accounts", nil, &inventory); err != nil {
-		return redactServerRequestError(err, server)
+	inventory, err := v2.fetchAccounts(ctx)
+	if err != nil {
+		return err
 	}
 	found := false
-	for _, account := range inventory.Accounts {
-		if account.ID == id && account.Pool == provider {
+	for _, account := range inventory {
+		if account.ID == id && string(account.Pool) == provider {
 			found = true
 			break
 		}
@@ -92,8 +79,8 @@ func (r srRunner) serverV2AccountPolicyRequest(ctx context.Context, server srSer
 	var current struct {
 		Revision string `json:"revision"`
 	}
-	if err := v2.do(ctx, http.MethodGet, srV2Base+"/admin/accounts/"+id+"/policy", nil, &current); err != nil {
-		return redactServerRequestError(err, server)
+	if err := v2.do(ctx, http.MethodGet, srV2AdminAccounts+id+"/policy", nil, &current); err != nil {
+		return err
 	}
 	if current.Revision == "" {
 		return fmt.Errorf("server %s returned no account policy revision", server.Name)
@@ -103,8 +90,8 @@ func (r srRunner) serverV2AccountPolicyRequest(ctx context.Context, server srSer
 	if out != nil {
 		response = out
 	}
-	if err := v2.doWithHeaders(ctx, method, srV2Base+path, body, response, headers); err != nil {
-		return redactServerRequestError(err, server)
+	if err := v2.doWithHeaders(ctx, method, path, body, response, headers); err != nil {
+		return err
 	}
 	if out != nil {
 		if out.Revision == "" {
@@ -126,15 +113,15 @@ func (r srRunner) checkServerImportProvider(server srServerConfig, provider acco
 
 func (r srRunner) checkServerV2AccountImport(ctx context.Context, server srServerConfig, provider accounts.Provider) (bool, error) {
 	v2, err := r.serverV2ImportClient(ctx, server)
-	if err != nil || v2 == nil || !v2.supports(http.MethodGet, "/admin/imports") {
+	if err != nil || !v2.supports(http.MethodGet, srV2Imports) {
 		return false, err
 	}
 	var response struct {
 		OK        bool     `json:"ok"`
 		Providers []string `json:"providers"`
 	}
-	if err := v2.do(ctx, http.MethodGet, srV2Base+"/admin/imports", nil, &response); err != nil {
-		return true, redactServerRequestError(err, server)
+	if err := v2.do(ctx, http.MethodGet, srV2Imports, nil, &response); err != nil {
+		return true, err
 	}
 	if !response.OK {
 		return true, fmt.Errorf("server %s returned an invalid account-import preflight", server.Name)
@@ -155,19 +142,19 @@ func (r srRunner) postServerV2AccountImport(ctx context.Context, server srServer
 		return false, nil
 	}
 	v2, err := r.serverV2ImportClient(ctx, server)
-	if err != nil || v2 == nil || !v2.supports(http.MethodPost, "/admin/imports") {
+	if err != nil || !v2.supports(http.MethodPost, srV2Imports) {
 		return false, err
 	}
 	var response struct {
 		OK bool `json:"ok"`
 	}
-	if err := v2.doWithHeaders(ctx, http.MethodPost, srV2Base+"/admin/imports", json.RawMessage(body), &response, srV2IdempotencyHeaders()); err != nil {
+	if err := v2.doWithHeaders(ctx, http.MethodPost, srV2Imports, json.RawMessage(body), &response, srV2IdempotencyHeaders()); err != nil {
 		var httpErr *srV2HTTPError
 		if errors.As(err, &httpErr) {
 			reason := serverAccountImportFailureReason([]byte(httpErr.Detail), body)
 			return true, redactServerRequestError(fmt.Errorf("server %s account import failed (HTTP %d): %s", server.Name, httpErr.StatusCode, reason), server)
 		}
-		return true, redactServerRequestError(err, server)
+		return true, err
 	}
 	if !response.OK {
 		return true, fmt.Errorf("server %s returned an invalid account-import response", server.Name)

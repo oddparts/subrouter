@@ -51,7 +51,11 @@ func TestV2LeaseInferenceUsesVerifiedNativeOperationAndAccounting(t *testing.T) 
 		t.Fatalf("response lacks native v2 accounting: %s", w.Body.String())
 	}
 
-	for _, endpoint := range []string{"/c/openai/responses/compact", "/c/anthropic/v1/messages/count_tokens"} {
+	for _, endpoint := range []string{
+		"/c/openai/responses/compact",
+		"/c/anthropic/v1/messages/count_tokens",
+		"/p/codex/responses",
+	} {
 		bad := httptest.NewRequest(http.MethodPost, v2Base+endpoint, strings.NewReader(`{"model":"gpt-5.4"}`))
 		bad.Header.Set("Authorization", "Bearer local-only")
 		bad.Header.Set("X-Subrouter-Lease", lease.Token)

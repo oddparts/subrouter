@@ -540,8 +540,11 @@ func (p *ccPipeWriter) Write(b []byte) (int, error) {
 
 func (p *ccPipeWriter) Flush() {}
 
-// claudeCodeInner runs a request through this server's handler. It carries no mount, so the front door lets it pass.
 func (s Server) claudeCodeInner(r *http.Request, method, target string, header http.Header, body []byte) *ccInnerResponse {
+	return s.providerRequest(r, claudeCodeRoute{}, method, target, header, body)
+}
+
+func (s Server) providerRequest(r *http.Request, route claudeCodeRoute, method, target string, header http.Header, body []byte) *ccInnerResponse {
 	ctx, cancel := context.WithCancel(r.Context())
 	var estimate func(string, tokenUsage) []v2CalibrationDebit
 	if _, native := ctx.Value(piEligibilityKey{}).(piEligibility); native && s.v2Calibration != nil && len(s.v2Calibration.exclusive) != 0 {
@@ -584,7 +587,7 @@ func (s Server) claudeCodeInner(r *http.Request, method, target string, header h
 			pw.WriteHeader(http.StatusOK)
 			_ = writer.Close()
 		}()
-		s.proxyHandler().ServeHTTP(pw, inner)
+		s.serveProvider(pw, inner, route.transportProvider(), false)
 	}()
 	select {
 	case <-pw.ready:

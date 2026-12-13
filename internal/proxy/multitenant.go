@@ -79,34 +79,16 @@ type MultiTenant struct {
 // admin tenant CRUD endpoints.
 func (m *MultiTenant) Handler(fallback http.Handler) http.Handler {
 	m.resumeDelete.Do(m.resumeTenantDeletions)
-	var mutations *v2MutationStore
-	var cursorIDs *v2Identities
-	if m.Registry != nil {
-		mutations = newV2MutationStore(filepath.Dir(m.Registry.Path()))
-		cursorIDs = newV2Identities(filepath.Dir(m.Registry.Path()))
-	}
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	registry := m.v2RegistryHandler()
+	return guardV2(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if v2Path(r.URL.Path) {
-			op := v2Match(r)
-			if op.global() {
-				if op.permission == "operator" && (!m.Base.v2Admin(r) || tenantKeyFromHeaders(r) != "") {
-					piError(w, "", 403, "permission_error", "Server administrator required")
-					return
-				}
-				if mutations == nil {
-					piError(w, "", 503, "tenant_registry_unavailable", "Tenant registry unavailable")
-					return
-				}
-				if op.idempotent() {
-					r = m.Base.v2MutationCaller(r)
-				}
-				if op.idempotent() && !mutations.admit(w, r) {
-					return
-				}
-				m.v2Tenants(w, r.WithContext(context.WithValue(r.Context(), v2CursorStore{}, cursorIDs)))
+			if _, pattern := registry.Handler(r); pattern != "" {
+				registry.ServeHTTP(w, r)
 				return
 			}
-			r = r.WithContext(context.WithValue(r.Context(), v2GlobalKey{}, true))
+			if m.Registry != nil {
+				r = r.WithContext(context.WithValue(r.Context(), v2GlobalKey{}, true))
+			}
 		}
 		if r.URL.Path == "/_subrouter/auth/stack/tenant" {
 			m.handleStackTenantDelete(w, r)
@@ -148,7 +130,7 @@ func (m *MultiTenant) Handler(fallback http.Handler) http.Handler {
 			m.reloadTenantAccounts(r.Context())
 		}
 		fallback.ServeHTTP(w, r)
-	})
+	}))
 }
 
 func splitTenantPath(path string) (key, rest string, ok bool) {

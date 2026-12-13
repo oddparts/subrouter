@@ -129,22 +129,31 @@ func (m piModel) MarshalJSON() ([]byte, error) {
 }
 
 func piCanonical(id string) string {
-	if id == "qwen4.0-max-preview" {
-		return "qwen4-max-preview"
-	}
-	return id
+	return v2CanonicalModelID("qwen", id)
 }
 
 func piOperationPaths(api string) (base, path string, ok bool) {
+	suffix, ok := piOperationSuffix(api)
+	if !ok {
+		return "", "", false
+	}
+	base = "/c/openai"
+	if api == claudeCodeAPIMessages {
+		base = "/c/anthropic"
+	}
+	return base, base + suffix, true
+}
+
+func piOperationSuffix(api string) (string, bool) {
 	switch api {
 	case claudeCodeAPIChat:
-		return "/c/openai", "/c/openai/chat/completions", true
+		return "/chat/completions", true
 	case claudeCodeAPIResponses:
-		return "/c/openai", "/c/openai/responses", true
+		return "/responses", true
 	case claudeCodeAPIMessages:
-		return "/c/anthropic", "/c/anthropic/v1/messages", true
+		return "/v1/messages", true
 	default:
-		return "", "", false
+		return "", false
 	}
 }
 
@@ -194,7 +203,6 @@ func piMetadata(row map[string]any, route claudeCodeRoute, id string) piModel {
 		allowed: piEligibility{},
 	}
 	if id == "qwen4-max-preview" {
-		m.Aliases = []string{"qwen4.0-max-preview"}
 		m.Family = "qwen-max-preview"
 		m.Version = []int{4, 0}
 	}
@@ -305,7 +313,7 @@ func (s Server) piAccountCatalog(r *http.Request, route claudeCodeRoute, account
 	path := firstPath
 	var rows []map[string]any
 	for page := 0; page < claudeCodeMaxPages; page++ {
-		resp := s.claudeCodeInner(claudeCodeBackendRequest(r, route), http.MethodGet, path, header.Clone(), nil)
+		resp := s.providerRequest(claudeCodeBackendRequest(r, route), route, http.MethodGet, path, header.Clone(), nil)
 		raw, ok := readClaudeCodeCatalog(resp)
 		var list struct {
 			Data   []map[string]any
@@ -432,10 +440,11 @@ func (s Server) piCatalogRequest(r *http.Request, requestedID string) ([]piModel
 				continue
 			}
 			route = selected
-		} else if route.AccountProvider == accounts.ProviderQwenOAuth || route.AccountProvider == accounts.ProviderQwen || route.AccountProvider == accounts.ProviderQwenToken || route.AccountProvider == accounts.ProviderKimi {
+		} else if route.API == claudeCodeAPIMessages && slices.Contains(v2ProviderAPIs(route.AccountProvider), claudeCodeAPIChat) {
 			route.API = claudeCodeAPIChat
-			route.MessagesPath = "/" + route.Name + "/v1/chat/completions"
-			route.ListPaths = []string{"/" + route.Name + "/v1/models"}
+			messagePath, listPath := v2ProviderChatPath("", route)
+			route.MessagesPath = messagePath
+			route.ListPaths = []string{listPath}
 		}
 		if _, _, ok := piOperationPaths(route.API); !ok || len(route.ListPaths) == 0 {
 			continue
@@ -443,7 +452,7 @@ func (s Server) piCatalogRequest(r *http.Request, requestedID string) ([]piModel
 		for index, entry := range snapshot {
 			a := entry.Account
 			providerMatches := accountProviderFor(accountProviderOrCodex(a)) == accountProviderFor(route.AccountProvider)
-			if scoped && providerScope.ID == "qwen" {
+			if scoped && providerScope.ID == "qwen" && requestedAPI == claudeCodeAPIChat {
 				providerMatches = accountProviderOrCodex(a).Family() == accounts.ProviderQwen
 			}
 			if !entry.Policy.AvailableAt(time.Now()) || !providerMatches || route.AuthMode != "" && route.AuthMode != a.AuthMode {
@@ -503,13 +512,14 @@ func (s Server) piCatalogRequest(r *http.Request, requestedID string) ([]piModel
 			if name == "" || claudeCodeNotChat.MatchString(name) || visibility != "" && visibility != "list" {
 				continue
 			}
-			id := piCanonical(name)
+			publisher := piModelPublisher(src.route)
+			id := v2CanonicalModelID(publisher, name)
 			if logical := s.claudeCodeLogical(r); logical != nil && logical.lease != nil && logical.lease.Model != "" && session.NormalizeModel(id) != logical.lease.Model {
 				continue
 			}
 			binding.model = name
 			candidates = append(candidates, modelCandidate{src: src, row: row, wireID: name, baseID: id, binding: binding})
-			nameInputs = append(nameInputs, v2ModelNameInput{publisher: piModelPublisher(src.route), wireID: name})
+			nameInputs = append(nameInputs, v2ModelNameInput{publisher: publisher, wireID: name})
 		}
 	}
 	namedModels, err := nameStore.assign(nameInputs)
@@ -537,8 +547,8 @@ func (s Server) piCatalogRequest(r *http.Request, requestedID string) ([]piModel
 		}
 		item.route = src.route
 		item.wireModel = candidate.wireID
-		if !scoped && src.route.AccountProvider.Family() == accounts.ProviderQwen {
-			item.route.MessagesPath = "/qwen/v1/chat/completions"
+		if !scoped {
+			item.route = piAutomaticRoute(item.route)
 		}
 		id := item.ID
 		modelIndex, seen := index[id]
@@ -552,7 +562,7 @@ func (s Server) piCatalogRequest(r *http.Request, requestedID string) ([]piModel
 			continue
 		}
 		if seen {
-			if !piCanShareEligibility(m.route, src.route) {
+			if !piCanShareEligibility(m.route, item.route) {
 				continue
 			}
 			m.merge(item)

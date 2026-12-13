@@ -1,96 +1,139 @@
 package proxy
 
 import (
-	"crypto/hmac"
+	"context"
 	"crypto/rand"
-	"crypto/sha256"
-	"encoding/base64"
-	"encoding/binary"
-	"errors"
-	"io"
+	_ "embed"
 	"net/http"
 	"net/url"
-	"slices"
-	"strconv"
 	"strings"
-	"time"
 
 	"oddparts.dev/subrouter/internal/accounts"
-	"oddparts.dev/subrouter/internal/buildversion"
 	"oddparts.dev/subrouter/internal/tenant"
 )
 
-type v2Route struct{ method, path, permission string }
+const v2Base = "/api/v2"
 
-var v2Routes = []v2Route{
-	{"GET", "/", "read"},
-	{"GET", "/openapi.json", "read"},
-	{"GET", "/requests/{request_id}", "pool"},
-	{"GET", "/events", "pool"},
-	{"GET", "/health", "read"},
-	{"GET", "/whoami", "read"},
-	{"GET", "/capabilities", "read"},
-	{"GET", "/providers", "read"},
-	{"GET", "/models", "pool"},
-	{"GET", "/models/{id}", "pool"},
-	{"POST", "/c/anthropic/v1/messages", "pool"},
-	{"POST", "/c/anthropic/v1/messages/count_tokens", "pool"},
-	{"POST", "/c/openai/responses", "pool"},
-	{"POST", "/c/openai/responses/compact", "pool"},
-	{"POST", "/c/openai/chat/completions", "pool"},
-	{"GET", "/providers/{provider}", "read"},
-	{"GET", "/p/{provider}/models", "pool"},
-	{"GET", "/p/{provider}/models/{id}", "pool"},
-	{"POST", "/p/{provider}/v1/messages", "pool"},
-	{"POST", "/p/{provider}/v1/messages/count_tokens", "pool"},
-	{"POST", "/p/{provider}/responses", "pool"},
-	{"POST", "/p/{provider}/responses/compact", "pool"},
-	{"POST", "/p/{provider}/chat/completions", "pool"},
-	{"POST", "/p/bedrock/native/model/{model}/invoke", "pool"},
-	{"POST", "/p/bedrock/native/model/{model}/invoke-with-response-stream", "pool"},
-	{"POST", "/p/antigravity/native/v1internal:generateContent", "pool"},
-	{"POST", "/p/antigravity/native/v1internal:streamGenerateContent", "pool"},
-	{"GET", "/accounts", "read"},
-	{"GET", "/accounts/{id}", "read"},
-	{"GET", "/usage", "read"},
-	{"GET", "/accounts/{id}/usage", "read"},
-	{"GET", "/usage/tokens", "operator"},
-	{"GET", "/usage/costs", "operator"},
-	{"GET", "/usage/devices", "operator"},
-	{"GET", "/sessions", "manage"},
-	{"GET", "/sessions/{agent}/{session_id}", "read"},
-	{"GET", "/admin/accounts/{id}/policy", "manage"},
-	{"PATCH", "/admin/accounts/{id}/policy", "manage"},
-	{"POST", "/admin/accounts/{id}/rename", "manage"},
-	{"DELETE", "/admin/accounts/{id}", "manage"},
-	{"POST", "/admin/accounts/refresh", "manage"},
-	{"GET", "/admin/imports", "import"},
-	{"POST", "/admin/imports", "import"},
-	{"POST", "/admin/accounts/{id}/qwen-console", "import"},
-	{"POST", "/admin/accounts/{id}/claude-web-balance", "manage"},
-	{"GET", "/admin/accounts/{id}/credit", "read"},
-	{"PUT", "/admin/accounts/{id}/credit", "manage"},
-	{"GET", "/admin/reset-credits", "operator"},
-	{"POST", "/admin/quota-resets", "operator"},
-	{"DELETE", "/admin/sessions/{agent}/{session_id}", "operator"},
-	{"GET", "/admin/tenants", "operator"},
-	{"POST", "/admin/tenants", "operator"},
-	{"POST", "/admin/tenants/{tenant}/keys", "operator"},
-	{"DELETE", "/admin/tenants/{tenant}/keys/{key}", "operator"},
-	{"GET", "/diagnostics/errors", "operator"},
-	{"GET", "/diagnostics/account-state", "operator"},
-	{"GET", "/diagnostics/credential-failures", "operator"},
-	{"GET", "/diagnostics/capacity", "operator"},
-	{"GET", "/diagnostics/placements", "operator"},
-	{"GET", "/diagnostics/traffic", "operator"},
-	{"GET", "/diagnostics/streams", "operator"},
-	{"GET", "/diagnostics/metrics", "operator"},
-	{"GET", "/diagnostics/transcript-stats", "operator"},
-	{"POST", "/auth/stack", "stack"},
-	{"DELETE", "/auth/stack/tenant", "stack"},
-	{"GET", "/c/claude-code/v1/models", "pool"},
-	{"POST", "/c/claude-code/v1/messages", "pool"},
-	{"POST", "/c/claude-code/v1/messages/count_tokens", "pool"},
+//go:embed v2.openapi.json
+var v2Spec []byte
+
+func v2Path(path string) bool { return path == v2Base || strings.HasPrefix(path, v2Base+"/") }
+
+type v2Endpoint struct {
+	http.Handler
+	route v2Route
+}
+
+type v2Route struct {
+	method, path, permission, api string
+	handle                        func(Server, http.ResponseWriter, *http.Request)
+}
+
+var (
+	v2Routes   []v2Route
+	v2Patterns = map[string]v2Route{}
+	v2Matcher  = http.NewServeMux()
+)
+
+func init() {
+	v2Routes = []v2Route{
+		{"GET", "/", "read", "", Server.v2Index},
+		{"GET", "/openapi.json", "read", "", Server.v2Index},
+		{"GET", "/health", "read", "", Server.v2Index},
+		{"GET", "/whoami", "read", "", Server.v2Index},
+		{"GET", "/capabilities", "read", "", Server.v2Index},
+
+		{"GET", "/requests/{request_id}", "pool", "", Server.v2Receipt},
+
+		{"GET", "/events", "pool", "", Server.v2EventsHandler},
+
+		{"GET", "/providers", "read", "", Server.v2Providers},
+		{"GET", "/providers/{provider}", "read", "", Server.v2Providers},
+
+		{"GET", "/models", "pool", "", Server.v2Native},
+		{"GET", "/models/{id}", "pool", "", Server.v2Native},
+		{"POST", "/c/anthropic/v1/messages", "pool", claudeCodeAPIMessages, Server.v2Native},
+		{"POST", "/c/anthropic/v1/messages/count_tokens", "pool", claudeCodeAPIMessages, Server.v2Native},
+		{"POST", "/c/openai/responses", "pool", claudeCodeAPIResponses, Server.v2Native},
+		{"POST", "/c/openai/responses/compact", "pool", claudeCodeAPIResponses, Server.v2Native},
+		{"POST", "/c/openai/chat/completions", "pool", claudeCodeAPIChat, Server.v2Native},
+		{"GET", "/p/{provider}/models", "pool", "", Server.v2Native},
+		{"GET", "/p/{provider}/models/{id}", "pool", "", Server.v2Native},
+		{"POST", "/p/{provider}/v1/messages", "pool", claudeCodeAPIMessages, Server.v2Native},
+		{"POST", "/p/{provider}/v1/messages/count_tokens", "pool", claudeCodeAPIMessages, Server.v2Native},
+		{"POST", "/p/{provider}/responses", "pool", claudeCodeAPIResponses, Server.v2Native},
+		{"POST", "/p/{provider}/responses/compact", "pool", claudeCodeAPIResponses, Server.v2Native},
+		{"POST", "/p/{provider}/chat/completions", "pool", claudeCodeAPIChat, Server.v2Native},
+		{"GET", "/usage", "read", "", Server.v2Native},
+
+		{"POST", "/p/bedrock/native/model/{model}/invoke", "pool", "", Server.v2Compat},
+		{"POST", "/p/bedrock/native/model/{model}/invoke-with-response-stream", "pool", "", Server.v2Compat},
+		{"POST", "/p/antigravity/native/v1internal:generateContent", "pool", "", Server.v2Compat},
+		{"POST", "/p/antigravity/native/v1internal:streamGenerateContent", "pool", "", Server.v2Compat},
+		{"GET", "/c/claude-code/v1/models", "pool", "", Server.v2Compat},
+		{"POST", "/c/claude-code/v1/messages", "pool", "", Server.v2Compat},
+		{"POST", "/c/claude-code/v1/messages/count_tokens", "pool", "", Server.v2Compat},
+
+		{"GET", "/accounts", "read", "", Server.v2Accounts},
+		{"GET", "/accounts/{id}", "read", "", Server.v2Accounts},
+		{"GET", "/accounts/{id}/usage", "read", "", Server.v2Accounts},
+
+		{"GET", "/usage/tokens", "operator", "", Server.v2Reports},
+		{"GET", "/usage/costs", "operator", "", Server.v2Reports},
+		{"GET", "/usage/devices", "operator", "", Server.v2Reports},
+		{"GET", "/sessions", "manage", "", Server.v2Reports},
+		{"GET", "/sessions/{agent}/{session_id}", "read", "", Server.v2Reports},
+		{"DELETE", "/admin/sessions/{agent}/{session_id}", "operator", "", Server.v2Reports},
+
+		{"GET", "/admin/accounts/{id}/policy", "manage", "", Server.v2Policy},
+		{"PATCH", "/admin/accounts/{id}/policy", "manage", "", Server.v2Policy},
+		{"POST", "/admin/accounts/{id}/rename", "manage", "", Server.v2Policy},
+		{"DELETE", "/admin/accounts/{id}", "manage", "", Server.v2Policy},
+		{"POST", "/admin/accounts/refresh", "manage", "", Server.v2Policy},
+
+		{"GET", "/admin/imports", "import", "", Server.v2Imports},
+		{"POST", "/admin/imports", "import", "", Server.v2Imports},
+		{"POST", "/admin/accounts/{id}/qwen-console", "import", "", Server.v2Imports},
+		{"POST", "/admin/accounts/{id}/claude-web-balance", "manage", "", Server.v2Imports},
+
+		{"GET", "/admin/accounts/{id}/credit", "read", "", Server.v2Billing},
+		{"PUT", "/admin/accounts/{id}/credit", "manage", "", Server.v2Billing},
+		{"GET", "/admin/reset-credits", "operator", "", Server.v2Billing},
+		{"POST", "/admin/quota-resets", "operator", "", Server.v2Billing},
+
+		{"GET", "/admin/tenants", "operator", "", nil},
+		{"POST", "/admin/tenants", "operator", "", nil},
+		{"POST", "/admin/tenants/{tenant}/keys", "operator", "", nil},
+		{"DELETE", "/admin/tenants/{tenant}/keys/{key}", "operator", "", nil},
+		{"POST", "/auth/stack", "stack", "", nil},
+		{"DELETE", "/auth/stack/tenant", "stack", "", nil},
+
+		{"GET", "/diagnostics/errors", "operator", "", Server.v2Diagnostics},
+		{"GET", "/diagnostics/account-state", "operator", "", Server.v2Diagnostics},
+		{"GET", "/diagnostics/credential-failures", "operator", "", Server.v2Diagnostics},
+		{"GET", "/diagnostics/capacity", "operator", "", Server.v2Diagnostics},
+		{"GET", "/diagnostics/placements", "operator", "", Server.v2Diagnostics},
+		{"GET", "/diagnostics/traffic", "operator", "", Server.v2Diagnostics},
+		{"GET", "/diagnostics/streams", "operator", "", Server.v2Diagnostics},
+		{"GET", "/diagnostics/metrics", "operator", "", Server.v2Diagnostics},
+		{"GET", "/diagnostics/transcript-stats", "operator", "", Server.v2Diagnostics},
+	}
+	for _, op := range v2Routes {
+		for _, pattern := range op.patterns() {
+			v2Patterns[pattern] = op
+			v2Matcher.Handle(pattern, v2Endpoint{http.NotFoundHandler(), op})
+		}
+	}
+}
+
+func (op v2Route) patterns() []string {
+	prefix := op.method + " " + v2Base
+	if op.path == "/" {
+		return []string{prefix, prefix + "/{$}"}
+	}
+	path := strings.Replace(op.path, "/models/{id}", "/models/{id...}", 1)
+	path = strings.Replace(path, "/{session_id}", "/{session_id...}", 1)
+	return []string{prefix + path}
 }
 
 type v2TenantContext struct{}
@@ -104,61 +147,32 @@ func v2Tenant(r *http.Request) bool {
 	return ok
 }
 
+// ServeMux redirects cleaned paths before calling a handler. A redirect from
+// a tenant worker would lose the tenant prefix and could replay a write.
+func guardV2(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if v2Path(r.URL.Path) && (!v2Path(r.URL.EscapedPath()) || v2Lookup(r).path == "") {
+			v2Unknown(w, r)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func v2Lookup(r *http.Request) v2Route {
+	handler, _ := v2Matcher.Handler(r)
+	endpoint, ok := handler.(v2Endpoint)
+	if !ok || endpoint.route.method != r.Method {
+		return v2Route{}
+	}
+	return endpoint.route
+}
+
 func v2Match(r *http.Request) v2Route {
-	path := strings.TrimPrefix(r.URL.Path, v2Base)
-	if path == "" {
-		path = "/"
+	if r.Pattern == "" {
+		return v2Lookup(r)
 	}
-	for _, route := range v2Routes {
-		if route.method != r.Method {
-			continue
-		}
-		if !strings.Contains(route.path, "{") {
-			if route.path == path {
-				return route
-			}
-			continue
-		}
-		// Model and session identifiers may themselves contain slashes.
-		rest := path
-		pattern, _, _ := strings.Cut(route.path, "{")
-		if !strings.HasPrefix(path, pattern) {
-			continue
-		}
-		var params [2][2]string
-		n := 0
-		matched := true
-		for segment := range strings.SplitSeq(route.path[1:], "/") {
-			if !strings.HasPrefix(rest, "/") {
-				matched = false
-				break
-			}
-			part, _, _ := strings.Cut(rest[1:], "/")
-			if strings.HasPrefix(segment, "{") {
-				name := segment[1 : len(segment)-1]
-				if name == "session_id" || name == "id" && strings.Contains(route.path, "/models/") {
-					part = rest[1:]
-				}
-				if part == "" || part == "." || part == ".." {
-					matched = false
-					break
-				}
-				params[n] = [2]string{name, part}
-				n++
-			} else if part != segment {
-				matched = false
-				break
-			}
-			rest = rest[len(part)+1:]
-		}
-		if matched && rest == "" {
-			for _, kv := range params[:n] {
-				r.SetPathValue(kv[0], kv[1])
-			}
-			return route
-		}
-	}
-	return v2Route{}
+	return v2Patterns[r.Pattern]
 }
 
 func (op v2Route) tenantAllowed(key tenant.Key) bool {
@@ -238,8 +252,9 @@ func (op v2Route) discovery() bool {
 }
 
 func (op v2Route) global() bool {
-	return strings.HasPrefix(op.path, "/admin/tenants") || op.permission == "stack"
+	return op.handle == nil && op.path != ""
 }
+
 func (op v2Route) idempotent() bool {
 	return op.method == "POST" && (op.path == "/admin/imports" || op.path == "/admin/quota-resets" || strings.HasPrefix(op.path, "/admin/tenants"))
 }
@@ -262,168 +277,6 @@ func (s Server) v2Account(r *http.Request, id string) (accounts.AccountWithPolic
 		}
 	}
 	return accounts.AccountWithPolicy{}, errAccountPolicyNotFound
-}
-
-func (s Server) v2Index(w http.ResponseWriter, r *http.Request, path string) {
-	w.Header().Set("Link", `</api/v2/openapi.json>; rel="service-desc"; type="application/json"`)
-	switch path {
-	case "/openapi.json":
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write(v2Spec)
-		return
-	case "/health":
-		ready := s.ReadyCheck == nil || s.ReadyCheck() == nil
-		writeJSON(w, map[string]any{"ready": ready && !s.Lifecycle.Draining(), "version": buildversion.Version()})
-		return
-	}
-	hasAGY := false
-	for _, a := range s.accountListContext(r.Context()) {
-		if a.Provider == accounts.ProviderAntigravity {
-			hasAGY = true
-			break
-		}
-	}
-	ops := []string{}
-	permissions := []string{}
-	links := map[string]string{"capabilities": "capabilities", "openapi": "openapi.json"}
-	for _, op := range v2Routes {
-		if strings.HasPrefix(op.path, "/p/bedrock/") && (s.Bedrock == nil || !s.Bedrock.configured()) {
-			continue
-		}
-		if strings.HasPrefix(op.path, "/p/antigravity/") && !hasAGY {
-			continue
-		}
-		if !s.v2Allowed(r, op) {
-			continue
-		}
-		if op.global() && r.Context().Value(v2GlobalKey{}) == nil {
-			continue
-		}
-		ops = append(ops, op.method+" "+op.path)
-		if !slices.Contains(permissions, op.permission) {
-			permissions = append(permissions, op.permission)
-		}
-		switch op.path {
-		case "/models", "/usage", "/events", "/providers":
-			key := op.path[1:]
-			links[key] = key
-		}
-	}
-	slices.Sort(ops)
-	if path == "/whoami" {
-		scope := "default"
-		if access, ok := r.Context().Value(v2TenantContext{}).(v2Access); ok {
-			scope = access.id
-		}
-		writeJSON(w, map[string]any{"scope": scope, "permissions": permissions})
-		return
-	}
-	interfaces := []any{}
-	if slices.Contains(permissions, "pool") {
-		interfaces = []any{
-			map[string]any{"base_path": "/c/openai", "protocols": []string{claudeCodeAPIChat, claudeCodeAPIResponses}, "translates": false},
-			map[string]any{"base_path": "/c/anthropic", "protocols": []string{claudeCodeAPIMessages}, "translates": false},
-			map[string]any{"base_path": "/c/claude-code", "protocols": []string{claudeCodeAPIMessages}, "translates": true},
-		}
-	}
-	caps := map[string]any{"operations": ops, "transports": []string{"http", "sse"}, "interfaces": interfaces, "receipt_proof_header": "X-Subrouter-Receipt-Proof"}
-	if path == "/capabilities" {
-		writeJSON(w, caps)
-		return
-	}
-	writeJSON(w, map[string]any{"api_version": "v2", "server_version": buildversion.Version(), "capabilities": caps, "links": links})
-}
-
-type v2GlobalKey struct{}
-
-func v2Range(r *http.Request) (time.Time, time.Time, error) {
-	q := r.URL.Query()
-	end := time.Now().UTC()
-	var err error
-	if q.Has("to") {
-		end, err = time.Parse(time.RFC3339Nano, q.Get("to"))
-		if err != nil {
-			return time.Time{}, time.Time{}, err
-		}
-	}
-	start := end.Add(-time.Hour)
-	if q.Has("from") {
-		start, err = time.Parse(time.RFC3339Nano, q.Get("from"))
-	}
-	if err != nil || !start.Before(end) || end.Sub(start) > 30*24*time.Hour {
-		return time.Time{}, time.Time{}, errors.New("invalid time range")
-	}
-	return start, end, nil
-}
-
-type v2CursorStore struct{}
-
-var v2PageKey = []byte(rand.Text())
-
-func v2Page[T any](w http.ResponseWriter, r *http.Request, rows []T, metadata ...map[string]any) {
-	q := r.URL.Query()
-	cursor := q.Get("cursor")
-	q.Del("cursor")
-	limit := 100
-	if q.Has("limit") {
-		limit, _ = strconv.Atoi(q.Get("limit"))
-	}
-	if limit < 1 || limit > 500 {
-		piError(w, "", 400, "invalid_limit", "Expected a limit between 1 and 500")
-		return
-	}
-	key := v2PageKey
-	if ids, ok := r.Context().Value(v2CursorStore{}).(*v2Identities); ok {
-		var err error
-		key, err = ids.reportReferenceKey()
-		if err != nil {
-			piError(w, "", 503, "cursor_unavailable", "Cannot sign page cursor")
-			return
-		}
-	}
-	signed := func(offset int) []byte {
-		h := hmac.New(sha256.New, key)
-		io.WriteString(h, "cursor\x00")
-		for _, part := range []string{r.URL.Path, q.Encode(), r.Header.Get("Authorization"), r.Header.Get("X-Subrouter-Admin-Token")} {
-			io.WriteString(h, part)
-			h.Write([]byte{0})
-		}
-		if access, ok := r.Context().Value(v2TenantContext{}).(v2Access); ok {
-			io.WriteString(h, access.key.Hash)
-		}
-		prefix := binary.BigEndian.AppendUint64(nil, uint64(offset))
-		h.Write(prefix)
-		return h.Sum(prefix)
-	}
-	offset := 0
-	if cursor != "" {
-		raw, err := base64.RawURLEncoding.DecodeString(cursor)
-		if err == nil && len(raw) == 40 {
-			offset = int(binary.BigEndian.Uint64(raw))
-		}
-		if offset <= 0 || offset > len(rows) || !hmac.Equal(raw, signed(offset)) {
-			piError(w, "", 400, "invalid_cursor", "Invalid cursor")
-			return
-		}
-	}
-	end := min(offset+limit, len(rows))
-	var next *string
-	if end < len(rows) {
-		value := base64.RawURLEncoding.EncodeToString(signed(end))
-		next = &value
-	}
-	if rows == nil {
-		rows = []T{}
-	}
-	out := map[string]any{}
-	for _, fields := range metadata {
-		for k, value := range fields {
-			out[k] = value
-		}
-	}
-	out["data"] = rows[offset:end]
-	out["next_cursor"] = next
-	writeJSON(w, out)
 }
 
 func (s Server) v2MutationCaller(r *http.Request) *http.Request {
@@ -458,10 +311,52 @@ func tenantRequestError(w http.ResponseWriter, r *http.Request, message string, 
 	w.Header().Set("Cache-Control", "private, no-store")
 	probe := &http.Request{Method: r.Method, URL: &url.URL{Path: path}}
 	op := v2Match(probe)
-	piError(w, v2APIs[op.path], status, piErrorType(status), message)
+	piError(w, op.api, status, piErrorType(status), message)
 }
 
 func (s Server) registerV2(mux *http.ServeMux) {
-	mux.HandleFunc(v2Base, s.serveV2)
-	mux.HandleFunc(v2Base+"/", s.serveV2)
+	for pattern, op := range v2Patterns {
+		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) { s.serveV2(w, r, op) })
+	}
+	mux.HandleFunc(v2Base, v2Unknown)
+	mux.HandleFunc(v2Base+"/", v2Unknown)
+}
+
+func v2Unknown(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("X-Subrouter-Request-ID", rand.Text())
+	piError(w, "", 404, "not_found_error", "Unknown endpoint")
+}
+
+func (s Server) serveV2(w http.ResponseWriter, r *http.Request, op v2Route) {
+	if r.Method != op.method || strings.HasSuffix(op.path, "/models/{id}") && r.PathValue("id") == "" ||
+		strings.HasSuffix(op.path, "/{session_id}") && r.PathValue("session_id") == "" {
+		v2Unknown(w, r)
+		return
+	}
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Set("X-Subrouter-Request-ID", rand.Text())
+	if !s.v2Allowed(r, op) {
+		status := 401
+		if s.localProxyAuthorized(r) {
+			status = 403
+		}
+		piError(w, op.api, status, piErrorType(status), "Not authorized for this operation")
+		return
+	}
+	if op.global() {
+		v2Unknown(w, r)
+		return
+	}
+	if _, presented := presentedSessionLeaseToken(r); (presented || s.RequireSessionLease) && !strings.HasPrefix(op.path, "/c/claude-code/") {
+		s.v2Lease(w, r, op)
+		return
+	}
+	if op.idempotent() {
+		r = s.v2MutationCaller(r)
+		if !s.v2Mutations.admit(w, r) {
+			return
+		}
+	}
+	r = r.WithContext(context.WithValue(r.Context(), v2CursorStore{}, s.v2IDs))
+	op.handle(s, w, r)
 }

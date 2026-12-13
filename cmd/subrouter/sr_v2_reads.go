@@ -12,6 +12,12 @@ import (
 	"oddparts.dev/subrouter/internal/accounts"
 )
 
+const (
+	srV2Accounts = "/accounts"
+	srV2Usage    = "/usage"
+	srV2Sessions = "/sessions"
+)
+
 type srV2Account struct {
 	PrepaidBalanceCents *float64          `json:"prepaid_balance_cents"`
 	ID                  string            `json:"id"`
@@ -120,22 +126,25 @@ func (w srV2Window) usageWindow() (accounts.UsageWindow, bool) {
 	return window, true
 }
 
-func serverHasLegacyAdminStatus(server srServerConfig) bool {
-	return server.requestClient != nil || strings.TrimSpace(server.AdminToken) != ""
-}
-
-func selectV2StatusView(client *srV2Client, server srServerConfig) bool {
+func (r srRunner) serverV2StatusClient(ctx context.Context, server srServerConfig, timeout time.Duration) (*srV2Client, error) {
 	// Manager views still carry labels and operator fields on the legacy API.
-	return !serverHasLegacyAdminStatus(server) && !client.supports(http.MethodGet, "/sessions")
+	if server.requestClient != nil || strings.TrimSpace(server.AdminToken) != "" {
+		return nil, nil
+	}
+	client, err := r.serverV2Client(ctx, server, timeout)
+	if err != nil || client.supports(http.MethodGet, srV2Sessions) {
+		return nil, err
+	}
+	return client, nil
 }
 
 func (r srRunner) fetchServerStatusUsage(ctx context.Context, server srServerConfig) ([]remoteServerUsageStatus, bool, error) {
-	if !srObservationRefresh(ctx) && !serverHasLegacyAdminStatus(server) {
-		client, err := r.serverV2Client(ctx, server, 15*time.Second)
+	if !srObservationRefresh(ctx) {
+		client, err := r.serverV2StatusClient(ctx, server, 15*time.Second)
 		if err != nil {
 			return nil, false, err
 		}
-		if selectV2StatusView(client, server) && client.supports(http.MethodGet, "/usage") {
+		if client.supports(http.MethodGet, srV2Usage) {
 			statuses, err := client.fetchUsage(ctx)
 			return statuses, true, err
 		}
@@ -148,7 +157,7 @@ func (c *srV2Client) fetchUsage(ctx context.Context) ([]remoteServerUsageStatus,
 		AsOf     time.Time     `json:"as_of"`
 		Accounts []srV2Account `json:"accounts"`
 	}
-	if err := c.do(ctx, http.MethodGet, srV2Base+"/usage", nil, &snapshot); err != nil {
+	if err := c.do(ctx, http.MethodGet, srV2Usage, nil, &snapshot); err != nil {
 		return nil, err
 	}
 	if snapshot.Accounts == nil || snapshot.AsOf.IsZero() {
@@ -161,23 +170,29 @@ func (c *srV2Client) fetchUsage(ctx context.Context) ([]remoteServerUsageStatus,
 	return statuses, nil
 }
 
-func (r srRunner) listV2Accounts(ctx context.Context, client *srV2Client, server srServerConfig) error {
+func (c *srV2Client) fetchAccounts(ctx context.Context) ([]srV2Account, error) {
 	var inventory struct {
 		Accounts []srV2Account `json:"accounts"`
 	}
-	if err := client.do(ctx, http.MethodGet, srV2Base+"/accounts", nil, &inventory); err != nil {
+	err := c.do(ctx, http.MethodGet, srV2Accounts, nil, &inventory)
+	return inventory.Accounts, err
+}
+
+func (r srRunner) listV2Accounts(ctx context.Context, client *srV2Client, server srServerConfig) error {
+	inventory, err := client.fetchAccounts(ctx)
+	if err != nil {
 		return err
 	}
-	if inventory.Accounts == nil {
+	if inventory == nil {
 		return fmt.Errorf("server API v2 returned invalid account inventory")
 	}
 	fmt.Fprintln(r.out, r.serverHeading(server))
-	if len(inventory.Accounts) == 0 {
+	if len(inventory) == 0 {
 		fmt.Fprintln(r.out, "No accounts configured on server.")
 		return nil
 	}
 	fmt.Fprintln(r.out)
-	for _, account := range inventory.Accounts {
+	for _, account := range inventory {
 		pool := string(account.Pool)
 		if account.Plan != "" {
 			pool += "/" + account.Plan

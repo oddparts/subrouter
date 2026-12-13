@@ -70,6 +70,13 @@ func piModelPublisher(route claudeCodeRoute) string {
 	}
 }
 
+func v2CanonicalModelID(publisher, wireID string) string {
+	if publisher == "qwen" && wireID == "qwen4.0-max-preview" {
+		return "qwen4-max-preview"
+	}
+	return wireID
+}
+
 func v2ModelPublisherPriority(publisher string) int {
 	for i, name := range []string{"codex", "openai", "qwen-oauth", "kimi", "zai", "openrouter", "deepseek", "together", "fireworks", "opencode-zen", "grok", "qwen", "qwen-token", "claude", "antigravity"} {
 		if publisher == name {
@@ -151,10 +158,14 @@ func normalizeV2ModelNameInput(input v2ModelNameInput) (v2ModelNameInput, error)
 	if input.wireID == "" || len(input.wireID) > v2ModelNameMaxLength || strings.ContainsRune(input.wireID, '\x00') {
 		return v2ModelNameInput{}, errors.New("invalid upstream model ID")
 	}
-	if input.publisher == "qwen" && piCanonical(input.wireID) == "qwen4-max-preview" {
-		input.wireID = "qwen4-max-preview"
+	canonicalID := v2CanonicalModelID(input.publisher, input.wireID)
+	if canonicalID != input.wireID {
+		input.aliases = append(input.aliases, input.wireID)
+	}
+	if input.publisher == "qwen" && canonicalID == "qwen4-max-preview" {
 		input.aliases = append(input.aliases, "qwen4.0-max-preview")
 	}
+	input.wireID = canonicalID
 	aliases := make([]string, 0, len(input.aliases))
 	for _, alias := range input.aliases {
 		alias = strings.TrimSpace(alias)

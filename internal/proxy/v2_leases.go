@@ -11,11 +11,12 @@ import (
 	"time"
 
 	"oddparts.dev/subrouter/internal/accounts"
+	"oddparts.dev/subrouter/session"
 )
 
-func (s Server) v2Lease(w http.ResponseWriter, r *http.Request) {
+func (s Server) v2Lease(w http.ResponseWriter, r *http.Request, op v2Route) {
 	path := strings.TrimPrefix(r.URL.Path, v2Base)
-	api := v2APIs[path]
+	api := op.api
 	if v2Selector(r) {
 		piError(w, api, http.StatusBadRequest, "unsupported_selector", "Select the model in the request body")
 		return
@@ -34,12 +35,16 @@ func (s Server) v2Lease(w http.ResponseWriter, r *http.Request) {
 		s.v2LeaseModels(w, r, lease, path)
 		return
 	}
-	if r.Method != http.MethodPost || api == "" {
-		piError(w, api, http.StatusNotFound, "not_found_error", "Unknown endpoint")
+	if strings.HasPrefix(path, "/p/") {
+		piError(w, api, http.StatusForbidden, "permission_error", "Session lease does not allow provider selection")
 		return
 	}
-	if strings.HasPrefix(path, "/p/") || strings.HasSuffix(path, "/count_tokens") || strings.HasSuffix(path, "/compact") {
+	if strings.HasSuffix(path, "/count_tokens") || strings.HasSuffix(path, "/compact") {
 		piError(w, api, http.StatusForbidden, "permission_error", "Session lease does not allow this operation")
+		return
+	}
+	if r.Method != http.MethodPost || api == "" {
+		piError(w, api, http.StatusNotFound, "not_found_error", "Unknown endpoint")
 		return
 	}
 	if encoding := strings.TrimSpace(r.Header.Get("Content-Encoding")); encoding != "" && !strings.EqualFold(encoding, "identity") {
@@ -51,34 +56,45 @@ func (s Server) v2Lease(w http.ResponseWriter, r *http.Request) {
 		piError(w, api, http.StatusForbidden, "permission_error", "Session lease does not allow this protocol")
 		return
 	}
-	probe := v2LeaseAlias(r, legacyPath)
+	probe := v2AdapterRequest(r, legacyPath)
 	if !lease.allowsRequest(probe) {
 		piError(w, api, http.StatusForbidden, "permission_error", "Session lease does not allow this operation")
 		return
 	}
-	models, err := requestJSONModels(probe, replayablePostMaxBodyBytes)
-	if err != nil || len(models) != 1 {
-		piError(w, api, http.StatusBadRequest, "invalid_request_error", "Request must contain one model")
+	if probe.Body == nil || !strings.Contains(strings.ToLower(probe.Header.Get("Content-Type")), "json") {
+		piError(w, api, http.StatusBadRequest, "invalid_request_error", "JSON request body is required")
 		return
 	}
+	raw, err := io.ReadAll(io.LimitReader(probe.Body, claudeCodeMaxBody+1))
+	if err != nil {
+		piError(w, api, http.StatusBadRequest, "invalid_request_error", "Request body could not be read")
+		return
+	}
+	if len(raw) > claudeCodeMaxBody {
+		piError(w, api, http.StatusRequestEntityTooLarge, "request_too_large", "Request too large")
+		return
+	}
+	probe.Body = io.NopCloser(bytes.NewReader(raw))
+	probe.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(raw)), nil }
+	probe.ContentLength = int64(len(raw))
 	if err := lease.validateRequestModel(probe); err != nil {
 		piError(w, api, http.StatusForbidden, "permission_error", "Request model is outside the session lease")
 		return
 	}
-	model, ok := s.v2LeaseModel(probe, lease, api, legacyPath, models[0])
-	if !ok {
-		piError(w, api, http.StatusForbidden, "permission_error", "Session route is unavailable")
-		return
-	}
-	body, err := io.ReadAll(io.LimitReader(probe.Body, claudeCodeMaxBody+1))
-	if err != nil || len(body) > claudeCodeMaxBody {
-		piError(w, api, http.StatusBadRequest, "invalid_request_error", "Request body could not be read")
-		return
-	}
-	probe.Body = io.NopCloser(bytes.NewReader(body))
 	var payload map[string]json.RawMessage
-	if json.Unmarshal(body, &payload) != nil || payload == nil {
+	if json.Unmarshal(raw, &payload) != nil || payload == nil {
 		piError(w, api, http.StatusBadRequest, "invalid_request_error", "Expected a JSON object")
+		return
+	}
+	var modelID string
+	if json.Unmarshal(payload["model"], &modelID) != nil || strings.TrimSpace(modelID) == "" {
+		piError(w, api, http.StatusBadRequest, "invalid_request_error", "Request must contain a model")
+		return
+	}
+	modelID = session.NormalizeModel(modelID)
+	model, ok := s.v2LeaseModel(probe, lease, api, legacyPath, modelID)
+	if !ok {
+		piError(w, api, http.StatusForbidden, "permission_error", "Request model is outside the session lease")
 		return
 	}
 	if payload["model"], err = json.Marshal(model.wireModel); err != nil {
@@ -137,10 +153,6 @@ func (s Server) v2LeaseModel(r *http.Request, lease sessionLease, api, path, mod
 		}
 		route = claudeCodeRoute{Name: entry.PathPrefix, API: api, MessagesPath: entry.LeasePath, AuthMode: lease.AuthMode, AccountProvider: owner}
 	}
-	probe := v2LeaseAlias(r, path)
-	if !lease.allowsRequest(probe) {
-		return piModel{}, false
-	}
 	basePath, requestPath, ok := piOperationPaths(api)
 	if !ok {
 		return piModel{}, false
@@ -184,15 +196,6 @@ func (s Server) v2LeaseModel(r *http.Request, lease sessionLease, api, path, mod
 	return piModel{}, false
 }
 
-func v2LeaseAlias(r *http.Request, path string) *http.Request {
-	clone := r.Clone(r.Context())
-	u := *r.URL
-	u.Path, u.RawPath = path, ""
-	clone.URL = &u
-	clone.RequestURI = u.RequestURI()
-	return clone
-}
-
 func (s Server) v2LeaseModels(w http.ResponseWriter, r *http.Request, lease sessionLease, path string) {
 	if lease.Provider != accounts.ProviderCodex || lease.AuthMode != accounts.AuthModeOAuth {
 		piError(w, "", http.StatusForbidden, "permission_error", "Session lease does not allow model discovery")
@@ -211,7 +214,7 @@ func (s Server) v2LeaseModels(w http.ResponseWriter, r *http.Request, lease sess
 		return
 	}
 	query := url.Values{"client_version": {piCodexVersion}}
-	probe := v2LeaseAlias(r, "/v1/models")
+	probe := v2AdapterRequest(r, "/v1/models")
 	probe.URL.RawQuery = query.Encode()
 	probe.RequestURI = probe.URL.RequestURI()
 	if !lease.allowsRequest(probe) || lease.validateRequestModel(probe) != nil {
@@ -223,7 +226,7 @@ func (s Server) v2LeaseModels(w http.ResponseWriter, r *http.Request, lease sess
 		return
 	}
 	defer finish()
-	started = v2LeaseAlias(started, path)
+	started = v2AdapterRequest(started, path)
 	started.URL.RawQuery = r.URL.RawQuery
 	started.RequestURI = started.URL.RequestURI()
 	s.v2LeaseCatalogResponse(w, started, lease, requestedID)

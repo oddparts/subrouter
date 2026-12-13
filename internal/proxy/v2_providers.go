@@ -65,7 +65,7 @@ func (spec v2ProviderSpec) matches(a accounts.Account) bool {
 	return spec.authMode == "" || a.AuthMode == spec.authMode
 }
 
-func v2ProtocolsFor(spec v2ProviderSpec, rows []accounts.Account) []string {
+func v2ProtocolsFor(rows []accounts.Account) []string {
 	protocols := []string{}
 	add := func(api string) {
 		if !slices.Contains(protocols, api) {
@@ -73,30 +73,34 @@ func v2ProtocolsFor(spec v2ProviderSpec, rows []accounts.Account) []string {
 		}
 	}
 	for _, a := range rows {
-		switch spec.scope.ID {
-		case "codex", "openai":
-			add(claudeCodeAPIResponses)
-		case "claude":
-			add(claudeCodeAPIMessages)
-		case "kimi":
-			add(claudeCodeAPIChat)
-			add(claudeCodeAPIMessages)
-		case "qwen-token":
-			add(claudeCodeAPIChat)
-			add(claudeCodeAPIMessages)
-		case "qwen":
-			add(claudeCodeAPIChat)
-			if accountProviderFor(a.Provider) == accounts.ProviderQwenToken {
-				add(claudeCodeAPIMessages)
-			}
-		case "antigravity":
-		default:
-			if entry, ok := keyedProviderFor(spec.provider); ok && entry.LeaseAPI != "" {
-				add(entry.LeaseAPI)
-			}
+		for _, api := range v2ProviderAPIs(a.Provider) {
+			add(api)
 		}
 	}
 	return protocols
+}
+
+func v2ProviderAPIs(provider accounts.Provider) []string {
+	provider = accountProviderFor(accountProviderOrCodex(accounts.Account{Provider: provider}))
+	switch provider {
+	case accounts.ProviderCodex:
+		return []string{claudeCodeAPIResponses}
+	case accounts.ProviderClaude:
+		return []string{claudeCodeAPIMessages}
+	case accounts.ProviderAntigravity:
+		return []string{}
+	case accounts.ProviderKimi:
+		return []string{claudeCodeAPIChat, claudeCodeAPIMessages}
+	case accounts.ProviderQwen:
+		return []string{claudeCodeAPIChat}
+	case accounts.ProviderQwenToken:
+		return []string{claudeCodeAPIChat, claudeCodeAPIMessages}
+	default:
+		if entry, ok := keyedProviderFor(provider); ok && entry.LeaseAPI != "" {
+			return []string{entry.LeaseAPI}
+		}
+		return []string{}
+	}
 }
 
 func v2ProviderScopes(available []accounts.Account) []v2ProviderScope {
@@ -113,7 +117,7 @@ func v2ProviderScopes(available []accounts.Account) []v2ProviderScope {
 		}
 		spec.scope.BasePath = "/p/" + spec.scope.ID
 		spec.scope.accounts = members
-		spec.scope.Protocols = v2ProtocolsFor(spec, members)
+		spec.scope.Protocols = v2ProtocolsFor(members)
 		spec.scope.NativeCoverage = "partial"
 		if len(spec.scope.Protocols) == 0 {
 			spec.scope.NativeCoverage = "unavailable"
@@ -202,57 +206,31 @@ func v2ProviderRoute(scope v2ProviderScope, route claudeCodeRoute, api string) (
 			probe.AuthMode = accounts.AuthModeAPIKey
 		}
 	}
-	specMatches := false
-	for _, spec := range v2ProviderSpecs() {
-		if spec.scope.ID == scope.ID && spec.matches(probe) {
-			specMatches = true
-			break
-		}
-	}
-	if !specMatches {
-		return claudeCodeRoute{}, false
-	}
-	if scope.ID == "qwen" && api == claudeCodeAPIMessages && accountProviderFor(route.AccountProvider) != accounts.ProviderQwenToken {
-		return claudeCodeRoute{}, false
-	}
-	if api == claudeCodeAPIResponses && route.AccountProvider != accounts.ProviderCodex {
-		return claudeCodeRoute{}, false
-	}
-	if api == claudeCodeAPIMessages && route.AccountProvider != accounts.ProviderClaude && route.AccountProvider.Family() != accounts.ProviderQwen && route.AccountProvider != accounts.ProviderKimi {
-		return claudeCodeRoute{}, false
-	}
-	if api == claudeCodeAPIChat && route.AccountProvider == accounts.ProviderClaude {
+	spec, ok := v2ProviderSpecFor(scope.ID)
+	if !ok || !spec.matches(probe) || !slices.Contains(v2ProviderAPIs(route.AccountProvider), api) {
 		return claudeCodeRoute{}, false
 	}
 	selected := route
 	selected.API = api
 	switch api {
 	case claudeCodeAPIChat:
-		segment := v2ProviderTransportSegment(scope.ID, route)
-		selected.MessagesPath = "/" + segment + "/v1/chat/completions"
-		selected.ListPaths = []string{"/" + segment + "/v1/models"}
+		if route.API != api || route.MessagesPath == "" {
+			messagePath, listPath := v2ProviderChatPath(scope.ID, route)
+			selected.MessagesPath = messagePath
+			selected.ListPaths = []string{listPath}
+		}
 		if scope.ID == "qwen" {
 			selected.Name = "qwen"
 			selected.AccountProvider = accounts.ProviderQwen
 			selected.AuthMode = ""
 		}
 	case claudeCodeAPIMessages:
-		switch scope.ID {
-		case "qwen-token", "qwen":
-			selected.MessagesPath = "/qwen-anthropic/v1/messages"
-			selected.ListPaths = []string{"/qwen-anthropic/v1/models"}
-		case "kimi":
-			selected.MessagesPath = "/kimi/v1/messages"
-			selected.ListPaths = []string{"/kimi/v1/models"}
-		default:
-			if entry, ok := keyedProviderFor(selected.AccountProvider); ok && entry.LeaseAPI == claudeCodeAPIMessages {
-				selected.MessagesPath = entry.LeasePath
-				selected.ListPaths = []string{strings.TrimSuffix(entry.LeasePath, "/messages") + "/models"}
-			} else {
-				selected.MessagesPath = "/v1/messages"
-				selected.ListPaths = []string{"/v1/models"}
-			}
+		path, ok := v2ProviderNativePath(route.AccountProvider, api)
+		if !ok {
+			return claudeCodeRoute{}, false
 		}
+		selected.MessagesPath = path
+		selected.ListPaths = []string{strings.TrimSuffix(path, "/messages") + "/models"}
 	case claudeCodeAPIResponses:
 		selected.MessagesPath = "/v1/responses"
 		if selected.AuthMode == accounts.AuthModeOAuth {
@@ -262,6 +240,32 @@ func v2ProviderRoute(scope v2ProviderScope, route claudeCodeRoute, api string) (
 		}
 	}
 	return selected, true
+}
+
+func v2ProviderSpecFor(id string) (v2ProviderSpec, bool) {
+	for _, spec := range v2ProviderSpecs() {
+		if spec.scope.ID == id {
+			return spec, true
+		}
+	}
+	return v2ProviderSpec{}, false
+}
+
+func v2ProviderNativePath(provider accounts.Provider, api string) (string, bool) {
+	provider = accountProviderFor(accountProviderOrCodex(accounts.Account{Provider: provider}))
+	if api == claudeCodeAPIMessages && provider == accounts.ProviderClaude {
+		return "/v1/messages", true
+	}
+	for _, entry := range keyedProviders() {
+		owner := entry.AccountProvider
+		if owner == "" {
+			owner = entry.Provider
+		}
+		if owner == provider && entry.LeaseAPI == api && entry.LeasePath != "" {
+			return entry.LeasePath, true
+		}
+	}
+	return "", false
 }
 
 func v2ProviderDefaultAPI(scope v2ProviderScope) string {
@@ -278,11 +282,8 @@ func v2CatalogScopeKey(r *http.Request, api string) string {
 }
 
 func v2ProviderTransportSegment(provider string, route claudeCodeRoute) string {
-	if provider == "qwen" {
-		return "qwen"
-	}
-	if provider == "qwen-coding" {
-		return "qwen"
+	if entry, ok := keyedProviderFor(accountProviderOrCodex(accounts.Account{Provider: route.AccountProvider})); ok && entry.PathPrefix != "" {
+		return entry.PathPrefix
 	}
 	if route.Name != "" {
 		return route.Name
@@ -290,18 +291,35 @@ func v2ProviderTransportSegment(provider string, route claudeCodeRoute) string {
 	return provider
 }
 
+func v2ProviderChatPath(provider string, route claudeCodeRoute) (string, string) {
+	if provider == "" && route.AccountProvider.Family() == accounts.ProviderQwen {
+		provider = "qwen"
+	}
+	segment := v2ProviderTransportSegment(provider, route)
+	return "/" + segment + "/v1/chat/completions", "/" + segment + "/v1/models"
+}
+
+func piAutomaticRoute(route claudeCodeRoute) claudeCodeRoute {
+	if route.AccountProvider.Family() != accounts.ProviderQwen {
+		return route
+	}
+	route.Name = "qwen"
+	route.AccountProvider = accounts.ProviderQwen
+	route.AuthMode = ""
+	route.API = claudeCodeAPIChat
+	messagePath, listPath := v2ProviderChatPath("", route)
+	route.MessagesPath = messagePath
+	route.ListPaths = []string{listPath}
+	return route
+}
+
 func v2ProviderOperationPaths(provider, api string) (base, path string, ok bool) {
 	base = "/p/" + provider
-	switch api {
-	case claudeCodeAPIChat:
-		return base, base + "/chat/completions", true
-	case claudeCodeAPIResponses:
-		return base, base + "/responses", true
-	case claudeCodeAPIMessages:
-		return base, base + "/v1/messages", true
-	default:
+	suffix, ok := piOperationSuffix(api)
+	if !ok {
 		return "", "", false
 	}
+	return base, base + suffix, true
 }
 
 func v2CatalogAPI(r *http.Request) (string, bool) {
@@ -316,15 +334,13 @@ func v2CatalogAPI(r *http.Request) (string, bool) {
 		_, _, ok := piOperationPaths(api)
 		return api, ok
 	}
-	path := strings.TrimPrefix(r.URL.Path, v2Base+"/p/"+r.PathValue("provider"))
-	switch path {
-	case "/chat/completions":
-		return claudeCodeAPIChat, true
-	case "/responses", "/responses/compact":
-		return claudeCodeAPIResponses, true
-	case "/v1/messages", "/v1/messages/count_tokens":
-		return claudeCodeAPIMessages, true
-	default:
-		return "", false
+	api := v2Match(r).api
+	return api, api != ""
+}
+
+func (route claudeCodeRoute) transportProvider() accounts.Provider {
+	if route.AccountProvider == accounts.ProviderQwenToken && route.API == claudeCodeAPIMessages {
+		return accounts.ProviderQwenAnthropic
 	}
+	return route.AccountProvider
 }

@@ -8,6 +8,11 @@ import (
 	"time"
 )
 
+const (
+	srV2QuotaResets  = "/admin/quota-resets"
+	srV2ResetCredits = "/admin/reset-credits"
+)
+
 func (r srRunner) resetRemoteV2(ctx context.Context, v2 *srV2Client, server srServerConfig, id string, all, dryRun, listCandidates bool, minWait int64, confirm func(int) error) error {
 	preview := listCandidates || confirm != nil
 	payload, err := v2ResetRequest(ctx, v2, server, id, all || listCandidates, dryRun || preview, minWait)
@@ -82,8 +87,8 @@ func v2ResetRequest(ctx context.Context, v2 *srV2Client, server srServerConfig, 
 			remoteResetResult
 		} `json:"results"`
 	}
-	if err := v2.doWithHeaders(ctx, http.MethodPost, srV2Base+"/admin/quota-resets", input, &response, srV2IdempotencyHeaders()); err != nil {
-		return remoteResetPayload{}, redactServerRequestError(err, server)
+	if err := v2.doWithHeaders(ctx, http.MethodPost, srV2QuotaResets, input, &response, srV2IdempotencyHeaders()); err != nil {
+		return remoteResetPayload{}, err
 	}
 	if !response.OK || response.DryRun == nil || *response.DryRun != dryRun {
 		return remoteResetPayload{}, fmt.Errorf("server %s returned an invalid quota-reset response", server.Name)
@@ -102,7 +107,7 @@ func v2ResetRequest(ctx context.Context, v2 *srV2Client, server srServerConfig, 
 
 func (r srRunner) resetListRemoteV2(ctx context.Context, server srServerConfig) (bool, error) {
 	v2, err := r.serverV2Client(ctx, server, 60*time.Second)
-	if err != nil || v2 == nil || !v2.supports(http.MethodGet, "/admin/reset-credits") {
+	if err != nil || !v2.supports(http.MethodGet, srV2ResetCredits) {
 		return false, err
 	}
 	var response struct {
@@ -112,8 +117,8 @@ func (r srRunner) resetListRemoteV2(ctx context.Context, server srServerConfig) 
 			resetCreditsAccount
 		} `json:"accounts"`
 	}
-	if err := v2.do(ctx, http.MethodGet, srV2Base+"/admin/reset-credits", nil, &response); err != nil {
-		return true, redactServerRequestError(err, server)
+	if err := v2.do(ctx, http.MethodGet, srV2ResetCredits, nil, &response); err != nil {
+		return true, err
 	}
 	if !response.OK {
 		return true, fmt.Errorf("server %s returned an invalid reset-credits response", server.Name)

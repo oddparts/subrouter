@@ -265,14 +265,15 @@ func redactServerRequestError(err error, server srServerConfig) error {
 }
 
 func addServerAccountImportAuth(req *http.Request, server srServerConfig) {
+	addServerBearer(req, serverAccountImportToken(server))
+}
+
+func serverAccountImportToken(server srServerConfig) string {
 	token := strings.TrimSpace(server.AccountImportToken)
 	if token == "" {
-		token = strings.TrimSpace(server.AdminToken)
+		return strings.TrimSpace(server.AdminToken)
 	}
-	if token == "" {
-		return
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
+	return token
 }
 
 func securedServerRequestClient(base *http.Client, rawURL string) (*http.Client, error) {

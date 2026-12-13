@@ -1228,17 +1228,19 @@ func (r srRunner) listServerAccounts(ctx context.Context, server srServerConfig,
 			return err
 		}
 	}
-	if opaqueIDs || !serverHasLegacyAdminStatus(server) {
-		client, err := r.serverV2Client(ctx, server, 15*time.Second)
-		if err != nil {
-			return err
-		}
-		if client.supports(http.MethodGet, "/accounts") && (opaqueIDs || selectV2StatusView(client, server)) {
-			return r.listV2Accounts(ctx, client, server)
-		}
-		if opaqueIDs {
-			return fmt.Errorf("server %s does not advertise API v2 account inventory", server.Name)
-		}
+	discover := r.serverV2StatusClient
+	if opaqueIDs {
+		discover = r.serverV2Client
+	}
+	client, err := discover(ctx, server, 15*time.Second)
+	if err != nil {
+		return err
+	}
+	if client.supports(http.MethodGet, srV2Accounts) {
+		return r.listV2Accounts(ctx, client, server)
+	}
+	if opaqueIDs {
+		return fmt.Errorf("server %s does not advertise API v2 account inventory", server.Name)
 	}
 	remoteAccounts, err := r.fetchServerAccounts(ctx, server)
 	if err != nil {
@@ -1740,16 +1742,20 @@ type remoteServerUsageStatus struct {
 }
 
 func (r srRunner) fetchServerAccountsResponse(ctx context.Context, server srServerConfig) (*http.Response, error) {
+	return r.requestLegacyServerControl(ctx, server, http.MethodGet, "/accounts", 15*time.Second)
+}
+
+func (r srRunner) requestLegacyServerControl(ctx context.Context, server srServerConfig, method, path string, timeout time.Duration) (*http.Response, error) {
 	baseURL, err := serverControlBaseURL(server)
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/_subrouter/accounts", nil)
+	req, err := http.NewRequestWithContext(ctx, method, baseURL+"/_subrouter"+path, nil)
 	if err != nil {
 		return nil, redactServerRequestError(err, server)
 	}
 	addServerAdminAuth(req, server)
-	secured, err := r.securedRequestClientForServer(server, baseURL, 15*time.Second)
+	secured, err := r.securedRequestClientForServer(server, baseURL, timeout)
 	if err != nil {
 		return nil, err
 	}
@@ -1794,27 +1800,13 @@ func (r srRunner) fetchServerAccounts(ctx context.Context, server srServerConfig
 }
 
 func (r srRunner) fetchServerAccountStatuses(ctx context.Context, server srServerConfig, forceRefresh bool) ([]remoteServerAccountStatus, bool, error) {
-	baseURL, err := serverControlBaseURL(server)
-	if err != nil {
-		return nil, false, err
-	}
-	statusURL := baseURL + "/_subrouter/account-status"
 	method := http.MethodGet
 	if forceRefresh {
 		method = http.MethodPost
 	}
-	req, err := http.NewRequestWithContext(ctx, method, statusURL, nil)
-	if err != nil {
-		return nil, false, redactServerRequestError(err, server)
-	}
-	addServerAdminAuth(req, server)
-	secured, err := r.securedRequestClientForServer(server, statusURL, 15*time.Second)
+	res, err := r.requestLegacyServerControl(ctx, server, method, "/account-status", 15*time.Second)
 	if err != nil {
 		return nil, false, err
-	}
-	res, err := secured.Do(req)
-	if err != nil {
-		return nil, false, redactServerRequestError(err, server)
 	}
 	defer res.Body.Close()
 	if res.StatusCode >= 200 && res.StatusCode < 300 {
@@ -1857,28 +1849,15 @@ func (r srRunner) fetchServerUsageSnapshot(ctx context.Context, server srServerC
 }
 
 func (r srRunner) fetchServerUsageStatusesQuery(ctx context.Context, server srServerConfig, query string) ([]remoteServerUsageStatus, bool, error) {
-	baseURL, err := serverControlBaseURL(server)
-	if err != nil {
-		return nil, false, err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/_subrouter/usage-status?"+query, nil)
-	if err != nil {
-		return nil, false, redactServerRequestError(err, server)
-	}
-	addServerAdminAuth(req, server)
 	timeout := 15 * time.Second
 	if query == "refresh=1" {
 		// The controller gets up to 30 seconds to check the whole pool.
 		// Allow a large usage response to finish on the client side.
 		timeout = 40 * time.Second
 	}
-	secured, err := r.securedRequestClientForServer(server, baseURL, timeout)
+	res, err := r.requestLegacyServerControl(ctx, server, http.MethodGet, "/usage-status?"+query, timeout)
 	if err != nil {
 		return nil, false, err
-	}
-	res, err := secured.Do(req)
-	if err != nil {
-		return nil, false, redactServerRequestError(err, server)
 	}
 	defer res.Body.Close()
 	if res.StatusCode >= 200 && res.StatusCode < 300 {
@@ -2053,15 +2032,22 @@ func usageRowsFromServerUsageStatuses(statuses []remoteServerUsageStatus) []srUs
 }
 
 func addServerAdminAuth(req *http.Request, server srServerConfig) {
+	addServerBearer(req, serverAdminToken(server))
+}
+
+func serverAdminToken(server srServerConfig) string {
 	// Loopback administration is authorized by the server's RemoteAddr check.
 	// Never expose a reusable administrator credential on the local transport.
-	if server.requestClient != nil {
-		return
+	if server.requestClient != nil || strings.TrimSpace(server.AdminToken) == "" {
+		return ""
 	}
-	if strings.TrimSpace(server.AdminToken) == "" {
-		return
+	return server.AdminToken
+}
+
+func addServerBearer(req *http.Request, token string) {
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
 	}
-	req.Header.Set("Authorization", "Bearer "+server.AdminToken)
 }
 
 // pushClaudeWebBalances fans freshly fetched Claude prepaid balances out to

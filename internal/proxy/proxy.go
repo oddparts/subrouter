@@ -3255,8 +3255,8 @@ func (s Server) Handler() http.Handler {
 	if s.Bedrock != nil && !s.RequireSessionLease {
 		mux.Handle("/bedrock/", s.bedrockHandler())
 	}
-	mux.Handle("/", s.proxyHandler())
-	return s.Traffic.trafficCounted(mux)
+	mux.HandleFunc("/", s.serveLegacyProvider)
+	return s.Traffic.trafficCounted(guardV2(mux))
 }
 
 func (s Server) registerOperations(mux *http.ServeMux) {
@@ -6317,933 +6317,938 @@ func (s Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// proxyHandler builds the routing handler and publishes successful quota
-// response evidence before the response is written to the client.
-func (s Server) proxyHandler() http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Token usage latency runs from here, when the request arrived.
-		requestStarted := time.Now()
-		r, claudeCodeMode := claudeCodeMounted(r)
-		r = withModelMetadataIntent(r)
-		if baseURLProbeRequest(r) {
-			if s.RequireSessionLease || !s.localProxyAuthorized(r) {
-				http.Error(w, "unauthorized", http.StatusUnauthorized)
-				return
-			}
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		// The client-facing proxy is intentionally transport-shaped. ChatGPT and
-		// Codex add endpoints and HTTP verbs over time, so an unsupported verb
-		// must not make the proxy stale. Keep the two methods that can turn this
-		// service into a generic tunnel out of the forwarding surface. CONNECT
-		// would permit arbitrary TCP tunnelling; TRACE can reflect credentials.
-		if injectedProxyFault != nil && injectedProxyFault(r) {
-			// Only builds with the subrouter_bakefault tag set this; see
-			// bake_fault_injection.go.
-			http.Error(w, "injected proxy fault", http.StatusBadGateway)
-			return
-		}
-		if !proxyMethodAllowed(r.Method) {
-			w.Header().Set("Allow", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS")
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		if !s.localProxyAuthorized(r) {
+func (s Server) serveLegacyProvider(w http.ResponseWriter, r *http.Request) {
+	r, mounted := claudeCodeMounted(r)
+	s.serveProvider(w, r, "", mounted)
+}
+
+func (s Server) serveProvider(w http.ResponseWriter, r *http.Request, provider accounts.Provider, claudeCodeMode bool) {
+	requestStarted := time.Now()
+	r = withModelMetadataIntent(r)
+	if baseURLProbeRequest(r) {
+		if s.RequireSessionLease || !s.localProxyAuthorized(r) {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		if !s.RequireSessionLease && rootHealthProbeRequest(r) {
-			s.handleHealth(w, r)
-			return
-		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	// The client-facing proxy is intentionally transport-shaped. ChatGPT and
+	// Codex add endpoints and HTTP verbs over time, so an unsupported verb
+	// must not make the proxy stale. Keep the two methods that can turn this
+	// service into a generic tunnel out of the forwarding surface. CONNECT
+	// would permit arbitrary TCP tunnelling; TRACE can reflect credentials.
+	if injectedProxyFault != nil && injectedProxyFault(r) {
+		// Only builds with the subrouter_bakefault tag set this; see
+		// bake_fault_injection.go.
+		http.Error(w, "injected proxy fault", http.StatusBadGateway)
+		return
+	}
+	if !proxyMethodAllowed(r.Method) {
+		w.Header().Set("Allow", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.localProxyAuthorized(r) {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	if !s.RequireSessionLease && rootHealthProbeRequest(r) {
+		s.handleHealth(w, r)
+		return
+	}
 
-		agentType := session.ExtractAgentType(r)
-		if claudeCodeMode {
-			var finish func()
-			var admitted bool
-			r, finish, admitted = s.beginClaudeCodeRequest(w, r)
-			if !admitted {
-				return
-			}
-			defer finish()
-			if s.serveClaudeCode(w, r) {
-				return
-			}
-		}
-		requestProvider := providerForRequest(agentType, r.URL.Path)
-		if requestProvider == accounts.ProviderCodex && strings.HasPrefix(r.URL.Path, "/v1/live/") && !codexLivePath(r.URL.Path) {
-			http.Error(w, "invalid realtime call id", http.StatusBadRequest)
+	agentType := session.ExtractAgentType(r)
+	if claudeCodeMode {
+		var finish func()
+		var admitted bool
+		r, finish, admitted = s.beginClaudeCodeRequest(w, r)
+		if !admitted {
 			return
 		}
-		if requestProvider == accounts.ProviderCodex && r.Method == http.MethodPost && r.URL.Path == "/v1/live" && s.Upstream == nil {
-			if err := rewriteRealtimeCallBody(r); err != nil {
-				http.Error(w, "invalid realtime call: "+err.Error(), http.StatusBadRequest)
-				return
-			}
-			r.URL.Path = "/backend-api/codex/realtime/calls"
-			r.URL.RawPath = ""
-			query := r.URL.Query()
-			query.Set("intent", "quicksilver")
-			query.Set("architecture", "avas")
-			r.URL.RawQuery = query.Encode()
-		}
-		modelCatalogRequest := requestProvider == accounts.ProviderCodex && codexModelCatalogRequest(r)
-		sessionID := session.ExtractID(r, s.MaxBodyBytes)
-		if scope, ok := r.Context().Value(v2PlacementScope{}).(string); ok && sessionID != "" {
-			sessionID = "v2/" + scope + "/" + sessionID
-		}
-		if modelCatalogRequest {
-			sessionID = codexModelCatalogSessionID
-		}
-		var boundLease *sessionLease
-		if lease, presented, err := s.resolveSessionLease(r); presented {
-			if err != nil {
-				http.Error(w, err.Error(), http.StatusUnauthorized)
-				return
-			}
-			if !lease.allowsRequest(r) {
-				http.Error(w, "session lease does not allow the requested endpoint", http.StatusForbidden)
-				return
-			}
-			if err := lease.validateRequestModel(r); err != nil {
-				if s.Logger != nil {
-					s.Logger.Warn("session lease model request rejected",
-						"provider", lease.Provider,
-						"model", lease.Model,
-						"method", r.Method,
-						"path", r.URL.Path,
-						"content_type", r.Header.Get("Content-Type"),
-						"content_encoding", r.Header.Get("Content-Encoding"),
-						"content_length", r.ContentLength,
-						"reason", err,
-					)
-				}
-				http.Error(w, "session lease does not allow the requested model", http.StatusForbidden)
-				return
-			}
-			boundLease = &lease
-			agentType = lease.Agent
-			sessionID = lease.SessionKey
-			requestProvider = lease.Provider
-			r.Header.Set("X-Subrouter-Agent", lease.Agent)
-			r.Header.Set("X-Subrouter-Session", lease.SessionKey)
-			r.Header.Set("X-Subrouter-Account-ID", lease.AccountID)
-			if lease.Model != "" {
-				r.Header.Set("X-Subrouter-Model", lease.Model)
-			}
-		} else if s.RequireSessionLease {
-			http.Error(w, "session lease required", http.StatusUnauthorized)
+		defer finish()
+		if s.serveClaudeCode(w, r) {
 			return
 		}
-		if serveCodexWorkspaceDiscovery(w, r) {
-			return
-		}
-		if requestProvider == accounts.ProviderCodex && codexLivePath(r.URL.Path) && r.URL.Path != "/v1/live" && s.Upstream == nil {
-			callID := strings.TrimPrefix(r.URL.Path, "/v1/live/")
-			assignment, ok := s.Sessions.Get("codex-realtime", sessionID+":"+callID)
-			if !ok {
-				http.Error(w, "realtime call is not bound to this session; start a new voice call", http.StatusNotFound)
-				return
-			}
-			if forced := session.ExtractAccountID(r); forced != "" && forced != assignment.AccountID {
-				http.Error(w, "realtime call account does not match requested account", http.StatusConflict)
-				return
-			}
-			r.Header.Set("X-Subrouter-Account-ID", assignment.AccountID)
-			// Keep this call's forced identity separate from the chat session;
-			// reconnecting voice must not move subsequent text turns back.
-			agentType = "codex-realtime"
-			sessionID += ":" + callID
-		}
-		r = s.withCodexFault(r)
-		routingRequest := r
-		nativeMetadata := modelMetadataIntent(r.Context()) && s.claudeCodeLogical(r) != nil
-		if modelCatalogRequest && boundLease == nil && !nativeMetadata {
-			var pinnedCatalogAccount string
-			routingRequest, pinnedCatalogAccount = s.codexModelCatalogRoutingRequest(r)
-			if pinnedCatalogAccount != "" {
-				sessionID = codexPinnedModelCatalogSessionID(pinnedCatalogAccount)
-			}
-		}
-		// A caller-supplied account selector is a strict per-request binding, not
-		// a preference. Session leases install the same header internally but are
-		// already exact-bound by their lease, so keep this flag scoped to ordinary
-		// caller routing.
-		forcedAccountID := ""
-		forcedAccountSelection := false
-		noRetry := subrouterNoRetryRequest(routingRequest)
-		if boundLease == nil {
-			var err error
-			forcedAccountID, forcedAccountSelection, err = session.ExtractAccountIDWithPresence(routingRequest)
-			if err != nil {
-				http.Error(w, "invalid forced account selector", http.StatusBadRequest)
-				return
-			}
-		}
-		// Model extraction restores the body on routingRequest. Keep both names
-		// on the same request when they originally shared body ownership.
-		recoveryContext := captureRecoveryAuthority(r.Context(), noRetry, forcedAccountSelection, boundLease != nil, s.CredentialBroker != nil)
-		platformChat := requestProvider == accounts.ProviderCodex && r.Method == http.MethodPost && codexChatCompletionsPath(r.URL.Path)
-		if platformChat {
-			recoveryContext = context.WithValue(recoveryContext, codexPlatformChatContextKey{}, true)
-		}
-		if routingRequest == r {
-			r = r.WithContext(recoveryContext)
-			routingRequest = r
-		} else {
-			r = r.WithContext(recoveryContext)
-			routingRequest = routingRequest.WithContext(recoveryContext)
-		}
-		noRetry = noRetry || recoveryAuthorityFrom(r.Context()).noRetry
-		preferredAccountID := ""
-		if !forcedAccountSelection {
-			preferredAccountID = session.NormalizeAccountID(routingRequest.Header.Get("X-Subrouter-Preferred-Account-ID"))
-		}
-		retryPolicy := agentRetryPolicyFor(routingRequest)
-		autonomousRetry := autonomousRetryInScope(
-			retryPolicy, noRetry, forcedAccountSelection, boundLease != nil || s.CredentialBroker != nil,
-		)
+	}
+	if provider == "" {
+		provider = providerForRequest(agentType, r.URL.Path)
+	}
+	s.dispatchProvider(w, r, provider, agentType, requestStarted)
+}
 
-		if s.claudeCodeLogical(r) == nil {
-			if s.Lifecycle != nil && s.Lifecycle.Quiesced() {
-				http.Error(w, "subrouter is quiesced", http.StatusServiceUnavailable)
-				return
-			}
-			if s.Lifecycle != nil && s.Lifecycle.Draining() && !s.allowDrainingProxyRequest(agentType, sessionID) {
-				http.Error(w, "subrouter is draining", http.StatusServiceUnavailable)
-				return
-			}
-			endProxyRequest, admitted := s.Lifecycle.TryBeginProxyRequest()
-			if !admitted {
-				http.Error(w, "subrouter is quiesced", http.StatusServiceUnavailable)
-				return
-			}
-			defer endProxyRequest()
-		}
-		// Claude Fable routing order: subscription pool (Max accounts) first, then
-		// AWS Bedrock, then the dedicated Anthropic API key. The fallback stages
-		// run when the pool gives up (usageLimitRetryTransport exhausts failover)
-		// or cannot start (no usable OAuth account). Other Claude models use the
-		// normal pool unchanged.
-		requestModel := session.ExtractModel(routingRequest, s.MaxBodyBytes)
-		requestPoolModel := ""
-		retryPoolModel := requestModel
-		fableFallbackConfigured := false
-		if requestProvider == accounts.ProviderClaude {
-			requestPoolModel = claudePoolModel(requestModel)
-			retryPoolModel = requestPoolModel
-			fableFallbackConfigured = r.Context().Value(piEligibilityKey{}) == nil && !noRetry && !autonomousRetry && !forcedAccountSelection && boundLease == nil && s.CredentialBroker == nil &&
-				s.claudeFableEnabled() && claudeFableModel(requestModel) &&
-				r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/v1/messages")
-		}
-		// Bedrock-primary: when enabled, serve Fable straight from Bedrock before
-		// touching the subscription pool. A non-2xx or unreachable Bedrock restores
-		// the body and falls through to the normal pool path (which still carries
-		// its own Bedrock/API-key fallback), so this never hard-fails Fable.
-		if preferredAccountID == "" && s.FableBedrockPrimary && fableFallbackConfigured && s.Bedrock != nil && s.Bedrock.configured() {
-			if s.serveRecorded(w, r, agentTypeForProviderSession(agentType, requestProvider), sessionID, "fable-bedrock-primary", s.serveClaudeFableBedrockPrimary) {
-				return
-			}
-		}
-		sessionAgentType := agentTypeForProviderSession(agentType, requestProvider)
-		// Codex Azure fallback: the pool stays primary, and Azure answers only
-		// after the pool has spent its retry budget or cannot start. Once it
-		// has answered, the session is pinned so the following turns reuse the
-		// same Azure prompt cache instead of alternating providers, which would
-		// re-upload the whole conversation as a cache miss every turn.
-		azureCodexConfigured := claudeCodeBackendMode(r.Context()) == "" && !forcedAccountSelection && boundLease == nil && s.CredentialBroker == nil &&
-			requestProvider == accounts.ProviderCodex && s.AzureCodex.configured() &&
-			azureCodexRequest(r.Method, r.URL.Path)
-		azureCodexSessionKey := ""
-		// A forced request must never quietly fall through to the pool: it is
-		// the command that proves the Azure route works, so a misconfigured
-		// endpoint has to surface as an error rather than a ChatGPT answer.
-		if azureCodexForced(r) && requestProvider == accounts.ProviderCodex {
-			if !azureCodexRequest(r.Method, r.URL.Path) {
-				http.Error(w, "exclusive Codex providers support only POST /responses; this request will not use the subscription pool", http.StatusBadRequest)
-				return
-			}
-			if forcedCodexProvider(r) == "conflict" {
-				http.Error(w, "choose only one Codex provider: Azure or OpenAI", http.StatusBadRequest)
-				return
-			}
-			if !azureCodexConfigured {
-				http.Error(w, azureCodexForceUnavailableMessage(s, boundLease != nil, r), http.StatusServiceUnavailable)
-				return
-			}
-			if s.serveRecorded(w, r, sessionAgentType, sessionID, "azure-codex", func(w http.ResponseWriter, r *http.Request) bool {
-				return s.serveAzureCodex(w, r, azureCodexSessionKeyFor(sessionAgentType, sessionID), -1, "forced", false)
-			}) {
-				return
-			}
-			http.Error(w, forcedCodexProvider(r)+" codex route could not serve this request; configure an API-key endpoint for this provider and check the daemon log", http.StatusBadGateway)
+func (s Server) dispatchProvider(w http.ResponseWriter, r *http.Request, requestProvider accounts.Provider, agentType string, requestStarted time.Time) {
+	if requestProvider == accounts.ProviderCodex && strings.HasPrefix(r.URL.Path, "/v1/live/") && !codexLivePath(r.URL.Path) {
+		http.Error(w, "invalid realtime call id", http.StatusBadRequest)
+		return
+	}
+	if requestProvider == accounts.ProviderCodex && r.Method == http.MethodPost && r.URL.Path == "/v1/live" && s.Upstream == nil {
+		if err := rewriteRealtimeCallBody(r); err != nil {
+			http.Error(w, "invalid realtime call: "+err.Error(), http.StatusBadRequest)
 			return
 		}
-		if azureCodexConfigured && !autonomousRetry {
-			azureCodexSessionKey = azureCodexSessionKeyFor(sessionAgentType, sessionID)
-			if !noRetry {
-				if pinned, found := s.azureCodexSessions.lookup(azureCodexSessionKey); found {
-					if s.serveRecorded(w, r, sessionAgentType, sessionID, "azure-codex", func(w http.ResponseWriter, r *http.Request) bool {
-						return s.serveAzureCodex(w, r, azureCodexSessionKey, pinned, "sticky_session", true)
-					}) {
-						return
-					}
-				}
+		r.URL.Path = "/backend-api/codex/realtime/calls"
+		r.URL.RawPath = ""
+		query := r.URL.Query()
+		query.Set("intent", "quicksilver")
+		query.Set("architecture", "avas")
+		r.URL.RawQuery = query.Encode()
+	}
+	modelCatalogRequest := requestProvider == accounts.ProviderCodex && codexModelCatalogRequest(r)
+	sessionID := session.ExtractID(r, s.MaxBodyBytes)
+	if scope, ok := r.Context().Value(v2PlacementScope{}).(string); ok && sessionID != "" {
+		sessionID = "v2/" + scope + "/" + sessionID
+	}
+	if modelCatalogRequest {
+		sessionID = codexModelCatalogSessionID
+	}
+	var boundLease *sessionLease
+	if lease, presented, err := s.resolveSessionLease(r); presented {
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusUnauthorized)
+			return
+		}
+		if !lease.allowsRequest(r) {
+			http.Error(w, "session lease does not allow the requested endpoint", http.StatusForbidden)
+			return
+		}
+		if err := lease.validateRequestModel(r); err != nil {
+			if s.Logger != nil {
+				s.Logger.Warn("session lease model request rejected",
+					"provider", lease.Provider,
+					"model", lease.Model,
+					"method", r.Method,
+					"path", r.URL.Path,
+					"content_type", r.Header.Get("Content-Type"),
+					"content_encoding", r.Header.Get("Content-Encoding"),
+					"content_length", r.ContentLength,
+					"reason", err,
+				)
 			}
+			http.Error(w, "session lease does not allow the requested model", http.StatusForbidden)
+			return
 		}
-		userEmail := session.ExtractUserEmail(r)
-		initialSessionAccount, hadInitialAssignment := "", false
-		if s.Sessions != nil {
-			if assignment, ok := s.Sessions.Get(sessionAgentType, sessionID); ok {
-				initialSessionAccount, hadInitialAssignment = assignment.AccountID, true
-			}
+		boundLease = &lease
+		agentType = lease.Agent
+		sessionID = lease.SessionKey
+		requestProvider = lease.Provider
+		r.Header.Set("X-Subrouter-Agent", lease.Agent)
+		r.Header.Set("X-Subrouter-Session", lease.SessionKey)
+		r.Header.Set("X-Subrouter-Account-ID", lease.AccountID)
+		if lease.Model != "" {
+			r.Header.Set("X-Subrouter-Model", lease.Model)
 		}
-		var account accounts.Account
-		var credentialLease *broker.Lease
-		var pendingSessionCommit bool
-		var pendingSessionExpectedAccount string
-		var pendingSessionMoveReason accountMoveReason
-		var placementReservation *selectacct.PlacementReservation
-		defer func() { placementReservation.Release() }()
-		selectionOptions := accountSelectionOptions{
-			oauthOnly: modelCatalogRequest, preferredAccountID: preferredAccountID,
-			pendingSessionCommit: &pendingSessionCommit, pendingSessionMoveReason: &pendingSessionMoveReason,
+	} else if s.RequireSessionLease {
+		http.Error(w, "session lease required", http.StatusUnauthorized)
+		return
+	}
+	if serveCodexWorkspaceDiscovery(w, r) {
+		return
+	}
+	if requestProvider == accounts.ProviderCodex && codexLivePath(r.URL.Path) && r.URL.Path != "/v1/live" && s.Upstream == nil {
+		callID := strings.TrimPrefix(r.URL.Path, "/v1/live/")
+		assignment, ok := s.Sessions.Get("codex-realtime", sessionID+":"+callID)
+		if !ok {
+			http.Error(w, "realtime call is not bound to this session; start a new voice call", http.StatusNotFound)
+			return
 		}
-		// HTTP placements hand the pending debit to the existing routed-request
-		// boundary below. WebSocket connection/turn accounting has a separate
-		// lifetime and retains its current behavior.
-		if !websocket.IsWebSocketUpgrade(r) && !modelMetadataIntent(r.Context()) {
-			selectionOptions.placementReservation = &placementReservation
+		if forced := session.ExtractAccountID(r); forced != "" && forced != assignment.AccountID {
+			http.Error(w, "realtime call account does not match requested account", http.StatusConflict)
+			return
 		}
+		r.Header.Set("X-Subrouter-Account-ID", assignment.AccountID)
+		// Keep this call's forced identity separate from the chat session;
+		// reconnecting voice must not move subsequent text turns back.
+		agentType = "codex-realtime"
+		sessionID += ":" + callID
+	}
+	r = s.withCodexFault(r)
+	routingRequest := r
+	nativeMetadata := modelMetadataIntent(r.Context()) && s.claudeCodeLogical(r) != nil
+	if modelCatalogRequest && boundLease == nil && !nativeMetadata {
+		var pinnedCatalogAccount string
+		routingRequest, pinnedCatalogAccount = s.codexModelCatalogRoutingRequest(r)
+		if pinnedCatalogAccount != "" {
+			sessionID = codexPinnedModelCatalogSessionID(pinnedCatalogAccount)
+		}
+	}
+	// A caller-supplied account selector is a strict per-request binding, not
+	// a preference. Session leases install the same header internally but are
+	// already exact-bound by their lease, so keep this flag scoped to ordinary
+	// caller routing.
+	forcedAccountID := ""
+	forcedAccountSelection := false
+	noRetry := subrouterNoRetryRequest(routingRequest)
+	if boundLease == nil {
 		var err error
-		if s.CredentialBroker != nil {
-			requiredAuthMode := claudeCodeBackendMode(r.Context())
-			if platformChat {
-				requiredAuthMode = accounts.AuthModeAPIKey
-			} else if requiredAuthMode == "" && requestProvider == accounts.ProviderCodex &&
-				(codexOAuthRequiredPath(r.URL.Path) || modelCatalogRequest) {
-				requiredAuthMode = accounts.AuthModeOAuth
-			}
-			lease, leaseErr := s.CredentialBroker.Lease(r.Context(), broker.LeaseRequest{
-				Provider:         requestProvider,
-				RequiredAuthMode: requiredAuthMode,
-				AgentType:        sessionAgentType,
-				SessionID:        sessionID,
-				UserEmail:        userEmail,
-				PreferAccountID:  preferredAccountID,
-				ForceAccountID:   forcedAccountID,
-				Model:            session.ExtractModel(routingRequest, s.MaxBodyBytes),
-			})
-			if leaseErr != nil {
-				err = leaseErr
-			} else {
-				account = lease.Account
-				credentialLease = &lease
-				if forcedAccountSelection && !accountMatches(account, forcedAccountID) {
-					err = fmt.Errorf("requested account %q is unavailable", forcedAccountID)
+		forcedAccountID, forcedAccountSelection, err = session.ExtractAccountIDWithPresence(routingRequest)
+		if err != nil {
+			http.Error(w, "invalid forced account selector", http.StatusBadRequest)
+			return
+		}
+	}
+	// Model extraction restores the body on routingRequest. Keep both names
+	// on the same request when they originally shared body ownership.
+	recoveryContext := captureRecoveryAuthority(r.Context(), noRetry, forcedAccountSelection, boundLease != nil, s.CredentialBroker != nil)
+	platformChat := requestProvider == accounts.ProviderCodex && r.Method == http.MethodPost && codexChatCompletionsPath(r.URL.Path)
+	if platformChat {
+		recoveryContext = context.WithValue(recoveryContext, codexPlatformChatContextKey{}, true)
+	}
+	if routingRequest == r {
+		r = r.WithContext(recoveryContext)
+		routingRequest = r
+	} else {
+		r = r.WithContext(recoveryContext)
+		routingRequest = routingRequest.WithContext(recoveryContext)
+	}
+	noRetry = noRetry || recoveryAuthorityFrom(r.Context()).noRetry
+	preferredAccountID := ""
+	if !forcedAccountSelection {
+		preferredAccountID = session.NormalizeAccountID(routingRequest.Header.Get("X-Subrouter-Preferred-Account-ID"))
+	}
+	retryPolicy := agentRetryPolicyFor(routingRequest)
+	autonomousRetry := autonomousRetryInScope(
+		retryPolicy, noRetry, forcedAccountSelection, boundLease != nil || s.CredentialBroker != nil,
+	)
+
+	if s.claudeCodeLogical(r) == nil {
+		if s.Lifecycle != nil && s.Lifecycle.Quiesced() {
+			http.Error(w, "subrouter is quiesced", http.StatusServiceUnavailable)
+			return
+		}
+		if s.Lifecycle != nil && s.Lifecycle.Draining() && !s.allowDrainingProxyRequest(agentType, sessionID) {
+			http.Error(w, "subrouter is draining", http.StatusServiceUnavailable)
+			return
+		}
+		endProxyRequest, admitted := s.Lifecycle.TryBeginProxyRequest()
+		if !admitted {
+			http.Error(w, "subrouter is quiesced", http.StatusServiceUnavailable)
+			return
+		}
+		defer endProxyRequest()
+	}
+	// Claude Fable routing order: subscription pool (Max accounts) first, then
+	// AWS Bedrock, then the dedicated Anthropic API key. The fallback stages
+	// run when the pool gives up (usageLimitRetryTransport exhausts failover)
+	// or cannot start (no usable OAuth account). Other Claude models use the
+	// normal pool unchanged.
+	requestModel := session.ExtractModel(routingRequest, s.MaxBodyBytes)
+	requestPoolModel := ""
+	retryPoolModel := requestModel
+	fableFallbackConfigured := false
+	if requestProvider == accounts.ProviderClaude {
+		requestPoolModel = claudePoolModel(requestModel)
+		retryPoolModel = requestPoolModel
+		fableFallbackConfigured = r.Context().Value(piEligibilityKey{}) == nil && !noRetry && !autonomousRetry && !forcedAccountSelection && boundLease == nil && s.CredentialBroker == nil &&
+			s.claudeFableEnabled() && claudeFableModel(requestModel) &&
+			r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/v1/messages")
+	}
+	// Bedrock-primary: when enabled, serve Fable straight from Bedrock before
+	// touching the subscription pool. A non-2xx or unreachable Bedrock restores
+	// the body and falls through to the normal pool path (which still carries
+	// its own Bedrock/API-key fallback), so this never hard-fails Fable.
+	if preferredAccountID == "" && s.FableBedrockPrimary && fableFallbackConfigured && s.Bedrock != nil && s.Bedrock.configured() {
+		if s.serveRecorded(w, r, agentTypeForProviderSession(agentType, requestProvider), sessionID, "fable-bedrock-primary", s.serveClaudeFableBedrockPrimary) {
+			return
+		}
+	}
+	sessionAgentType := agentTypeForProviderSession(agentType, requestProvider)
+	// Codex Azure fallback: the pool stays primary, and Azure answers only
+	// after the pool has spent its retry budget or cannot start. Once it
+	// has answered, the session is pinned so the following turns reuse the
+	// same Azure prompt cache instead of alternating providers, which would
+	// re-upload the whole conversation as a cache miss every turn.
+	azureCodexConfigured := claudeCodeBackendMode(r.Context()) == "" && !forcedAccountSelection && boundLease == nil && s.CredentialBroker == nil &&
+		requestProvider == accounts.ProviderCodex && s.AzureCodex.configured() &&
+		azureCodexRequest(r.Method, r.URL.Path)
+	azureCodexSessionKey := ""
+	// A forced request must never quietly fall through to the pool: it is
+	// the command that proves the Azure route works, so a misconfigured
+	// endpoint has to surface as an error rather than a ChatGPT answer.
+	if azureCodexForced(r) && requestProvider == accounts.ProviderCodex {
+		if !azureCodexRequest(r.Method, r.URL.Path) {
+			http.Error(w, "exclusive Codex providers support only POST /responses; this request will not use the subscription pool", http.StatusBadRequest)
+			return
+		}
+		if forcedCodexProvider(r) == "conflict" {
+			http.Error(w, "choose only one Codex provider: Azure or OpenAI", http.StatusBadRequest)
+			return
+		}
+		if !azureCodexConfigured {
+			http.Error(w, azureCodexForceUnavailableMessage(s, boundLease != nil, r), http.StatusServiceUnavailable)
+			return
+		}
+		if s.serveRecorded(w, r, sessionAgentType, sessionID, "azure-codex", func(w http.ResponseWriter, r *http.Request) bool {
+			return s.serveAzureCodex(w, r, azureCodexSessionKeyFor(sessionAgentType, sessionID), -1, "forced", false)
+		}) {
+			return
+		}
+		http.Error(w, forcedCodexProvider(r)+" codex route could not serve this request; configure an API-key endpoint for this provider and check the daemon log", http.StatusBadGateway)
+		return
+	}
+	if azureCodexConfigured && !autonomousRetry {
+		azureCodexSessionKey = azureCodexSessionKeyFor(sessionAgentType, sessionID)
+		if !noRetry {
+			if pinned, found := s.azureCodexSessions.lookup(azureCodexSessionKey); found {
+				if s.serveRecorded(w, r, sessionAgentType, sessionID, "azure-codex", func(w http.ResponseWriter, r *http.Request) bool {
+					return s.serveAzureCodex(w, r, azureCodexSessionKey, pinned, "sticky_session", true)
+				}) {
+					return
 				}
 			}
+		}
+	}
+	userEmail := session.ExtractUserEmail(r)
+	initialSessionAccount, hadInitialAssignment := "", false
+	if s.Sessions != nil {
+		if assignment, ok := s.Sessions.Get(sessionAgentType, sessionID); ok {
+			initialSessionAccount, hadInitialAssignment = assignment.AccountID, true
+		}
+	}
+	var account accounts.Account
+	var credentialLease *broker.Lease
+	var pendingSessionCommit bool
+	var pendingSessionExpectedAccount string
+	var pendingSessionMoveReason accountMoveReason
+	var placementReservation *selectacct.PlacementReservation
+	defer func() { placementReservation.Release() }()
+	selectionOptions := accountSelectionOptions{
+		oauthOnly: modelCatalogRequest, preferredAccountID: preferredAccountID,
+		pendingSessionCommit: &pendingSessionCommit, pendingSessionMoveReason: &pendingSessionMoveReason,
+	}
+	// HTTP placements hand the pending debit to the existing routed-request
+	// boundary below. WebSocket connection/turn accounting has a separate
+	// lifetime and retains its current behavior.
+	if !websocket.IsWebSocketUpgrade(r) && !modelMetadataIntent(r.Context()) {
+		selectionOptions.placementReservation = &placementReservation
+	}
+	var err error
+	if s.CredentialBroker != nil {
+		requiredAuthMode := claudeCodeBackendMode(r.Context())
+		if platformChat {
+			requiredAuthMode = accounts.AuthModeAPIKey
+		} else if requiredAuthMode == "" && requestProvider == accounts.ProviderCodex &&
+			(codexOAuthRequiredPath(r.URL.Path) || modelCatalogRequest) {
+			requiredAuthMode = accounts.AuthModeOAuth
+		}
+		lease, leaseErr := s.CredentialBroker.Lease(r.Context(), broker.LeaseRequest{
+			Provider:         requestProvider,
+			RequiredAuthMode: requiredAuthMode,
+			AgentType:        sessionAgentType,
+			SessionID:        sessionID,
+			UserEmail:        userEmail,
+			PreferAccountID:  preferredAccountID,
+			ForceAccountID:   forcedAccountID,
+			Model:            session.ExtractModel(routingRequest, s.MaxBodyBytes),
+		})
+		if leaseErr != nil {
+			err = leaseErr
 		} else {
-			account, sessionID, userEmail, err = s.accountForSessionProviderWithOptions(
+			account = lease.Account
+			credentialLease = &lease
+			if forcedAccountSelection && !accountMatches(account, forcedAccountID) {
+				err = fmt.Errorf("requested account %q is unavailable", forcedAccountID)
+			}
+		}
+	} else {
+		account, sessionID, userEmail, err = s.accountForSessionProviderWithOptions(
+			requestProvider,
+			sessionAgentType,
+			sessionID,
+			routingRequest,
+			selectionOptions,
+		)
+		if err == nil {
+			selectedAccountID := account.ID
+			pendingSessionExpectedAccount = account.ID
+			if hadInitialAssignment {
+				pendingSessionExpectedAccount = initialSessionAccount
+			}
+			var refreshPendingSessionCommit bool
+			account, refreshPendingSessionCommit, err = s.refreshSelectedAccount(
+				r.Context(),
 				requestProvider,
 				sessionAgentType,
 				sessionID,
+				userEmail,
 				routingRequest,
-				selectionOptions,
+				account,
 			)
-			if err == nil {
-				selectedAccountID := account.ID
-				pendingSessionExpectedAccount = account.ID
-				if hadInitialAssignment {
-					pendingSessionExpectedAccount = initialSessionAccount
-				}
-				var refreshPendingSessionCommit bool
-				account, refreshPendingSessionCommit, err = s.refreshSelectedAccount(
-					r.Context(),
-					requestProvider,
-					sessionAgentType,
-					sessionID,
-					userEmail,
-					routingRequest,
-					account,
-				)
-				pendingSessionCommit = pendingSessionCommit || refreshPendingSessionCommit && !nativeMetadata
-				if refreshPendingSessionCommit {
-					pendingSessionMoveReason = accountMoveCredential
-				}
-				if err != nil {
-					err = fmt.Errorf("refresh selected account: %w", err)
-				} else if account.ID != selectedAccountID && placementReservation != nil {
-					placementReservation.Release()
-					placementReservation = nil
-					_, placementReservation, err = pickAndReserveRoutingAccount(r.Context(), s.scheduler(), s.SchedulerRef, []accounts.Account{account})
-				}
+			pendingSessionCommit = pendingSessionCommit || refreshPendingSessionCommit && !nativeMetadata
+			if refreshPendingSessionCommit {
+				pendingSessionMoveReason = accountMoveCredential
+			}
+			if err != nil {
+				err = fmt.Errorf("refresh selected account: %w", err)
+			} else if account.ID != selectedAccountID && placementReservation != nil {
+				placementReservation.Release()
+				placementReservation = nil
+				_, placementReservation, err = pickAndReserveRoutingAccount(r.Context(), s.scheduler(), s.SchedulerRef, []accounts.Account{account})
 			}
 		}
-		if err != nil {
-			if s.SchedulerRef != nil && s.CredentialBroker == nil && !modelMetadataIntent(r.Context()) {
-				// Turned away is still demand: the reset-credit spender
-				// reads it to tell a blocked pool nobody is using from one
-				// that is stopping work (see codexPoolLooksBlocked).
-				s.SchedulerRef.NoteUnserved(schedulerAccountProvider(requestProvider))
-			}
-			if fableFallbackConfigured && s.serveRecorded(w, r, sessionAgentType, sessionID, "fable-fallback", s.serveClaudeFableFallback) {
-				return
-			}
-			if !noRetry && !autonomousRetry && azureCodexConfigured && s.serveRecorded(w, r, sessionAgentType, sessionID, "azure-codex", func(w http.ResponseWriter, r *http.Request) bool {
-				return s.serveAzureCodex(w, r, azureCodexSessionKey, -1, "no_usable_account", true)
-			}) {
-				return
-			}
-			if !autonomousRetry && !forcedAccountSelection && claudeCodeBackendMode(r.Context()) == "" && azureCodexUpgradeShouldFallBack(s, boundLease, requestProvider, r) {
-				http.Error(w, "codex pool has no usable account; retry over https", http.StatusUpgradeRequired)
-				return
-			}
-			if forcedAccountSelection && pinnedAccountNeedsReauth(err) {
-				// A pinned account whose credential is dead cannot recover by
-				// retrying, and a 503 makes Claude Code and Codex retry it ten
-				// times. Answer with a final, readable error instead.
-				writePinnedAccountUnusable(w, requestProvider, forcedAccountID, err)
-				return
-			}
-			// Nothing upstream was tried, so without this the 503 reaches the
-			// traffic sample with no account and no class, and the log has no
-			// line for it at all.
-			reason := accountSelectionFailureReason(err)
-			noteRecoverySelectionFailure(r.Context(), err)
-			markTrafficErrorClass(r.Context(), reason)
-			if s.Logger != nil {
-				s.Logger.Warn("account selection failed",
-					"agent", sessionAgentType,
-					"session", sessionID,
-					"provider", requestProvider,
-					"pool_model", requestPoolModel,
-					"reason", reason,
-					"error", err)
-			}
-			w.Header().Set(subrouterReasonHeader, reason)
-			writeAccountSelectionUnavailable(w, err)
+	}
+	if err != nil {
+		if s.SchedulerRef != nil && s.CredentialBroker == nil && !modelMetadataIntent(r.Context()) {
+			// Turned away is still demand: the reset-credit spender
+			// reads it to tell a blocked pool nobody is using from one
+			// that is stopping work (see codexPoolLooksBlocked).
+			s.SchedulerRef.NoteUnserved(schedulerAccountProvider(requestProvider))
+		}
+		if fableFallbackConfigured && s.serveRecorded(w, r, sessionAgentType, sessionID, "fable-fallback", s.serveClaudeFableFallback) {
 			return
 		}
-		if mode := claudeCodeBackendMode(r.Context()); mode != "" && account.AuthMode != mode {
-			http.Error(w, "selected credential does not support the requested backend", http.StatusServiceUnavailable)
+		if !noRetry && !autonomousRetry && azureCodexConfigured && s.serveRecorded(w, r, sessionAgentType, sessionID, "azure-codex", func(w http.ResponseWriter, r *http.Request) bool {
+			return s.serveAzureCodex(w, r, azureCodexSessionKey, -1, "no_usable_account", true)
+		}) {
 			return
 		}
-		// A broker lease already carries its own short-lived credential and the
-		// account is not in the local store, so refreshing it here would strip
-		// the very token the lease provided. The non-broker branch above does
-		// its own refresh.
-		if boundLease != nil && !boundLease.allowsAccount(account) {
-			http.Error(w, "session lease account binding is unavailable", http.StatusServiceUnavailable)
+		if !autonomousRetry && !forcedAccountSelection && claudeCodeBackendMode(r.Context()) == "" && azureCodexUpgradeShouldFallBack(s, boundLease, requestProvider, r) {
+			http.Error(w, "codex pool has no usable account; retry over https", http.StatusUpgradeRequired)
 			return
 		}
-		markTrafficAccount(r.Context(), account.ID)
+		if forcedAccountSelection && pinnedAccountNeedsReauth(err) {
+			// A pinned account whose credential is dead cannot recover by
+			// retrying, and a 503 makes Claude Code and Codex retry it ten
+			// times. Answer with a final, readable error instead.
+			writePinnedAccountUnusable(w, requestProvider, forcedAccountID, err)
+			return
+		}
+		// Nothing upstream was tried, so without this the 503 reaches the
+		// traffic sample with no account and no class, and the log has no
+		// line for it at all.
+		reason := accountSelectionFailureReason(err)
+		noteRecoverySelectionFailure(r.Context(), err)
+		markTrafficErrorClass(r.Context(), reason)
+		if s.Logger != nil {
+			s.Logger.Warn("account selection failed",
+				"agent", sessionAgentType,
+				"session", sessionID,
+				"provider", requestProvider,
+				"pool_model", requestPoolModel,
+				"reason", reason,
+				"error", err)
+		}
+		w.Header().Set(subrouterReasonHeader, reason)
+		writeAccountSelectionUnavailable(w, err)
+		return
+	}
+	if mode := claudeCodeBackendMode(r.Context()); mode != "" && account.AuthMode != mode {
+		http.Error(w, "selected credential does not support the requested backend", http.StatusServiceUnavailable)
+		return
+	}
+	// A broker lease already carries its own short-lived credential and the
+	// account is not in the local store, so refreshing it here would strip
+	// the very token the lease provided. The non-broker branch above does
+	// its own refresh.
+	if boundLease != nil && !boundLease.allowsAccount(account) {
+		http.Error(w, "session lease account binding is unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	markTrafficAccount(r.Context(), account.ID)
 
-		auth := account.AuthorizationHeader()
-		if auth == "" {
-			if fableFallbackConfigured && s.serveRecorded(w, r, sessionAgentType, sessionID, "fable-fallback", s.serveClaudeFableFallback) {
-				return
-			}
-			if !noRetry && !autonomousRetry && azureCodexConfigured && s.serveRecorded(w, r, sessionAgentType, sessionID, "azure-codex", func(w http.ResponseWriter, r *http.Request) bool {
-				return s.serveAzureCodex(w, r, azureCodexSessionKey, -1, "no_usable_credential", true)
-			}) {
-				return
-			}
-			if !autonomousRetry && !forcedAccountSelection && claudeCodeBackendMode(r.Context()) == "" && azureCodexUpgradeShouldFallBack(s, boundLease, requestProvider, r) {
-				http.Error(w, "codex pool has no usable credential; retry over https", http.StatusUpgradeRequired)
-				return
-			}
-			http.Error(w, "selected account has no usable credential", http.StatusServiceUnavailable)
+	auth := account.AuthorizationHeader()
+	if auth == "" {
+		if fableFallbackConfigured && s.serveRecorded(w, r, sessionAgentType, sessionID, "fable-fallback", s.serveClaudeFableFallback) {
 			return
 		}
-
-		endActive := func() {}
-		if activeSessionRequest(sessionAgentType, r) {
-			endActive = s.ActiveSessions.Begin(sessionAgentType, sessionID)
-			defer endActive()
-		}
-
-		setAccountAuthHeaders(r.Header, account, requestModel)
-
-		upstream := s.upstreamForRequest(r.URL.Path, account)
-		if upstream == nil {
-			http.Error(w, "no upstream configured", http.StatusServiceUnavailable)
+		if !noRetry && !autonomousRetry && azureCodexConfigured && s.serveRecorded(w, r, sessionAgentType, sessionID, "azure-codex", func(w http.ResponseWriter, r *http.Request) bool {
+			return s.serveAzureCodex(w, r, azureCodexSessionKey, -1, "no_usable_credential", true)
+		}) {
 			return
 		}
-		if websocket.IsWebSocketUpgrade(r) {
-			// A voice sideband joins an already-created call. Responses-only
-			// egress diversion and turn replay cannot recreate that call.
-			realtimeSocket := codexLivePath(r.URL.Path)
-			if realtimeSocket {
-				autonomousRetry = false
+		if !autonomousRetry && !forcedAccountSelection && claudeCodeBackendMode(r.Context()) == "" && azureCodexUpgradeShouldFallBack(s, boundLease, requestProvider, r) {
+			http.Error(w, "codex pool has no usable credential; retry over https", http.StatusUpgradeRequired)
+			return
+		}
+		http.Error(w, "selected account has no usable credential", http.StatusServiceUnavailable)
+		return
+	}
+
+	endActive := func() {}
+	if activeSessionRequest(sessionAgentType, r) {
+		endActive = s.ActiveSessions.Begin(sessionAgentType, sessionID)
+		defer endActive()
+	}
+
+	setAccountAuthHeaders(r.Header, account, requestModel)
+
+	upstream := s.upstreamForRequest(r.URL.Path, account)
+	if upstream == nil {
+		http.Error(w, "no upstream configured", http.StatusServiceUnavailable)
+		return
+	}
+	if websocket.IsWebSocketUpgrade(r) {
+		// A voice sideband joins an already-created call. Responses-only
+		// egress diversion and turn replay cannot recreate that call.
+		realtimeSocket := codexLivePath(r.URL.Path)
+		if realtimeSocket {
+			autonomousRetry = false
+		}
+		var azureDivert func(model string) bool
+		if !realtimeSocket && !forcedAccountSelection && boundLease == nil && s.CredentialBroker == nil &&
+			requestProvider == accounts.ProviderCodex && s.CodexEgress.configured() {
+			// The dial itself goes out of the session's region: its pinned
+			// egress, else a region that is not cooling for the model.
+			if plan := s.planCodexWebSocketRegions(r.Context(), sessionAgentType, sessionID, retryPoolModel); plan != nil {
+				r = r.WithContext(withCodexWebSocketRegionPlan(r.Context(), plan))
 			}
-			var azureDivert func(model string) bool
-			if !realtimeSocket && !forcedAccountSelection && boundLease == nil && s.CredentialBroker == nil &&
-				requestProvider == accounts.ProviderCodex && s.CodexEgress.configured() {
-				// The dial itself goes out of the session's region: its pinned
-				// egress, else a region that is not cooling for the model.
-				if plan := s.planCodexWebSocketRegions(r.Context(), sessionAgentType, sessionID, retryPoolModel); plan != nil {
-					r = r.WithContext(withCodexWebSocketRegionPlan(r.Context(), plan))
+			// The divert parameter is named for Azure but any capacity
+			// divert fits: egress first, since it is the same model on
+			// the same account, then Azure.
+			azureDivert = func(model string) bool {
+				if s.codexEgressWebSocketDivert(sessionAgentType, sessionID, model) {
+					return true
 				}
-				// The divert parameter is named for Azure but any capacity
-				// divert fits: egress first, since it is the same model on
-				// the same account, then Azure.
-				azureDivert = func(model string) bool {
-					if s.codexEgressWebSocketDivert(sessionAgentType, sessionID, model) {
-						return true
-					}
-					if !autonomousRetry && s.AzureCodex.configured() {
-						return s.azureCodexWebSocketDivert(sessionAgentType, sessionID, model)
-					}
-					return false
-				}
-			}
-			if !realtimeSocket && azureDivert == nil && !autonomousRetry && !forcedAccountSelection && boundLease == nil && s.CredentialBroker == nil &&
-				requestProvider == accounts.ProviderCodex && s.AzureCodex.configured() {
-				key := azureCodexSessionKeyFor(sessionAgentType, sessionID)
-				if _, pinned := s.azureCodexSessions.lookup(key); pinned {
-					// 426 is the one refusal Codex answers by switching the
-					// session to the HTTP transport, where the sticky pin
-					// serves it from Azure. Any other status ends the turn.
-					http.Error(w, "codex session is pinned to the azure fallback; retry over https", http.StatusUpgradeRequired)
-					return
-				}
-				azureDivert = func(model string) bool {
+				if !autonomousRetry && s.AzureCodex.configured() {
 					return s.azureCodexWebSocketDivert(sessionAgentType, sessionID, model)
 				}
+				return false
 			}
-			s.proxyWebSocket(w, r, account, credentialLease, sessionAgentType, sessionID, userEmail, requestPoolModel, retryPoolModel, upstream, azureDivert, autonomousRetry, pendingSessionCommit, pendingSessionExpectedAccount, pendingSessionMoveReason)
+		}
+		if !realtimeSocket && azureDivert == nil && !autonomousRetry && !forcedAccountSelection && boundLease == nil && s.CredentialBroker == nil &&
+			requestProvider == accounts.ProviderCodex && s.AzureCodex.configured() {
+			key := azureCodexSessionKeyFor(sessionAgentType, sessionID)
+			if _, pinned := s.azureCodexSessions.lookup(key); pinned {
+				// 426 is the one refusal Codex answers by switching the
+				// session to the HTTP transport, where the sticky pin
+				// serves it from Azure. Any other status ends the turn.
+				http.Error(w, "codex session is pinned to the azure fallback; retry over https", http.StatusUpgradeRequired)
+				return
+			}
+			azureDivert = func(model string) bool {
+				return s.azureCodexWebSocketDivert(sessionAgentType, sessionID, model)
+			}
+		}
+		s.proxyWebSocket(w, r, account, credentialLease, sessionAgentType, sessionID, userEmail, requestPoolModel, retryPoolModel, upstream, azureDivert, autonomousRetry, pendingSessionCommit, pendingSessionExpectedAccount, pendingSessionMoveReason)
+		return
+	}
+	proxyRequest := r.Clone(r.Context())
+	proxyRequest.URL = cloneURL(r.URL)
+	proxyRequest.URL.Path = s.pathForUpstream(proxyRequest.URL.Path, account)
+	proxyRequest.URL.RawPath = ""
+	if requestProvider == accounts.ProviderCodex {
+		ensureCodexCatalogClientVersion(proxyRequest, account)
+	}
+	session.StripSubrouterHeaders(proxyRequest.Header)
+	proxyRequest.Header.Del("X-Subrouter-Preferred-Account-ID")
+	// Every outbound attempt (retries, replays, fallbacks, catalog pages)
+	// is cloned from proxyRequest, so this covers all of them.
+	stripClientAcceptEncoding(proxyRequest.Header)
+	s.setDelegatedSessionHeaders(proxyRequest.Header, sessionAgentType, sessionID)
+	stripOutboundForwardingHeaders(proxyRequest.Header)
+	retryPost := recoveryOperationSupported(requestProvider, account.AuthMode, proxyRequest)
+	postReplayable := false
+	if retryPost {
+		var replayErr error
+		postReplayable, replayErr = makeRequestBodyReplayable(proxyRequest, replayablePostMaxBodyBytes)
+		if replayErr != nil {
+			http.Error(w, "buffer retryable request body: "+replayErr.Error(), http.StatusBadGateway)
 			return
 		}
-		proxyRequest := r.Clone(r.Context())
-		proxyRequest.URL = cloneURL(r.URL)
-		proxyRequest.URL.Path = s.pathForUpstream(proxyRequest.URL.Path, account)
-		proxyRequest.URL.RawPath = ""
-		if requestProvider == accounts.ProviderCodex {
-			ensureCodexCatalogClientVersion(proxyRequest, account)
+		if !postReplayable && s.Logger != nil {
+			s.Logger.Warn("retryable request body exceeds retry buffer", "agent", sessionAgentType, "session", sessionID, "account", account.ID, "method", r.Method, "path", proxyRequest.URL.Path, "content_length", r.ContentLength, "max_bytes", replayablePostMaxBodyBytes)
 		}
-		session.StripSubrouterHeaders(proxyRequest.Header)
-		proxyRequest.Header.Del("X-Subrouter-Preferred-Account-ID")
-		// Every outbound attempt (retries, replays, fallbacks, catalog pages)
-		// is cloned from proxyRequest, so this covers all of them.
-		stripClientAcceptEncoding(proxyRequest.Header)
-		s.setDelegatedSessionHeaders(proxyRequest.Header, sessionAgentType, sessionID)
-		stripOutboundForwardingHeaders(proxyRequest.Header)
-		retryPost := recoveryOperationSupported(requestProvider, account.AuthMode, proxyRequest)
-		postReplayable := false
-		if retryPost {
-			var replayErr error
-			postReplayable, replayErr = makeRequestBodyReplayable(proxyRequest, replayablePostMaxBodyBytes)
-			if replayErr != nil {
-				http.Error(w, "buffer retryable request body: "+replayErr.Error(), http.StatusBadGateway)
-				return
-			}
-			if !postReplayable && s.Logger != nil {
-				s.Logger.Warn("retryable request body exceeds retry buffer", "agent", sessionAgentType, "session", sessionID, "account", account.ID, "method", r.Method, "path", proxyRequest.URL.Path, "content_length", r.ContentLength, "max_bytes", replayablePostMaxBodyBytes)
-			}
+	}
+	if postReplayable && requestProvider == accounts.ProviderClaude && account.AuthMode == accounts.AuthModeOAuth {
+		if _, err := upgradeClaudeRequestCacheTTL(proxyRequest); err != nil {
+			http.Error(w, "upgrade Claude cache TTL: "+err.Error(), http.StatusBadGateway)
+			return
 		}
-		if postReplayable && requestProvider == accounts.ProviderClaude && account.AuthMode == accounts.AuthModeOAuth {
-			if _, err := upgradeClaudeRequestCacheTTL(proxyRequest); err != nil {
-				http.Error(w, "upgrade Claude cache TTL: "+err.Error(), http.StatusBadGateway)
-				return
-			}
-		}
-		transcriptRequestID := nextTranscriptRequestID()
-		s.recordHTTPMeta(proxyRequest, transcriptRequestID, transcriptClientName(r), sessionAgentType, sessionID, userEmail, account, upstream)
-		if retryPost && postReplayable {
-			s.recordReplayableRequestBody(proxyRequest, transcriptRequestID, sessionAgentType, sessionID)
-		} else {
-			s.captureRequestBody(proxyRequest, transcriptRequestID, sessionAgentType, sessionID)
-		}
+	}
+	transcriptRequestID := nextTranscriptRequestID()
+	s.recordHTTPMeta(proxyRequest, transcriptRequestID, transcriptClientName(r), sessionAgentType, sessionID, userEmail, account, upstream)
+	if retryPost && postReplayable {
+		s.recordReplayableRequestBody(proxyRequest, transcriptRequestID, sessionAgentType, sessionID)
+	} else {
+		s.captureRequestBody(proxyRequest, transcriptRequestID, sessionAgentType, sessionID)
+	}
 
-		rp := &httputil.ReverseProxy{
-			Rewrite: func(pr *httputil.ProxyRequest) {
-				pr.SetURL(upstream)
-				stripOutboundForwardingHeaders(pr.Out.Header)
-				stripClientAcceptEncoding(pr.Out.Header)
+	rp := &httputil.ReverseProxy{
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(upstream)
+			stripOutboundForwardingHeaders(pr.Out.Header)
+			stripClientAcceptEncoding(pr.Out.Header)
+		},
+	}
+	// chatgpt.com streams Codex turns with no Content-Type; label them
+	// here, below every layer that tells a stream from a body by it.
+	transport := http.RoundTripper(sniffContentTypeTransport{base: s.transport()})
+	azureCodexFallbackReady := !noRetry && !autonomousRetry && azureCodexConfigured && retryPost && postReplayable
+	usageRetryMaxAttempts := 0
+	eligibility := recoveryEligibilityFor(requestProvider, account.AuthMode, proxyRequest, postReplayable, forcedAccountSelection, boundLease != nil, s.CredentialBroker != nil)
+	installUsageFailover := eligibility.Allowed
+	if installUsageFailover {
+		usageRetryMaxAttempts = s.usageLimitRetryMaxAttempts(r.Context(), requestProvider)
+	}
+	usageFailoverInstalled := false
+	if retryPost && postReplayable {
+		requestMaxAttempts := replayablePostMaxAttempts
+		quotaRetryBudget := requestMaxAttempts - 1
+		if requestProvider == accounts.ProviderClaude && usageRetryMaxAttempts > 0 {
+			quotaRetryBudget = usageRetryMaxAttempts - 1
+			if quotaRetryBudget < 0 {
+				quotaRetryBudget = 0
+			}
+		}
+		requestRetryBudget := requestAttemptBudget(r.Context(), requestMaxAttempts-1, quotaRetryBudget)
+		// Every layer below reads and updates this one per-request state:
+		// the account the request is addressed to, the shared retry budget
+		// and the buffered body.
+		attempt := &upstreamAttempt{
+			server:    &s,
+			provider:  requestProvider,
+			agent:     sessionAgentType,
+			session:   sessionID,
+			userEmail: userEmail,
+			// Keep the client path, before the initially selected account's
+			// auth-mode rewrite, so a mixed-auth retry can derive its own path.
+			path:      r.URL.Path,
+			poolModel: retryPoolModel,
+			account: accounts.Account{
+				ID: account.ID, Provider: account.Provider, AuthMode: account.AuthMode, CredentialVersion: account.CredentialIdentity(),
 			},
+			// One retry budget per client request, shared by every layer. It
+			// is required even without a fallback: otherwise each outer POST
+			// replay gets a fresh account-failover allowance and six attempts
+			// multiply into 36.
+			budget:  requestRetryBudget,
+			getBody: proxyRequest.GetBody,
 		}
-		// chatgpt.com streams Codex turns with no Content-Type; label them
-		// here, below every layer that tells a stream from a body by it.
-		transport := http.RoundTripper(sniffContentTypeTransport{base: s.transport()})
-		azureCodexFallbackReady := !noRetry && !autonomousRetry && azureCodexConfigured && retryPost && postReplayable
-		usageRetryMaxAttempts := 0
-		eligibility := recoveryEligibilityFor(requestProvider, account.AuthMode, proxyRequest, postReplayable, forcedAccountSelection, boundLease != nil, s.CredentialBroker != nil)
-		installUsageFailover := eligibility.Allowed
+		defer attempt.finishWeeklyDrain()
+		var layers upstreamLayers
 		if installUsageFailover {
-			usageRetryMaxAttempts = s.usageLimitRetryMaxAttempts(r.Context(), requestProvider)
-		}
-		usageFailoverInstalled := false
-		if retryPost && postReplayable {
-			requestMaxAttempts := replayablePostMaxAttempts
-			quotaRetryBudget := requestMaxAttempts - 1
-			if requestProvider == accounts.ProviderClaude && usageRetryMaxAttempts > 0 {
-				quotaRetryBudget = usageRetryMaxAttempts - 1
-				if quotaRetryBudget < 0 {
-					quotaRetryBudget = 0
+			var fableFallback func() (*http.Response, bool)
+			if fableFallbackConfigured {
+				fableFallback = func() (*http.Response, bool) {
+					fallbackBody, ok := attempt.body()
+					if !ok {
+						return nil, false
+					}
+					return s.claudeFableFallbackResponse(proxyRequest, fallbackBody)
 				}
 			}
-			requestRetryBudget := requestAttemptBudget(r.Context(), requestMaxAttempts-1, quotaRetryBudget)
-			// Every layer below reads and updates this one per-request state:
-			// the account the request is addressed to, the shared retry budget
-			// and the buffered body.
-			attempt := &upstreamAttempt{
+			layers.usageLimit = &usageLimitRetryTransport{
+				logger:                  s.Logger,
+				method:                  r.Method,
+				upstream:                upstream.Host,
+				maxAttempts:             usageRetryMaxAttempts,
+				fableFallback:           fableFallback,
+				commitFirstSuccess:      pendingSessionCommit,
+				skipWeeklyDrain:         forcedAccountSelection || preferredAccountID != "" || boundLease != nil,
+				weeklyDrainNewPlacement: !hadInitialAssignment,
+				expectedAccount:         pendingSessionExpectedAccount,
+				pendingMoveReason:       pendingSessionMoveReason,
+				overloadPolicy:          s.ClaudeOverloadRetry.policyFor(r, s.Logger),
+			}
+			usageFailoverInstalled = true
+		}
+		postMaxAttempts := replayablePostMaxAttempts
+		if noRetry {
+			// Deployment canaries need one observable upstream attempt. This is
+			// independent of forced-account routing, whose ordinary traffic keeps
+			// bounded same-account transport recovery.
+			postMaxAttempts = 1
+		}
+		layers.replayablePost = &replayablePostRetryTransport{
+			logger:      s.Logger,
+			method:      r.Method,
+			path:        proxyRequest.URL.Path,
+			upstream:    upstream.Host,
+			maxAttempts: postMaxAttempts,
+			limiter:     replayablePostUploadLimiter,
+		}
+		// Installed by default: without SUBROUTER_CODEX_OVERLOAD_FAILOVER it
+		// only retries capacity failures on the session's own account (its
+		// prompt cache lives there); the failover adds account switching.
+		codexOverloadFailoverReady := !noRetry && !forcedAccountSelection &&
+			requestProvider == accounts.ProviderCodex && azureCodexRequest(r.Method, r.URL.Path) &&
+			account.AuthMode == accounts.AuthModeOAuth && boundLease == nil && s.CredentialBroker == nil
+		if codexOverloadFailoverReady {
+			layers.codexOverload = &codexOverloadFailoverTransport{
+				policy: s.CodexOverloadFailover.codexCapacityRetryPolicyFor(r, s.Logger),
+				// Read from the buffered, replayable body, so the upstream
+				// request is unchanged.
+				serviceTier: session.ExtractServiceTier(proxyRequest, s.MaxBodyBytes),
+				// Same cached inspection; the decoded length, so a zstd body
+				// is not mistaken for a short conversation.
+				inputTokens: codexInputTokensFromBytes(session.ExtractBodySize(proxyRequest, s.MaxBodyBytes)),
+			}
+		}
+		codexEgressReady := !noRetry && s.CodexEgress.configured() &&
+			requestProvider == accounts.ProviderCodex && azureCodexRequest(r.Method, r.URL.Path)
+		// Region rotation and the capacity outcome record cover every
+		// Codex Responses request, with or without a fixed account.
+		layers.codexRegional = !noRetry && s.CodexEgress.configured() && requestProvider == accounts.ProviderCodex &&
+			azureCodexRequest(r.Method, r.URL.Path) && s.CredentialBroker == nil
+		layers.codexOutcome = layers.codexRegional
+		if codexEgressReady {
+			layers.codexEgress = &codexEgressFallbackTransport{
+				sessionKey: azureCodexSessionKeyFor(sessionAgentType, sessionID),
+			}
+		}
+		if azureCodexFallbackReady {
+			layers.azureCodex = &azureCodexFallbackTransport{
+				sessionKey: azureCodexSessionKey,
+				// requestPoolModel, not retryPoolModel: a Codex usage limit is
+				// account-wide, so the mark must not be scoped to one model.
+				poolModel: requestPoolModel,
+			}
+		}
+		transport = layers.build(transport, attempt)
+		if !noRetry && account.Provider == accounts.ProviderQwenOAuth && !installUsageFailover && s.CredentialBroker == nil {
+			transport = qwenSubscriptionRepairTransport{base: transport, server: &s, account: account, attempt: attempt}
+		}
+		if autonomousRetry && (requestProvider == accounts.ProviderCodex || requestProvider == accounts.ProviderClaude) {
+			transport = autonomousAgentRetryTransport{
+				base: transport, server: &s, logger: s.Logger, provider: requestProvider,
+				model: retryPoolModel, agent: sessionAgentType, session: sessionID, account: account.ID,
+				budget: requestRetryBudget, retriesPerPass: requestMaxAttempts - 1,
+			}
+		}
+		if layers.codexOutcome {
+			transport = codexCapacityOutcomeTransport{base: transport, attempt: attempt}
+		}
+	} else if s.CredentialBroker == nil || recoveryState(proxyRequest.Context()) != nil {
+		// Non-replayable requests bypass the retry stack, so give their
+		// single physical attempt the same response-lifetime accounting.
+		addressed := accounts.Account{ID: account.ID, Provider: account.Provider}
+		if r.Context().Value(piEligibilityKey{}) != nil {
+			addressed.CredentialVersion = account.CredentialIdentity()
+		}
+		transport = inflightAttemptTransport{
+			base: transport,
+			attempt: &upstreamAttempt{
 				server:    &s,
 				provider:  requestProvider,
 				agent:     sessionAgentType,
 				session:   sessionID,
-				userEmail: userEmail,
-				// Keep the client path, before the initially selected account's
-				// auth-mode rewrite, so a mixed-auth retry can derive its own path.
 				path:      r.URL.Path,
-				poolModel: retryPoolModel,
-				account: accounts.Account{
-					ID: account.ID, Provider: account.Provider, AuthMode: account.AuthMode, CredentialVersion: account.CredentialIdentity(),
-				},
-				// One retry budget per client request, shared by every layer. It
-				// is required even without a fallback: otherwise each outer POST
-				// replay gets a fresh account-failover allowance and six attempts
-				// multiply into 36.
-				budget:  requestRetryBudget,
-				getBody: proxyRequest.GetBody,
+				poolModel: requestPoolModel,
+				account:   addressed,
+			},
+		}
+	}
+	if !noRetry && account.Provider == accounts.ProviderQwenOAuth && r.Method == http.MethodGet && s.CredentialBroker == nil {
+		transport = qwenSubscriptionRepairTransport{base: transport, server: &s, account: account}
+	}
+	rp.Transport = transport
+	rp.ModifyResponse = func(response *http.Response) error {
+		if requestProvider == accounts.ProviderCodex && r.Method == http.MethodPost && r.URL.Path == "/backend-api/codex/realtime/calls" && response.StatusCode >= 200 && response.StatusCode < 300 {
+			callID := realtimeCallID(response.Header.Get("Location"))
+			if callID == "" {
+				return fmt.Errorf("realtime call response missing valid call id")
 			}
-			defer attempt.finishWeeklyDrain()
-			var layers upstreamLayers
-			if installUsageFailover {
-				var fableFallback func() (*http.Response, bool)
-				if fableFallbackConfigured {
-					fableFallback = func() (*http.Response, bool) {
-						fallbackBody, ok := attempt.body()
-						if !ok {
-							return nil, false
-						}
-						return s.claudeFableFallbackResponse(proxyRequest, fallbackBody)
-					}
-				}
-				layers.usageLimit = &usageLimitRetryTransport{
-					logger:                  s.Logger,
-					method:                  r.Method,
-					upstream:                upstream.Host,
-					maxAttempts:             usageRetryMaxAttempts,
-					fableFallback:           fableFallback,
-					commitFirstSuccess:      pendingSessionCommit,
-					skipWeeklyDrain:         forcedAccountSelection || preferredAccountID != "" || boundLease != nil,
-					weeklyDrainNewPlacement: !hadInitialAssignment,
-					expectedAccount:         pendingSessionExpectedAccount,
-					pendingMoveReason:       pendingSessionMoveReason,
-					overloadPolicy:          s.ClaudeOverloadRetry.policyFor(r, s.Logger),
-				}
-				usageFailoverInstalled = true
-			}
-			postMaxAttempts := replayablePostMaxAttempts
-			if noRetry {
-				// Deployment canaries need one observable upstream attempt. This is
-				// independent of forced-account routing, whose ordinary traffic keeps
-				// bounded same-account transport recovery.
-				postMaxAttempts = 1
-			}
-			layers.replayablePost = &replayablePostRetryTransport{
-				logger:      s.Logger,
-				method:      r.Method,
-				path:        proxyRequest.URL.Path,
-				upstream:    upstream.Host,
-				maxAttempts: postMaxAttempts,
-				limiter:     replayablePostUploadLimiter,
-			}
-			// Installed by default: without SUBROUTER_CODEX_OVERLOAD_FAILOVER it
-			// only retries capacity failures on the session's own account (its
-			// prompt cache lives there); the failover adds account switching.
-			codexOverloadFailoverReady := !noRetry && !forcedAccountSelection &&
-				requestProvider == accounts.ProviderCodex && azureCodexRequest(r.Method, r.URL.Path) &&
-				account.AuthMode == accounts.AuthModeOAuth && boundLease == nil && s.CredentialBroker == nil
-			if codexOverloadFailoverReady {
-				layers.codexOverload = &codexOverloadFailoverTransport{
-					policy: s.CodexOverloadFailover.codexCapacityRetryPolicyFor(r, s.Logger),
-					// Read from the buffered, replayable body, so the upstream
-					// request is unchanged.
-					serviceTier: session.ExtractServiceTier(proxyRequest, s.MaxBodyBytes),
-					// Same cached inspection; the decoded length, so a zstd body
-					// is not mistaken for a short conversation.
-					inputTokens: codexInputTokensFromBytes(session.ExtractBodySize(proxyRequest, s.MaxBodyBytes)),
-				}
-			}
-			codexEgressReady := !noRetry && s.CodexEgress.configured() &&
-				requestProvider == accounts.ProviderCodex && azureCodexRequest(r.Method, r.URL.Path)
-			// Region rotation and the capacity outcome record cover every
-			// Codex Responses request, with or without a fixed account.
-			layers.codexRegional = !noRetry && s.CodexEgress.configured() && requestProvider == accounts.ProviderCodex &&
-				azureCodexRequest(r.Method, r.URL.Path) && s.CredentialBroker == nil
-			layers.codexOutcome = layers.codexRegional
-			if codexEgressReady {
-				layers.codexEgress = &codexEgressFallbackTransport{
-					sessionKey: azureCodexSessionKeyFor(sessionAgentType, sessionID),
-				}
-			}
-			if azureCodexFallbackReady {
-				layers.azureCodex = &azureCodexFallbackTransport{
-					sessionKey: azureCodexSessionKey,
-					// requestPoolModel, not retryPoolModel: a Codex usage limit is
-					// account-wide, so the mark must not be scoped to one model.
-					poolModel: requestPoolModel,
-				}
-			}
-			transport = layers.build(transport, attempt)
-			if !noRetry && account.Provider == accounts.ProviderQwenOAuth && !installUsageFailover && s.CredentialBroker == nil {
-				transport = qwenSubscriptionRepairTransport{base: transport, server: &s, account: account, attempt: attempt}
-			}
-			if autonomousRetry && (requestProvider == accounts.ProviderCodex || requestProvider == accounts.ProviderClaude) {
-				transport = autonomousAgentRetryTransport{
-					base: transport, server: &s, logger: s.Logger, provider: requestProvider,
-					model: retryPoolModel, agent: sessionAgentType, session: sessionID, account: account.ID,
-					budget: requestRetryBudget, retriesPerPass: requestMaxAttempts - 1,
-				}
-			}
-			if layers.codexOutcome {
-				transport = codexCapacityOutcomeTransport{base: transport, attempt: attempt}
-			}
-		} else if s.CredentialBroker == nil || recoveryState(proxyRequest.Context()) != nil {
-			// Non-replayable requests bypass the retry stack, so give their
-			// single physical attempt the same response-lifetime accounting.
-			addressed := accounts.Account{ID: account.ID, Provider: account.Provider}
-			if r.Context().Value(piEligibilityKey{}) != nil {
-				addressed.CredentialVersion = account.CredentialIdentity()
-			}
-			transport = inflightAttemptTransport{
-				base: transport,
-				attempt: &upstreamAttempt{
-					server:    &s,
-					provider:  requestProvider,
-					agent:     sessionAgentType,
-					session:   sessionID,
-					path:      r.URL.Path,
-					poolModel: requestPoolModel,
-					account:   addressed,
-				},
+			if _, err := s.Sessions.Put("codex-realtime", sessionID+":"+callID, account.ID, userEmail); err != nil {
+				return fmt.Errorf("bind realtime call account: %w", err)
 			}
 		}
-		if !noRetry && account.Provider == accounts.ProviderQwenOAuth && r.Method == http.MethodGet && s.CredentialBroker == nil {
-			transport = qwenSubscriptionRepairTransport{base: transport, server: &s, account: account}
+		if requestProvider == accounts.ProviderCodex && azureCodexRequest(r.Method, r.URL.Path) &&
+			r.Header.Get(CodexCapacityRetryableHeader) == "1" {
+			response, _ = codexRetryableCapacityResponse(response)
 		}
-		rp.Transport = transport
-		rp.ModifyResponse = func(response *http.Response) error {
-			if requestProvider == accounts.ProviderCodex && r.Method == http.MethodPost && r.URL.Path == "/backend-api/codex/realtime/calls" && response.StatusCode >= 200 && response.StatusCode < 300 {
-				callID := realtimeCallID(response.Header.Get("Location"))
-				if callID == "" {
-					return fmt.Errorf("realtime call response missing valid call id")
-				}
-				if _, err := s.Sessions.Put("codex-realtime", sessionID+":"+callID, account.ID, userEmail); err != nil {
-					return fmt.Errorf("bind realtime call account: %w", err)
-				}
-			}
-			if requestProvider == accounts.ProviderCodex && azureCodexRequest(r.Method, r.URL.Path) &&
-				r.Header.Get(CodexCapacityRetryableHeader) == "1" {
-				response, _ = codexRetryableCapacityResponse(response)
-			}
-			if pendingSessionCommit && !usageFailoverInstalled && response.StatusCode >= 200 && response.StatusCode < 300 {
-				if err := s.commitSuccessfulHTTPResponseWithReason(response, sessionAgentType, sessionID, pendingSessionExpectedAccount, account.ID, userEmail, pendingSessionMoveReason); err != nil {
-					return fmt.Errorf("persist successful session reassignment: %w", err)
-				}
-			}
-			// ReverseProxy writes this response's status next. A
-			// ModifyResponse error below never reaches here, so it still
-			// counts as subrouter's own 502.
-			markTrafficUpstreamStatus(r.Context(), response.StatusCode)
-			defer markUpstreamResponse(r.Context(), true)
-			responseAccount := account
-			if routed, ok := routedResponseAccount(response); ok {
-				responseAccount = routed
-			}
-			if allowed, ok := r.Context().Value(piEligibilityKey{}).(piEligibility); ok && !modelMetadataIntent(r.Context()) {
-				id := allowed[piAccountIdentity(responseAccount)].publicID
-				s.bindV2CalibrationEstimate(r.Context(), responseAccount)
-				if id == "" {
-					return errors.New("resolve public account ID")
-				}
-				response.Header.Set("X-Subrouter-Account-ID", id)
-				response.Header.Del("X-Subrouter-Meter-Claude")
-				if responseAccount.Provider == accounts.ProviderClaude && s.claudeAuthMode(responseAccount) == accounts.AuthModeAPIKey {
-					response.Header.Set("X-Subrouter-Meter-Claude", "1")
-				}
-			}
-			if responseAccount.Provider == accounts.ProviderQwenToken && r.Method == http.MethodGet &&
-				(proxyRequest.URL.Path == "/models" || proxyRequest.URL.Path == "/v1/models") {
-				if err := addQwenTokenCatalogAlias(response); err != nil {
-					return fmt.Errorf("read Qwen model catalog: %w", err)
-				}
-			}
-			if requestProvider == accounts.ProviderClaude && s.AccountRef != nil &&
-				response.StatusCode >= 200 && response.StatusCode < 300 &&
-				!claudeResponseRejected(response.Header) {
-				// Learn usable model quota from an ordinary response. No
-				// additional upstream request is made at this boundary.
-				if claudePoolModel(requestPoolModel) != agentclaude.FableFeature && agentclaude.UnifiedQuotaAllowed(response.Header) {
-					s.AccountRef.noteClaudePrimaryAllowance(responseAccount, requestStarted)
-				}
-				observed, ok, generation, orderAt := s.AccountRef.observeClaudeQuotaHeaders(responseAccount, response.Header, requestStarted)
-				if ok {
-					s.mergeClaudeResponseQuotaScore(responseAccount, observed, generation, responseAccount.CredentialIdentity(), orderAt)
-				}
-			}
-			s.captureResponseBodyForRequest(response, r.Context(), transcriptRequestID, sessionAgentType, sessionID, responseAccount, requestPoolModel, retryPoolModel, proxyRequest.URL.Path)
-			usageSessionKey := ""
-			if tokenUsageTrackedSession(r, sessionID) {
-				usageSessionKey = tokenUsageSessionKey(requestProvider, sessionAgentType, sessionID)
-			}
-			s.wrapTokenUsageBody(response, r, tokenUsageRequest{
-				userEmail:    userEmail,
-				requestModel: requestModel,
-				sessionKey:   usageSessionKey,
-				// The Claude pool model, or the Codex request model.
-				sessionModel:    retryPoolModel,
-				placedAccountID: account.ID,
-				started:         requestStarted,
-			}, responseAccount)
-			if credentialLease != nil {
-				s.reportCredentialLease(
-					credentialLease.ID,
-					account.Provider,
-					account.AuthMode,
-					response.StatusCode,
-					response.Header,
-				)
-			}
-			clarifyClaudeAccountFailure(response, responseAccount)
-			return nil
-		}
-		if s.Logger != nil {
-			rp.ErrorLog = log.New(proxyErrorWriter{
-				logger:   s.Logger,
-				agent:    sessionAgentType,
-				session:  sessionID,
-				account:  account.ID,
-				method:   r.Method,
-				path:     proxyRequest.URL.Path,
-				upstream: upstream.Host,
-			}, "", 0)
-		}
-		rp.ErrorHandler = func(w http.ResponseWriter, _ *http.Request, err error) {
-			markUpstreamResponse(r.Context(), false)
-			markTrafficErrorClass(r.Context(), trafficErrorClass(err))
-			if admissionRejected(err) {
-				writeAdmissionRejected(w, err)
-				return
-			}
-			if s.Logger != nil {
-				s.Logger.Error("proxy request failed", "agent", sessionAgentType, "session", sessionID, "account", account.ID, "method", r.Method, "path", proxyRequest.URL.Path, "upstream", upstream.Host, "error", err)
-			}
-			if credentialLease != nil {
-				s.reportCredentialLease(
-					credentialLease.ID,
-					account.Provider,
-					account.AuthMode,
-					http.StatusBadGateway,
-					nil,
-				)
-			}
-			http.Error(w, "upstream request failed", http.StatusBadGateway)
-		}
-
-		if s.SchedulerRef != nil && s.CredentialBroker == nil {
-			// Live debit: the scheduler sees its own routed traffic draining
-			// the usage snapshot between refreshes (sticky and fresh picks
-			// both consume quota).
-			if placementReservation != nil {
-				placementReservation.Commit()
-				placementReservation = nil
-			} else {
-				s.SchedulerRef.NoteRouted(schedulerAccountProvider(account.Provider), account.ID)
+		if pendingSessionCommit && !usageFailoverInstalled && response.StatusCode >= 200 && response.StatusCode < 300 {
+			if err := s.commitSuccessfulHTTPResponseWithReason(response, sessionAgentType, sessionID, pendingSessionExpectedAccount, account.ID, userEmail, pendingSessionMoveReason); err != nil {
+				return fmt.Errorf("persist successful session reassignment: %w", err)
 			}
 		}
-		if s.Logger != nil {
-			// remote_addr + user_agent attribute each request to a source (tailnet
-			// device / client type). Without them a concurrency spike is an
-			// anonymous wall of user="" sessions that cannot be traced to whatever
-			// fired it (a load-test loader, an agent fleet, etc.).
-			if markerHash, armed := cutoverCanaryRequestEvidence(proxyRequest, sessionAgentType, sessionID, s.activeSession(sessionAgentType, sessionID), s.cutoverChallenges, time.Now().UTC()); armed {
-				// Gate-5 evidence must bind the exact challenged request without
-				// publishing the selected account identity. The normal non-canary log
-				// shape below remains unchanged for operational compatibility.
-				s.Logger.Info("proxy request", privacySafeCutoverRequestLogAttrs(sessionAgentType, sessionID, userEmailHash(userEmail), r.Method, r.URL.Path, upstream.Host, clientRemoteIP(r), r.UserAgent(), markerHash)...)
-			} else {
-				s.Logger.Info("proxy request", "agent", sessionAgentType, "session", sessionID, "user_hash", userEmailHash(userEmail), "account", account.ID, "method", r.Method, "path", r.URL.Path, "upstream", upstream.Host, "remote_addr", clientRemoteIP(r), "user_agent", r.UserAgent())
+		// ReverseProxy writes this response's status next. A
+		// ModifyResponse error below never reaches here, so it still
+		// counts as subrouter's own 502.
+		markTrafficUpstreamStatus(r.Context(), response.StatusCode)
+		defer markUpstreamResponse(r.Context(), true)
+		responseAccount := account
+		if routed, ok := routedResponseAccount(response); ok {
+			responseAccount = routed
+		}
+		if allowed, ok := r.Context().Value(piEligibilityKey{}).(piEligibility); ok && !modelMetadataIntent(r.Context()) {
+			id := allowed[piAccountIdentity(responseAccount)].publicID
+			s.bindV2CalibrationEstimate(r.Context(), responseAccount)
+			if id == "" {
+				return errors.New("resolve public account ID")
+			}
+			response.Header.Set("X-Subrouter-Account-ID", id)
+			response.Header.Del("X-Subrouter-Meter-Claude")
+			if responseAccount.Provider == accounts.ProviderClaude && s.claudeAuthMode(responseAccount) == accounts.AuthModeAPIKey {
+				response.Header.Set("X-Subrouter-Meter-Claude", "1")
 			}
 		}
-
-		// Read-heavy polling endpoints: identical concurrent requests share
-		// one upstream fetch, and the whole catalog walk happens inside the
-		// flight so a burst of cold clients costs one walk, not one each.
-		// Nothing is retained after the flight completes.
-		if r.Method == http.MethodGet && coalescablePath(r.URL.Path) {
-			flight, _ := s.CacheFlight.do(flightKey(r), func() (result flightResult) {
-				// ReverseProxy panics with http.ErrAbortHandler when the
-				// upstream body breaks mid-copy (the detached request keeps
-				// http.ServerContextKey). Nothing has reached the client yet
-				// and every waiter shares this result, so answer 502 for all
-				// of them instead of re-panicking.
-				defer func() {
-					if recovered := recover(); recovered != nil {
-						if s.Logger != nil {
-							s.Logger.Warn("coalesced upstream fetch aborted", "account", account.ID,
-								"path", r.URL.Path, "error", fmt.Sprint(recovered))
-						}
-						result = flightFailedResult()
-					}
-				}()
-				// The flight's work is shared by every waiter, so it must not
-				// die with the leader: detach it from the leader's context or
-				// one disconnecting client cancels the walk for everyone.
-				flightRequest := proxyRequest.Clone(context.WithoutCancel(proxyRequest.Context()))
-				rec := &responseRecorder{}
-				rp.ServeHTTP(rec, flightRequest)
-				body := rec.buf.Bytes()
-				if rec.code >= 200 && rec.code < 300 {
-					merged, pages, entries, ok, err := aggregateCatalogPages(transport, flightRequest, upstream, body)
-					if err != nil {
-						// A partial catalog has no continuation token, so the
-						// client would cache it as complete (codex pins it on
-						// disk for 3 hours). Fail the request instead; a retry
-						// is cheap, undoing wrong data is not.
-						if s.Logger != nil {
-							s.Logger.Warn("catalog aggregation failed", "account", account.ID,
-								"path", r.URL.Path, "pages", pages, "entries", entries, "error", err)
-						}
-						return flightResult{
-							statusCode: http.StatusBadGateway,
-							header:     http.Header{"Content-Type": []string{"text/plain; charset=utf-8"}},
-							body:       []byte("catalog aggregation failed upstream\n"),
-						}
-					}
-					if ok {
-						body = merged
-						if s.Logger != nil {
-							s.Logger.Info("aggregated plugin catalog pages", "account", account.ID,
-								"path", r.URL.Path, "pages", pages, "entries", entries)
-						}
-					}
-				}
-				header := rec.header
-				if header == nil {
-					header = make(http.Header)
-				}
-				header.Del("Content-Length")
-				return flightResult{statusCode: rec.code, header: header, body: body, upstream: true}
-			})
-			markUpstreamResponse(r.Context(), flight.upstream)
-			for k, vs := range flight.header {
-				for _, v := range vs {
-					w.Header().Add(k, v)
-				}
+		if responseAccount.Provider == accounts.ProviderQwenToken && r.Method == http.MethodGet &&
+			(proxyRequest.URL.Path == "/models" || proxyRequest.URL.Path == "/v1/models") {
+			if err := addQwenTokenCatalogAlias(response); err != nil {
+				return fmt.Errorf("read Qwen model catalog: %w", err)
 			}
-			if flight.statusCode != 0 {
-				w.WriteHeader(flight.statusCode)
+		}
+		if requestProvider == accounts.ProviderClaude && s.AccountRef != nil &&
+			response.StatusCode >= 200 && response.StatusCode < 300 &&
+			!claudeResponseRejected(response.Header) {
+			// Learn usable model quota from an ordinary response. No
+			// additional upstream request is made at this boundary.
+			if claudePoolModel(requestPoolModel) != agentclaude.FableFeature && agentclaude.UnifiedQuotaAllowed(response.Header) {
+				s.AccountRef.noteClaudePrimaryAllowance(responseAccount, requestStarted)
 			}
-			_, _ = w.Write(flight.body)
+			observed, ok, generation, orderAt := s.AccountRef.observeClaudeQuotaHeaders(responseAccount, response.Header, requestStarted)
+			if ok {
+				s.mergeClaudeResponseQuotaScore(responseAccount, observed, generation, responseAccount.CredentialIdentity(), orderAt)
+			}
+		}
+		s.captureResponseBodyForRequest(response, r.Context(), transcriptRequestID, sessionAgentType, sessionID, responseAccount, requestPoolModel, retryPoolModel, proxyRequest.URL.Path)
+		usageSessionKey := ""
+		if tokenUsageTrackedSession(r, sessionID) {
+			usageSessionKey = tokenUsageSessionKey(requestProvider, sessionAgentType, sessionID)
+		}
+		s.wrapTokenUsageBody(response, r, tokenUsageRequest{
+			userEmail:    userEmail,
+			requestModel: requestModel,
+			sessionKey:   usageSessionKey,
+			// The Claude pool model, or the Codex request model.
+			sessionModel:    retryPoolModel,
+			placedAccountID: account.ID,
+			started:         requestStarted,
+		}, responseAccount)
+		if credentialLease != nil {
+			s.reportCredentialLease(
+				credentialLease.ID,
+				account.Provider,
+				account.AuthMode,
+				response.StatusCode,
+				response.Header,
+			)
+		}
+		clarifyClaudeAccountFailure(response, responseAccount)
+		return nil
+	}
+	if s.Logger != nil {
+		rp.ErrorLog = log.New(proxyErrorWriter{
+			logger:   s.Logger,
+			agent:    sessionAgentType,
+			session:  sessionID,
+			account:  account.ID,
+			method:   r.Method,
+			path:     proxyRequest.URL.Path,
+			upstream: upstream.Host,
+		}, "", 0)
+	}
+	rp.ErrorHandler = func(w http.ResponseWriter, _ *http.Request, err error) {
+		markUpstreamResponse(r.Context(), false)
+		markTrafficErrorClass(r.Context(), trafficErrorClass(err))
+		if admissionRejected(err) {
+			writeAdmissionRejected(w, err)
 			return
 		}
+		if s.Logger != nil {
+			s.Logger.Error("proxy request failed", "agent", sessionAgentType, "session", sessionID, "account", account.ID, "method", r.Method, "path", proxyRequest.URL.Path, "upstream", upstream.Host, "error", err)
+		}
+		if credentialLease != nil {
+			s.reportCredentialLease(
+				credentialLease.ID,
+				account.Provider,
+				account.AuthMode,
+				http.StatusBadGateway,
+				nil,
+			)
+		}
+		http.Error(w, "upstream request failed", http.StatusBadGateway)
+	}
 
-		rp.ServeHTTP(w, proxyRequest)
-	})
+	if s.SchedulerRef != nil && s.CredentialBroker == nil {
+		// Live debit: the scheduler sees its own routed traffic draining
+		// the usage snapshot between refreshes (sticky and fresh picks
+		// both consume quota).
+		if placementReservation != nil {
+			placementReservation.Commit()
+			placementReservation = nil
+		} else {
+			s.SchedulerRef.NoteRouted(schedulerAccountProvider(account.Provider), account.ID)
+		}
+	}
+	if s.Logger != nil {
+		// remote_addr + user_agent attribute each request to a source (tailnet
+		// device / client type). Without them a concurrency spike is an
+		// anonymous wall of user="" sessions that cannot be traced to whatever
+		// fired it (a load-test loader, an agent fleet, etc.).
+		if markerHash, armed := cutoverCanaryRequestEvidence(proxyRequest, sessionAgentType, sessionID, s.activeSession(sessionAgentType, sessionID), s.cutoverChallenges, time.Now().UTC()); armed {
+			// Gate-5 evidence must bind the exact challenged request without
+			// publishing the selected account identity. The normal non-canary log
+			// shape below remains unchanged for operational compatibility.
+			s.Logger.Info("proxy request", privacySafeCutoverRequestLogAttrs(sessionAgentType, sessionID, userEmailHash(userEmail), r.Method, r.URL.Path, upstream.Host, clientRemoteIP(r), r.UserAgent(), markerHash)...)
+		} else {
+			s.Logger.Info("proxy request", "agent", sessionAgentType, "session", sessionID, "user_hash", userEmailHash(userEmail), "account", account.ID, "method", r.Method, "path", r.URL.Path, "upstream", upstream.Host, "remote_addr", clientRemoteIP(r), "user_agent", r.UserAgent())
+		}
+	}
+
+	// Read-heavy polling endpoints: identical concurrent requests share
+	// one upstream fetch, and the whole catalog walk happens inside the
+	// flight so a burst of cold clients costs one walk, not one each.
+	// Nothing is retained after the flight completes.
+	if r.Method == http.MethodGet && coalescablePath(r.URL.Path) {
+		flight, _ := s.CacheFlight.do(flightKey(r), func() (result flightResult) {
+			// ReverseProxy panics with http.ErrAbortHandler when the
+			// upstream body breaks mid-copy (the detached request keeps
+			// http.ServerContextKey). Nothing has reached the client yet
+			// and every waiter shares this result, so answer 502 for all
+			// of them instead of re-panicking.
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					if s.Logger != nil {
+						s.Logger.Warn("coalesced upstream fetch aborted", "account", account.ID,
+							"path", r.URL.Path, "error", fmt.Sprint(recovered))
+					}
+					result = flightFailedResult()
+				}
+			}()
+			// The flight's work is shared by every waiter, so it must not
+			// die with the leader: detach it from the leader's context or
+			// one disconnecting client cancels the walk for everyone.
+			flightRequest := proxyRequest.Clone(context.WithoutCancel(proxyRequest.Context()))
+			rec := &responseRecorder{}
+			rp.ServeHTTP(rec, flightRequest)
+			body := rec.buf.Bytes()
+			if rec.code >= 200 && rec.code < 300 {
+				merged, pages, entries, ok, err := aggregateCatalogPages(transport, flightRequest, upstream, body)
+				if err != nil {
+					// A partial catalog has no continuation token, so the
+					// client would cache it as complete (codex pins it on
+					// disk for 3 hours). Fail the request instead; a retry
+					// is cheap, undoing wrong data is not.
+					if s.Logger != nil {
+						s.Logger.Warn("catalog aggregation failed", "account", account.ID,
+							"path", r.URL.Path, "pages", pages, "entries", entries, "error", err)
+					}
+					return flightResult{
+						statusCode: http.StatusBadGateway,
+						header:     http.Header{"Content-Type": []string{"text/plain; charset=utf-8"}},
+						body:       []byte("catalog aggregation failed upstream\n"),
+					}
+				}
+				if ok {
+					body = merged
+					if s.Logger != nil {
+						s.Logger.Info("aggregated plugin catalog pages", "account", account.ID,
+							"path", r.URL.Path, "pages", pages, "entries", entries)
+					}
+				}
+			}
+			header := rec.header
+			if header == nil {
+				header = make(http.Header)
+			}
+			header.Del("Content-Length")
+			return flightResult{statusCode: rec.code, header: header, body: body, upstream: true}
+		})
+		markUpstreamResponse(r.Context(), flight.upstream)
+		for k, vs := range flight.header {
+			for _, v := range vs {
+				w.Header().Add(k, v)
+			}
+		}
+		if flight.statusCode != 0 {
+			w.WriteHeader(flight.statusCode)
+		}
+		_, _ = w.Write(flight.body)
+		return
+	}
+
+	rp.ServeHTTP(w, proxyRequest)
 }
 
 func privacySafeCutoverRequestLogAttrs(agent, sessionID, userHash, method, path, upstream, remoteAddr, userAgent, markerHash string) []any {

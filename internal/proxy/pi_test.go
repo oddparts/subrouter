@@ -275,9 +275,9 @@ func TestV2PublishedOperations(t *testing.T) {
 			}
 		}
 	}
-	for path := range v2APIs {
-		if schema.Paths[path]["post"] == nil {
-			t.Errorf("missing %s", path)
+	for _, op := range v2Routes {
+		if schema.Paths[op.path][strings.ToLower(op.method)] == nil {
+			t.Errorf("missing %s", op.path)
 		}
 	}
 	w = piRequest(h, "models", "")

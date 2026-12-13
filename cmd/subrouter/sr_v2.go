@@ -13,13 +13,13 @@ import (
 	"time"
 )
 
-const srV2Base = "/api/v2"
 const srLegacyHealthPath = "/_subrouter/health"
 
 type srV2Client struct {
 	baseURL    string
 	client     *http.Client
-	authorize  func(*http.Request)
+	server     srServerConfig
+	token      string
 	operations map[string]bool
 }
 
@@ -38,8 +38,8 @@ func (e *srV2HTTPError) Error() string {
 
 type srV2DiscoveryKey struct {
 	baseURL       string
-	authorization string
-	apiKey        string
+	token         string
+	privateSocket bool
 }
 
 type srV2DiscoveryResult struct {
@@ -60,12 +60,12 @@ func withSRV2Discovery(ctx context.Context) context.Context {
 	return context.WithValue(ctx, srV2DiscoveryContextKey{}, new(sync.Map))
 }
 
-func srV2ClientForAuth(ctx context.Context, baseURL string, authorize func(*http.Request), client *http.Client) (*srV2Client, error) {
-	v2 := newSRV2Transport(baseURL, authorize, client)
-	result, err := v2.discoveryResult(ctx)
+func (r srRunner) serverV2ClientAt(ctx context.Context, server srServerConfig, base string, timeout time.Duration, token string) (*srV2Client, error) {
+	v2, err := r.serverV2Transport(server, base, timeout, token)
 	if err != nil {
 		return nil, err
 	}
+	result := v2.discoveryResult(ctx)
 	result.once.Do(func() {
 		result.operations, result.err = v2.discover(ctx, result)
 	})
@@ -76,31 +76,34 @@ func srV2ClientForAuth(ctx context.Context, baseURL string, authorize func(*http
 	return v2, nil
 }
 
-func newSRV2Transport(baseURL string, authorize func(*http.Request), client *http.Client) *srV2Client {
-	secured := *client
-	secured.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	return &srV2Client{baseURL: strings.TrimRight(baseURL, "/"), client: &secured, authorize: authorize}
+func (r srRunner) serverV2Transport(server srServerConfig, base string, timeout time.Duration, token string) (*srV2Client, error) {
+	client, err := r.securedRequestClientForServer(server, base, timeout)
+	if err != nil {
+		return nil, err
+	}
+	if server.requestClient != nil {
+		secured := *client
+		secured.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		client = &secured
+	}
+	return &srV2Client{baseURL: strings.TrimRight(base, "/"), client: client, server: server, token: token}, nil
 }
 
-func (c *srV2Client) discoveryResult(ctx context.Context) (*srV2DiscoveryResult, error) {
+func (c *srV2Client) discoveryResult(ctx context.Context) *srV2DiscoveryResult {
 	result := new(srV2DiscoveryResult)
 	if cache, ok := ctx.Value(srV2DiscoveryContextKey{}).(*sync.Map); ok {
-		probe, err := c.request(ctx, http.MethodGet, srLegacyHealthPath, nil, nil)
-		if err != nil {
-			return nil, err
-		}
-		key := srV2DiscoveryKey{c.baseURL, probe.Header.Get("Authorization"), probe.Header.Get("X-Api-Key")}
+		key := srV2DiscoveryKey{c.baseURL, c.token, c.server.requestClient != nil}
 		actual, _ := cache.LoadOrStore(key, result)
 		result = actual.(*srV2DiscoveryResult)
 	}
-	return result, nil
+	return result
 }
 
 func (c *srV2Client) readHealth(ctx context.Context, result *srV2DiscoveryResult, out any) error {
 	result.healthOnce.Do(func() {
 		probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
-		result.healthErr = c.do(probeCtx, http.MethodGet, srLegacyHealthPath, nil, &result.health)
+		result.healthErr = c.doJSON(probeCtx, http.MethodGet, srLegacyHealthPath, nil, &result.health, nil)
 	})
 	if result.healthErr != nil {
 		return result.healthErr
@@ -121,7 +124,7 @@ func (c *srV2Client) discover(ctx context.Context, result *srV2DiscoveryResult) 
 	var capabilities struct {
 		Operations []string `json:"operations"`
 	}
-	if err := c.do(probeCtx, http.MethodGet, srV2Base+"/capabilities", nil, &capabilities); err != nil {
+	if err := c.do(probeCtx, http.MethodGet, "/capabilities", nil, &capabilities); err != nil {
 		return nil, err
 	}
 	if capabilities.Operations == nil {
@@ -135,7 +138,7 @@ func (c *srV2Client) discover(ctx context.Context, result *srV2DiscoveryResult) 
 }
 
 func (c *srV2Client) supports(method, path string) bool {
-	return c != nil && c.operations[method+" "+strings.TrimPrefix(path, srV2Base)]
+	return c != nil && c.operations[method+" "+path]
 }
 
 func (c *srV2Client) do(ctx context.Context, method, path string, body, out any) error {
@@ -147,13 +150,13 @@ func (c *srV2Client) request(ctx context.Context, method, path string, body any,
 	if body != nil {
 		encoded, err := json.Marshal(body)
 		if err != nil {
-			return nil, fmt.Errorf("encode server API v2 request: %w", err)
+			return nil, redactServerRequestError(fmt.Errorf("encode server API v2 request: %w", err), c.server)
 		}
 		reader = bytes.NewReader(encoded)
 	}
 	request, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, reader)
 	if err != nil {
-		return nil, redactServerRequestError(err, srServerConfig{URL: c.baseURL})
+		return nil, redactServerRequestError(err, c.server)
 	}
 	if headers != nil {
 		request.Header = headers.Clone()
@@ -169,24 +172,22 @@ func (c *srV2Client) request(ctx context.Context, method, path string, body any,
 			request.Body = io.NopCloser(bytes.NewReader(nil))
 		}
 	}
-	if c.authorize != nil {
-		c.authorize(request)
-	}
+	addServerBearer(request, c.token)
 	return request, nil
 }
 
 func (c *srV2Client) doWithHeaders(ctx context.Context, method, path string, body, out any, headers http.Header) error {
+	return c.doJSON(ctx, method, "/api/v2"+path, body, out, headers)
+}
+
+func (c *srV2Client) doJSON(ctx context.Context, method, path string, body, out any, headers http.Header) error {
 	request, err := c.request(ctx, method, path, body, headers)
 	if err != nil {
 		return err
 	}
-	config := srServerConfig{
-		URL: c.baseURL, AdminToken: strings.TrimPrefix(request.Header.Get("Authorization"), "Bearer "),
-		AccountImportToken: request.Header.Get("X-Api-Key"),
-	}
 	response, err := c.client.Do(request)
 	if err != nil {
-		return redactServerRequestError(err, config)
+		return redactServerRequestError(err, c.server)
 	}
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
@@ -200,7 +201,7 @@ func (c *srV2Client) doWithHeaders(ctx context.Context, method, path string, bod
 		if json.NewDecoder(io.LimitReader(response.Body, 16<<10)).Decode(&wire) == nil {
 			err.Type = wire.Error.Code
 			if wire.Error.Message != "" {
-				err.Detail = redactServerRequestError(errors.New(wire.Error.Message), config).Error()
+				err.Detail = redactServerRequestError(errors.New(wire.Error.Message), c.server).Error()
 			}
 		}
 		return err
@@ -214,7 +215,7 @@ func (c *srV2Client) doWithHeaders(ctx context.Context, method, path string, bod
 		limit = 256 << 10
 	}
 	if err := json.NewDecoder(io.LimitReader(response.Body, limit)).Decode(out); err != nil {
-		return fmt.Errorf("decode server API v2 response: %w", err)
+		return redactServerRequestError(fmt.Errorf("decode server API v2 response: %w", err), c.server)
 	}
 	return nil
 }
@@ -224,7 +225,7 @@ func (r srRunner) serverV2Client(ctx context.Context, server srServerConfig, tim
 	if err != nil {
 		return nil, err
 	}
-	return r.serverV2ClientAt(ctx, server, baseURL, timeout, addServerAdminAuth)
+	return r.serverV2ClientAt(ctx, server, baseURL, timeout, serverAdminToken(server))
 }
 
 func (r srRunner) fetchLegacyServerHealth(ctx context.Context, server srServerConfig, out any) error {
@@ -232,14 +233,9 @@ func (r srRunner) fetchLegacyServerHealth(ctx context.Context, server srServerCo
 	if err != nil {
 		return err
 	}
-	client, err := r.securedRequestClientForServer(server, baseURL, 10*time.Second)
+	transport, err := r.serverV2Transport(server, baseURL, 10*time.Second, serverAdminToken(server))
 	if err != nil {
 		return err
 	}
-	transport := newSRV2Transport(baseURL, func(request *http.Request) { addServerAdminAuth(request, server) }, client)
-	result, err := transport.discoveryResult(ctx)
-	if err != nil {
-		return err
-	}
-	return transport.readHealth(ctx, result, out)
+	return transport.readHealth(ctx, transport.discoveryResult(ctx), out)
 }

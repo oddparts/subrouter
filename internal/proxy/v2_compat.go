@@ -7,93 +7,44 @@ import (
 
 const v2BedrockNativePrefix = v2Base + "/p/bedrock/native/model/"
 
-// v2Compat reuses the existing vendor adapters after narrowing their paths to
-// the operations advertised by API v2.
 func (s Server) v2Compat(w http.ResponseWriter, r *http.Request) {
-	path := r.URL.Path
-	claudePath := strings.TrimPrefix(path, v2Base+"/c/claude-code")
-	switch claudePath {
-	case "/v1/models":
-		if r.Method != http.MethodGet {
-			v2CompatMethodNotAllowed(w, "GET")
-			return
-		}
-		s.serveV2CompatProxy(w, r, claudeCodeMount+claudePath)
-		return
-	case "/v1/messages", "/v1/messages/count_tokens":
-		if r.Method != http.MethodPost {
-			v2CompatMethodNotAllowed(w, "POST")
-			return
-		}
-		s.serveV2CompatProxy(w, r, claudeCodeMount+claudePath)
+	op := v2Match(r)
+	if path, ok := strings.CutPrefix(op.path, "/c/claude-code/"); ok {
+		s.serveV2CompatProvider(w, r, claudeCodeMount+"/"+path)
 		return
 	}
-
-	if strings.HasPrefix(path, v2BedrockNativePrefix) {
-		if r.Method != http.MethodPost {
-			v2CompatMethodNotAllowed(w, "POST")
-			return
-		}
-		modelAndOperation := strings.TrimPrefix(path, v2BedrockNativePrefix)
-		model, operation, ok := strings.Cut(modelAndOperation, "/")
-		if !ok || !validV2BedrockModel(model) || model != r.PathValue("model") {
-			http.NotFound(w, r)
-			return
-		}
-		if operation != "invoke" && operation != "invoke-with-response-stream" {
-			http.NotFound(w, r)
-			return
-		}
-		if _, presented := presentedSessionLeaseToken(r); presented {
-			http.Error(w, "session lease does not allow this operation", http.StatusForbidden)
-			return
-		}
-		if s.RequireSessionLease {
-			http.NotFound(w, r)
-			return
-		}
-		s.serveV2CompatBedrock(w, r, "/bedrock/model/"+modelAndOperation)
+	if _, presented := presentedSessionLeaseToken(r); presented {
+		http.Error(w, "session lease does not allow this operation", http.StatusForbidden)
 		return
 	}
-
-	switch path {
-	case v2Base + "/p/antigravity/native/v1internal:generateContent":
-		if r.Method != http.MethodPost {
-			v2CompatMethodNotAllowed(w, "POST")
-			return
-		}
-		if _, presented := presentedSessionLeaseToken(r); presented {
-			http.Error(w, "session lease does not allow this operation", http.StatusForbidden)
-			return
-		}
-		s.serveV2CompatProxy(w, r, "/antigravity/v1internal:generateContent")
+	if path, ok := strings.CutPrefix(op.path, "/p/antigravity/native/"); ok {
+		s.serveV2CompatProvider(w, r, "/antigravity/"+path)
 		return
-	case v2Base + "/p/antigravity/native/v1internal:streamGenerateContent":
-		if r.Method != http.MethodPost {
-			v2CompatMethodNotAllowed(w, "POST")
-			return
-		}
-		if _, presented := presentedSessionLeaseToken(r); presented {
-			http.Error(w, "session lease does not allow this operation", http.StatusForbidden)
-			return
-		}
-		s.serveV2CompatProxy(w, r, "/antigravity/v1internal:streamGenerateContent")
-		return
-	default:
-		http.NotFound(w, r)
 	}
+	if path, ok := strings.CutPrefix(op.path, "/p/bedrock/native/"); ok && !s.RequireSessionLease {
+		model := r.PathValue("model")
+		path = strings.Replace(path, "{model}", model, 1)
+		if validV2BedrockModel(model) && r.URL.Path == v2Base+"/p/bedrock/native/"+path {
+			s.serveV2CompatBedrock(w, r, "/bedrock/"+path)
+			return
+		}
+	}
+	http.NotFound(w, r)
 }
 
-func (s Server) serveV2CompatProxy(w http.ResponseWriter, r *http.Request, path string) {
+func v2AdapterRequest(r *http.Request, path string) *http.Request {
 	clone := r.Clone(r.Context())
-	u := *r.URL
-	u.Path, u.RawPath = path, ""
-	clone.URL = &u
-	clone.RequestURI = u.RequestURI()
+	clone.URL.Path, clone.URL.RawPath = path, ""
+	clone.RequestURI = clone.URL.RequestURI()
+	return clone
+}
+
+func (s Server) serveV2CompatProvider(w http.ResponseWriter, r *http.Request, path string) {
+	clone := v2AdapterRequest(r, path)
 	if strings.HasPrefix(path, "/antigravity/") {
 		stripV2CompatClientCredentials(clone.Header, s.LocalProxyToken)
 	}
-	s.proxyHandler().ServeHTTP(w, clone)
+	s.serveLegacyProvider(w, clone)
 }
 
 func (s Server) serveV2CompatBedrock(w http.ResponseWriter, r *http.Request, path string) {
@@ -102,11 +53,7 @@ func (s Server) serveV2CompatBedrock(w http.ResponseWriter, r *http.Request, pat
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
-	clone := r.Clone(r.Context())
-	u := *r.URL
-	u.Path, u.RawPath = path, ""
-	clone.URL = &u
-	clone.RequestURI = u.RequestURI()
+	clone := v2AdapterRequest(r, path)
 	stripV2CompatClientCredentials(clone.Header, "")
 	if cfg != nil && cfg.GatewayToken != "" {
 		clone.Header.Set("Authorization", "Bearer "+cfg.GatewayToken)
@@ -145,9 +92,4 @@ func validV2BedrockModel(model string) bool {
 		}
 	}
 	return true
-}
-
-func v2CompatMethodNotAllowed(w http.ResponseWriter, allow string) {
-	w.Header().Set("Allow", allow)
-	http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 }

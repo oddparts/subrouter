@@ -48,6 +48,7 @@ func TestV2Authorization(t *testing.T) {
 	}{
 		{"/health", "pool", 200}, {"/health", "bad", 401}, {"/diagnostics/errors", "pool", 403},
 		{"/admin/tenants", "pool", 403}, {"/sessions/example/id", "pool", 403},
+		{"/models/", "pool", 404}, {"/sessions/codex/", "admin", 404},
 		{"/admin/unknown", "pool", 404}, {"/capabilities", "admin", 200},
 	} {
 		req := httptest.NewRequest("GET", v2Base+tc.path, nil)
@@ -249,6 +250,24 @@ func TestV2WorksWithoutLegacyPublicRoutes(t *testing.T) {
 		w := call(path, `{"model":"k3","messages":[]}`)
 		if w.Code != 200 || !strings.Contains(w.Body.String(), `"content":"ok"`) || !publicAccountPattern.MatchString(w.Header().Get("X-Subrouter-Account-ID")) {
 			t.Fatalf("%s failed: %d", path, w.Code)
+		}
+	}
+}
+
+func TestV2RejectsAmbiguousPathsWithoutRedirectOrForwarding(t *testing.T) {
+	registry, handler, upstream := newMultiTenantFixture(t)
+	_, key, err := registry.Create("routing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, prefix := range []string{"", "/t/" + key} {
+		for _, path := range []string{"/api/v2//admin/imports", "/api/v2/./admin/imports", "/api/v2/x/../admin/imports", "/api%2Fv2/admin/imports", "/api/v2%2Fadmin/imports"} {
+			req := httptest.NewRequest(http.MethodPost, prefix+path, nil)
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, req)
+			if w.Code != 404 && w.Code != 403 || w.Header().Get("Location") != "" || upstream() != "" {
+				t.Errorf("ambiguous path %s returned %d, redirect=%t, forwarded=%t", path, w.Code, w.Header().Get("Location") != "", upstream() != "")
+			}
 		}
 	}
 }

@@ -158,7 +158,7 @@ func TestV2SessionsOpaqueAssignmentAndExactDelete(t *testing.T) {
 		t.Fatal(err)
 	}
 	account := accounts.Account{ID: "private@example.test", Provider: accounts.ProviderCodex}
-	sessionID := "known-session"
+	sessionID := "known-session/part/"
 	if _, err := store.Put("codex", sessionID, account.ID, "user@example.test"); err != nil {
 		t.Fatal(err)
 	}
@@ -185,7 +185,7 @@ func TestV2SessionsOpaqueAssignmentAndExactDelete(t *testing.T) {
 	if len(page.Data) != 1 || page.Data[0].SessionID == "" || page.Data[0].AccountID == "" || page.Data[0].LastUsed == nil {
 		t.Fatalf("unexpected assignment %+v", page)
 	}
-	exact := v2ReportRequest(handler, http.MethodGet, "/api/v2/sessions/codex/"+sessionID)
+	exact := v2ReportRequest(handler, http.MethodGet, "/api/v2/sessions/codex/"+url.PathEscape(sessionID))
 	if exact.Code != http.StatusOK || !strings.Contains(exact.Body.String(), page.Data[0].SessionID) {
 		t.Fatalf("lookup status = %d, body = %s", exact.Code, exact.Body)
 	}

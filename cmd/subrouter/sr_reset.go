@@ -151,7 +151,7 @@ func (r srRunner) resetAgainstServer(ctx context.Context, args []string, fixedSe
 			if err != nil {
 				return err
 			}
-			if v2 != nil && v2.supports(http.MethodPost, "/admin/quota-resets") {
+			if v2.supports(http.MethodPost, srV2QuotaResets) {
 				return r.resetRemoteV2(ctx, v2, server, id, *all, *dryRun, *listCandidates, minWait, confirm)
 			}
 			if explicit {

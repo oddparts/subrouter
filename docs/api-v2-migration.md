@@ -37,18 +37,22 @@ Account mutations and reports use the store, policy, scheduler and accounting
 functions directly. Keep revision checks inside the same locks as the
 mutation. Never expose a raw legacy account response as a v2 response.
 
-Native discovery and inference still use `claudeCodeInner` and the in-process
-`proxyHandler`. The compatibility adapter calls that handler and the Bedrock
-handler directly. These calls do not go through the external mux, but they
-still build legacy-shaped paths and use their parsing rules.
+The method and path table in `v2_router.go` drives Go's HTTP mux,
+permission checks, capability discovery and protocol selection. Tenant
+management runs on the registry mux before tenant lookup. The worker mux
+serves requests within one account pool. Both reserve the registered
+operations for their intended callers.
 
-Before deleting that parser, extract the code below path recognition into a
-shared dispatcher that takes a resolved provider, operation, model, account
-constraints and session. Have both URL parsers produce the same inputs.
-Keep one admission, retry budget, credential check and accounting path.
-Move the Cloud Code and Claude Code translations behind their own adapters.
-Prove the same upstream requests, lease decisions, interrupted streams and
-account attribution through both interfaces before removing the old parser.
+Native model discovery and inference pass the selected transport provider
+to `serveProvider`. The legacy entry point resolves the provider from the
+client path and agent. Both use `dispatchProvider` for account selection,
+lease checks, retries and accounting. Keep those checks in one place.
+
+The shared transports still use provider paths to construct upstream URLs.
+Claude Code and Antigravity adapt their paths before entering the existing
+client handler. Bedrock checks its gateway credential separately. Keep
+these adapters when retiring the public aliases. Session leases also
+validate the allowed provider operation against its transport path.
 
 ## Migration order
 

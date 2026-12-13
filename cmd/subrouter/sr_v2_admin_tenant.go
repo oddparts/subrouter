@@ -19,7 +19,7 @@ func (r srRunner) tenantV2AdminClient(ctx context.Context, server srServerConfig
 	if err != nil {
 		return nil, err
 	}
-	return r.serverV2ClientAt(ctx, server, base, 15*time.Second, addServerAdminAuth)
+	return r.serverV2ClientAt(ctx, server, base, 15*time.Second, serverAdminToken(server))
 }
 
 func (r srRunner) listRemoteTenants(ctx context.Context, server srServerConfig) ([]tenantAdminView, error) {
@@ -27,7 +27,7 @@ func (r srRunner) listRemoteTenants(ctx context.Context, server srServerConfig) 
 	if err != nil {
 		return nil, err
 	}
-	if v2 != nil && v2.supports(http.MethodGet, srV2Tenants) {
+	if v2.supports(http.MethodGet, srV2Tenants) {
 		return fetchV2Tenants(ctx, v2, server)
 	}
 	var views []tenantAdminView
@@ -36,7 +36,7 @@ func (r srRunner) listRemoteTenants(ctx context.Context, server srServerConfig) 
 }
 
 func fetchV2Tenants(ctx context.Context, v2 *srV2Client, server srServerConfig) ([]tenantAdminView, error) {
-	path := srV2Base + srV2Tenants
+	path := srV2Tenants
 	seen := make(map[string]bool)
 	var views []tenantAdminView
 	for {
@@ -45,7 +45,7 @@ func fetchV2Tenants(ctx context.Context, v2 *srV2Client, server srServerConfig) 
 			NextCursor string            `json:"next_cursor"`
 		}
 		if err := v2.do(ctx, http.MethodGet, path, nil, &page); err != nil {
-			return nil, redactServerRequestError(err, server)
+			return nil, err
 		}
 		views = append(views, page.Data...)
 		if page.NextCursor == "" {
@@ -55,7 +55,7 @@ func fetchV2Tenants(ctx context.Context, v2 *srV2Client, server srServerConfig) 
 			return nil, fmt.Errorf("server %s repeated a tenant page cursor", server.Name)
 		}
 		seen[page.NextCursor] = true
-		path = srV2Base + srV2Tenants + "?" + url.Values{"cursor": {page.NextCursor}}.Encode()
+		path = srV2Tenants + "?" + url.Values{"cursor": {page.NextCursor}}.Encode()
 	}
 }
 
@@ -86,12 +86,12 @@ type srV2TenantKeyResult struct {
 
 func (r srRunner) tenantCreateV2(ctx context.Context, server srServerConfig, name string) (bool, error) {
 	v2, err := r.tenantV2AdminClient(ctx, server)
-	if err != nil || v2 == nil || !v2.supports(http.MethodPost, srV2Tenants) {
+	if err != nil || !v2.supports(http.MethodPost, srV2Tenants) {
 		return false, err
 	}
 	var created srV2TenantKeyResult
-	if err := v2.doWithHeaders(ctx, http.MethodPost, srV2Base+srV2Tenants, map[string]string{"name": name}, &created, srV2IdempotencyHeaders()); err != nil {
-		return true, redactServerRequestError(err, server)
+	if err := v2.doWithHeaders(ctx, http.MethodPost, srV2Tenants, map[string]string{"name": name}, &created, srV2IdempotencyHeaders()); err != nil {
+		return true, err
 	}
 	if created.Key == "" || created.Tenant.ID == "" {
 		return true, fmt.Errorf("server %s did not return the created tenant and its key", server.Name)
@@ -102,7 +102,7 @@ func (r srRunner) tenantCreateV2(ctx context.Context, server srServerConfig, nam
 
 func (r srRunner) tenantKeyCreateV2(ctx context.Context, server srServerConfig, ref string) (bool, error) {
 	v2, err := r.tenantV2AdminClient(ctx, server)
-	if err != nil || v2 == nil || !v2.supports(http.MethodGet, srV2Tenants) || !v2.supports(http.MethodPost, srV2Tenants+"/{tenant}/keys") {
+	if err != nil || !v2.supports(http.MethodGet, srV2Tenants) || !v2.supports(http.MethodPost, srV2Tenants+"/{tenant}/keys") {
 		return false, err
 	}
 	views, err := fetchV2Tenants(ctx, v2, server)
@@ -113,11 +113,11 @@ func (r srRunner) tenantKeyCreateV2(ctx context.Context, server srServerConfig, 
 	if err != nil {
 		return true, err
 	}
-	path := srV2Base + srV2Tenants + "/" + url.PathEscape(found.ID) + "/keys"
+	path := srV2Tenants + "/" + url.PathEscape(found.ID) + "/keys"
 	body := map[string][]tenant.Capability{"capabilities": {tenant.CapabilityUse, tenant.CapabilityManageAccounts}}
 	var created srV2TenantKeyResult
 	if err := v2.doWithHeaders(ctx, http.MethodPost, path, body, &created, srV2IdempotencyHeaders()); err != nil {
-		return true, redactServerRequestError(err, server)
+		return true, err
 	}
 	if created.Key == "" || created.Tenant.ID != found.ID {
 		return true, fmt.Errorf("server %s did not return a key for tenant %s", server.Name, found.ID)
@@ -140,7 +140,7 @@ func (r srRunner) tenantKeyRevokeV2(ctx context.Context, server srServerConfig, 
 	if err != nil {
 		return err
 	}
-	if v2 == nil || !v2.supports(http.MethodGet, srV2Tenants) || !v2.supports(http.MethodDelete, srV2Tenants+"/{tenant}/keys/{key}") {
+	if !v2.supports(http.MethodGet, srV2Tenants) || !v2.supports(http.MethodDelete, srV2Tenants+"/{tenant}/keys/{key}") {
 		return fmt.Errorf("server %s does not advertise revocation by key ID", server.Name)
 	}
 	views, err := fetchV2Tenants(ctx, v2, server)
@@ -158,9 +158,9 @@ func (r srRunner) tenantKeyRevokeV2(ctx context.Context, server srServerConfig, 
 		if key.Revision == "" {
 			return fmt.Errorf("server %s returned no tenant key revision", server.Name)
 		}
-		path := srV2Base + srV2Tenants + "/" + url.PathEscape(found.ID) + "/keys/" + url.PathEscape(keyID)
+		path := srV2Tenants + "/" + url.PathEscape(found.ID) + "/keys/" + url.PathEscape(keyID)
 		if err := v2.doWithHeaders(ctx, http.MethodDelete, path, nil, nil, http.Header{"If-Match": {key.Revision}}); err != nil {
-			return redactServerRequestError(err, server)
+			return err
 		}
 		fmt.Fprintf(r.out, "Revoked key %s on tenant %s (%s)\n", keyID, found.Name, server.Name)
 		return nil

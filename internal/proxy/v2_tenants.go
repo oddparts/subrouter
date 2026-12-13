@@ -1,10 +1,13 @@
 package proxy
 
 import (
+	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -212,4 +215,43 @@ func v2Decode(r *http.Request, dst any, maxBytes int64) error {
 		return errors.New("expected one JSON value")
 	}
 	return err
+}
+
+func (m *MultiTenant) v2RegistryHandler() *http.ServeMux {
+	mux := http.NewServeMux()
+	var mutations *v2MutationStore
+	var ids *v2Identities
+	if m.Registry != nil {
+		dir := filepath.Dir(m.Registry.Path())
+		mutations = newV2MutationStore(dir)
+		ids = newV2Identities(dir)
+	}
+	for pattern, op := range v2Patterns {
+		if !op.global() {
+			continue
+		}
+		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != op.method {
+				v2Unknown(w, r)
+				return
+			}
+			w.Header().Set("X-Subrouter-Request-ID", rand.Text())
+			if op.permission == "operator" && (!m.Base.v2Admin(r) || tenantKeyFromHeaders(r) != "") {
+				piError(w, "", 403, "permission_error", "Server administrator required")
+				return
+			}
+			if mutations == nil {
+				piError(w, "", 503, "tenant_registry_unavailable", "Tenant registry unavailable")
+				return
+			}
+			if op.idempotent() {
+				r = m.Base.v2MutationCaller(r)
+				if !mutations.admit(w, r) {
+					return
+				}
+			}
+			m.v2Tenants(w, r.WithContext(context.WithValue(r.Context(), v2CursorStore{}, ids)))
+		})
+	}
+	return mux
 }

@@ -3,9 +3,7 @@ package proxy
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
-	_ "embed"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -17,26 +15,6 @@ import (
 	"oddparts.dev/subrouter/internal/accounts"
 	"oddparts.dev/subrouter/session"
 )
-
-const v2Base = "/api/v2"
-
-//go:embed v2.openapi.json
-var v2Spec []byte
-
-var v2APIs = map[string]string{
-	"/c/anthropic/v1/messages/count_tokens":  claudeCodeAPIMessages,
-	"/c/openai/responses/compact":            claudeCodeAPIResponses,
-	"/p/{provider}/v1/messages":              claudeCodeAPIMessages,
-	"/p/{provider}/v1/messages/count_tokens": claudeCodeAPIMessages,
-	"/p/{provider}/responses":                claudeCodeAPIResponses,
-	"/p/{provider}/responses/compact":        claudeCodeAPIResponses,
-	"/p/{provider}/chat/completions":         claudeCodeAPIChat,
-	"/c/anthropic/v1/messages":               claudeCodeAPIMessages,
-	"/c/openai/responses":                    claudeCodeAPIResponses,
-	"/c/openai/chat/completions":             claudeCodeAPIChat,
-}
-
-func v2Path(path string) bool { return path == v2Base || strings.HasPrefix(path, v2Base+"/") }
 
 func v2Selector(r *http.Request) bool {
 	if _, present, _ := session.ExtractAccountIDWithPresence(r); present {
@@ -51,76 +29,9 @@ func v2Selector(r *http.Request) bool {
 	return q.Has("model") || q.Has("provider") || q.Has("account") || q.Has("account_id")
 }
 
-func (s Server) serveV2(w http.ResponseWriter, r *http.Request) {
-	op := v2Match(r)
-	path := op.path
-	api := v2APIs[path]
-	w.Header().Set("Cache-Control", "private, no-store")
-	w.Header().Set("X-Subrouter-Request-ID", rand.Text())
-	if path == "" {
-		piError(w, api, 404, "not_found_error", "Unknown endpoint")
-		return
-	}
-	if !s.v2Allowed(r, op) {
-		status := 401
-		if s.localProxyAuthorized(r) {
-			status = 403
-		}
-		piError(w, api, status, "permission_error", "Not authorized for this operation")
-		return
-	}
-	if op.global() {
-		piError(w, api, 404, "not_found_error", "Tenant registry not configured")
-		return
-	}
-	if strings.HasPrefix(path, "/c/claude-code/") || strings.Contains(path, "/native/") {
-		s.v2Compat(w, r)
-		return
-	}
-	if _, presented := presentedSessionLeaseToken(r); presented || s.RequireSessionLease {
-		s.v2Lease(w, r)
-		return
-	}
-	if op.discovery() {
-		s.v2Index(w, r, path)
-		return
-	}
-	if op.idempotent() {
-		r = s.v2MutationCaller(r)
-		if !s.v2Mutations.admit(w, r) {
-			return
-		}
-	}
-	r = r.WithContext(context.WithValue(r.Context(), v2CursorStore{}, s.v2IDs))
-	switch {
-	case strings.HasPrefix(path, "/diagnostics/"):
-		s.v2Diagnostics(w, r)
-		return
-	case strings.HasPrefix(path, "/requests/"):
-		s.v2Receipt(w, r)
-		return
-	case path == "/events":
-		s.v2EventsHandler(w, r)
-		return
-	case strings.HasPrefix(path, "/accounts"):
-		s.v2Accounts(w, r)
-		return
-	case strings.HasPrefix(path, "/providers"):
-		s.v2Providers(w, r)
-		return
-	case strings.HasPrefix(path, "/usage/") || strings.HasPrefix(path, "/sessions") || strings.HasPrefix(path, "/admin/sessions/"):
-		s.v2Reports(w, r)
-		return
-	case path == "/admin/imports" || strings.HasSuffix(path, "/qwen-console") || strings.HasSuffix(path, "/claude-web-balance"):
-		s.v2Imports(w, r)
-		return
-	case path == "/admin/reset-credits" || path == "/admin/quota-resets" || strings.HasSuffix(path, "/credit"):
-		s.v2Billing(w, r)
-		return
-	case strings.HasPrefix(path, "/admin/accounts/"):
-		s.v2Policy(w, r)
-		return
-	}
+func (s Server) v2Native(w http.ResponseWriter, r *http.Request) {
+	op := v2Patterns[r.Pattern]
+	path, api := op.path, op.api
 	if s.CredentialBroker != nil {
 		piError(w, api, 403, "permission_error", "This endpoint requires pool access")
 		return
@@ -155,13 +66,7 @@ func (s Server) serveV2(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method == "GET" {
-		if path != "/usage" {
-			path = "/models"
-			if id := r.PathValue("id"); id != "" {
-				path += "/" + id
-			}
-		}
-		s.v2Discovery(w, r, path)
+		s.v2Discovery(w, r, path == "/usage")
 		return
 	}
 	if api == "" {
@@ -269,7 +174,7 @@ func (s Server) piAttempt(r *http.Request, t piModel, payload map[string]json.Ra
 			attempt = r.WithContext(context.WithValue(r.Context(), v2AlternateBodies{}, alternatives))
 		}
 		body, _ := json.Marshal(payload)
-		return s.claudeCodeInner(attempt, "POST", path, h.Clone(), body)
+		return s.providerRequest(attempt, t.route, http.MethodPost, path, h.Clone(), body)
 	}
 	resp := send()
 	if resp.status != 400 || subrouterNoRetryRequest(r) || !recoveryBudgetAvailable(r.Context()) {
@@ -312,16 +217,17 @@ func piStripThinking(payload map[string]json.RawMessage) bool {
 	return changed
 }
 
-func (s Server) v2Discovery(w http.ResponseWriter, r *http.Request, path string) {
+func (s Server) v2Discovery(w http.ResponseWriter, r *http.Request, usageOnly bool) {
 	var models []piModel
 	var partial bool
-	switch path {
-	case "/usage":
+	requestedID := r.PathValue("id")
+	switch {
+	case usageOnly:
 		models, partial = s.piCachedCatalog(r)
-	case "/models":
+	case requestedID == "":
 		models, partial = s.piCatalog(r)
 	default:
-		models, partial = s.piCatalogForModel(r, strings.TrimPrefix(path, "/models/"))
+		models, partial = s.piCatalogForModel(r, requestedID)
 	}
 	items, _, err := s.accountPolicySnapshotContext(r.Context())
 	if err != nil {
@@ -334,7 +240,7 @@ func (s Server) v2Discovery(w http.ResponseWriter, r *http.Request, path string)
 		piError(w, "", 503, "api_error", "Cannot read usage")
 		return
 	}
-	if path == "/usage" {
+	if usageOnly {
 		azure, err := s.v2AzureAccounts()
 		if err != nil {
 			piError(w, "", 503, "accounts_unavailable", "Cannot read Azure accounts")
@@ -344,20 +250,20 @@ func (s Server) v2Discovery(w http.ResponseWriter, r *http.Request, path string)
 		v2Snapshot(w, r, map[string]any{"partial": partial || piUsagePartial(usage), "accounts": usage}, now)
 		return
 	}
-	id := s.v2Names.resolve(strings.TrimPrefix(path, "/models/"))
+	id := s.v2Names.resolve(requestedID)
 	rows := make([]piModel, 0, len(models))
 	for _, m := range models {
-		if path != "/models" && id != m.ID {
+		if requestedID != "" && id != m.ID {
 			continue
 		}
 		m.Quota = m.quota(usage)
-		if path != "/models" {
+		if requestedID != "" {
 			v2Snapshot(w, r, m, time.Time{})
 			return
 		}
 		rows = append(rows, m)
 	}
-	if path != "/models" {
+	if requestedID != "" {
 		if partial {
 			piError(w, "", 503, "catalog_unavailable", "Model discovery incomplete")
 			return

@@ -111,10 +111,6 @@ func (r srRunner) launchServerName() string {
 }
 
 func (r srRunner) fetchServerSessionAssignments(ctx context.Context, server srServerConfig, agent, sessionID string) ([]serverSessionAssignment, error) {
-	baseURL, err := serverControlBaseURL(server)
-	if err != nil {
-		return nil, err
-	}
 	query := url.Values{}
 	if agent != "" {
 		query.Set("agent_type", agent)
@@ -122,22 +118,13 @@ func (r srRunner) fetchServerSessionAssignments(ctx context.Context, server srSe
 	if sessionID != "" {
 		query.Set("session_id", sessionID)
 	}
-	endpoint := baseURL + "/_subrouter/sessions"
+	path := "/sessions"
 	if len(query) > 0 {
-		endpoint += "?" + query.Encode()
+		path += "?" + query.Encode()
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return nil, redactServerRequestError(err, server)
-	}
-	addServerAdminAuth(req, server)
-	client, err := r.securedRequestClientForServer(server, baseURL, sessionLookupTimeout)
+	res, err := r.requestLegacyServerControl(ctx, server, http.MethodGet, path, sessionLookupTimeout)
 	if err != nil {
 		return nil, err
-	}
-	res, err := client.Do(req)
-	if err != nil {
-		return nil, redactServerRequestError(err, server)
 	}
 	defer res.Body.Close()
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
@@ -158,7 +145,7 @@ func (c *srV2Client) fetchSessionAssignment(ctx context.Context, agent, sessionI
 		LastUsedAt time.Time `json:"last_used_at"`
 		Active     bool      `json:"active"`
 	}
-	path := srV2Base + "/sessions/" + url.PathEscape(agent) + "/" + url.PathEscape(sessionID)
+	path := srV2Sessions + "/" + url.PathEscape(agent) + "/" + url.PathEscape(sessionID)
 	if err := c.do(ctx, http.MethodGet, path, nil, &assignment); err != nil {
 		var responseError *srV2HTTPError
 		if errors.As(err, &responseError) && responseError.StatusCode == http.StatusNotFound && responseError.Type == "session_not_found" {
@@ -173,13 +160,12 @@ func (c *srV2Client) fetchSessionAssignment(ctx context.Context, agent, sessionI
 }
 
 func (r srRunner) lookupSessionAssignment(ctx context.Context, server srServerConfig, pinned bool, agent, sessionID string) ([]serverSessionAssignment, *srV2Client, error) {
-	if !pinned && !serverHasLegacyAdminStatus(server) && sessionID != "" {
-		client, err := r.serverV2Client(ctx, server, sessionLookupTimeout)
+	if !pinned && sessionID != "" {
+		client, err := r.serverV2StatusClient(ctx, server, sessionLookupTimeout)
 		if err != nil {
 			return nil, nil, err
 		}
-		if selectV2StatusView(client, server) && client.supports(http.MethodGet, "/sessions/{agent}/{session_id}") &&
-			client.supports(http.MethodGet, "/usage") {
+		if client.supports(http.MethodGet, srV2Sessions+"/{agent}/{session_id}") && client.supports(http.MethodGet, srV2Usage) {
 			assignments, err := client.fetchSessionAssignment(ctx, agent, sessionID)
 			return assignments, client, err
 		}

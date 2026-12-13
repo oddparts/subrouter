@@ -25,7 +25,7 @@ func TestSRV2DiscoveryRequiresHealthAdvertisement(t *testing.T) {
 	runner := srRunner{client: server.Client()}
 	client, err := runner.serverV2Client(t.Context(), srServerConfig{URL: server.URL}, time.Second)
 	if err != nil || client != nil {
-		t.Fatalf("legacy discovery = %v, %v", client, err)
+		t.Fatalf("legacy discovery returned client=%t, err=%v", client != nil, err)
 	}
 	if want := []string{"/_subrouter/health"}; !reflect.DeepEqual(paths, want) {
 		t.Fatalf("requests = %v, want %v", paths, want)
@@ -64,13 +64,13 @@ func TestSRV2DiscoveryCachesByScopeAndPreservesDenial(t *testing.T) {
 	for range 2 {
 		client, err := runner.serverV2Client(ctx, config, time.Second)
 		if err != nil || !client.supports(http.MethodGet, "/usage") || client.supports(http.MethodPost, "/usage") {
-			t.Fatalf("incorrect capabilities: %v, %v", client, err)
+			t.Fatalf("incorrect capabilities, err=%v", err)
 		}
 	}
 	config.AdminToken = "other-scope"
 	client, err := runner.serverV2Client(ctx, config, time.Second)
 	if client != nil || err == nil || !strings.Contains(err.Error(), "403") {
-		t.Fatalf("advertised discovery denial = %v, %v", client, err)
+		t.Fatalf("denied discovery returned client=%t, err=%v", client != nil, err)
 	}
 	want := []string{"/_subrouter/health", "/api/v2/capabilities", "/_subrouter/health", "/api/v2/capabilities"}
 	if !reflect.DeepEqual(paths, want) {

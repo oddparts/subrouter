@@ -15,6 +15,8 @@ import (
 	"oddparts.dev/subrouter/internal/proxy"
 )
 
+const srV2TokenUsage = srV2Usage + "/tokens"
+
 // tokenUsageStatusSummary is one provider's token usage over the status
 // window, summed from /_subrouter/token-usage rows.
 type tokenUsageStatusSummary struct {
@@ -139,7 +141,7 @@ func (r srRunner) printTokenUsageStatus(ctx context.Context, server srServerConf
 		return
 	}
 	var rows []proxy.TokenUsageRow
-	if version.supports(http.MethodGet, "/usage/tokens") {
+	if version.supports(http.MethodGet, srV2TokenUsage) {
 		rows, err = version.fetchTokenUsage(ctx, time.Now())
 	} else {
 		rows, err = r.fetchLegacyTokenUsage(ctx, server)
@@ -158,22 +160,9 @@ func (r srRunner) printTokenUsageStatus(ctx context.Context, server srServerConf
 }
 
 func (r srRunner) fetchLegacyTokenUsage(ctx context.Context, server srServerConfig) ([]proxy.TokenUsageRow, error) {
-	baseURL, err := serverControlBaseURL(server)
+	res, err := r.requestLegacyServerControl(ctx, server, http.MethodGet, "/token-usage?since=24h", 10*time.Second)
 	if err != nil {
 		return nil, err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/_subrouter/token-usage?since=24h", nil)
-	if err != nil {
-		return nil, redactServerRequestError(err, server)
-	}
-	addServerAdminAuth(req, server)
-	secured, err := r.securedRequestClientForServer(server, baseURL, 10*time.Second)
-	if err != nil {
-		return nil, err
-	}
-	res, err := secured.Do(req)
-	if err != nil {
-		return nil, redactServerRequestError(err, server)
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
@@ -208,7 +197,7 @@ func (c *srV2Client) fetchTokenUsage(ctx context.Context, now time.Time) ([]prox
 			} `json:"data"`
 			NextCursor string `json:"next_cursor"`
 		}
-		if err := c.do(ctx, http.MethodGet, srV2Base+"/usage/tokens?"+query.Encode(), nil, &page); err != nil {
+		if err := c.do(ctx, http.MethodGet, srV2TokenUsage+"?"+query.Encode(), nil, &page); err != nil {
 			return nil, err
 		}
 		for _, wire := range page.Data {

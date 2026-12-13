@@ -42,12 +42,12 @@ func (r srRunner) keyCreditV2(ctx context.Context, server srServerConfig, method
 	if err != nil {
 		return err
 	}
-	if v2 == nil || !v2.supports(method, "/admin/accounts/{id}/credit") {
+	if !v2.supports(method, srV2AdminAccounts+"{id}/credit") {
 		return fmt.Errorf("server %s does not advertise credit grants for opaque account IDs", server.Name)
 	}
 	var status proxy.ClaudeCreditStatus
-	if err := v2.do(ctx, method, srV2Base+"/admin/accounts/"+id+"/credit", body, &status); err != nil {
-		return redactServerRequestError(err, server)
+	if err := v2.do(ctx, method, srV2AdminAccounts+id+"/credit", body, &status); err != nil {
+		return err
 	}
 	printKeyCredit(r.out, srV2AccountSelectorPrefix+id, status)
 	return nil

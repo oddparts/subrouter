@@ -83,8 +83,9 @@ func TestV2PiCatalogPublishesNativeOperationAndModelFacts(t *testing.T) {
 	}
 
 	qwen := piMetadata(tests[0].row, tests[0].route, "qwen4-max-preview")
-	if len(qwen.Aliases) != 1 || qwen.Aliases[0] != "qwen4.0-max-preview" {
-		t.Fatalf("Qwen aliases = %#v", qwen.Aliases)
+	named, err := newV2ModelNames("").assign([]v2ModelNameInput{{publisher: "qwen", wireID: qwen.ID}})
+	if err != nil || !slices.Contains(named[0].aliases, "qwen4.0-max-preview") {
+		t.Fatalf("Qwen aliases = %#v err=%v", named, err)
 	}
 	if qwen.Family != "qwen-max-preview" || !slices.Equal(qwen.Version, []int{4, 0}) {
 		t.Fatalf("Qwen family/version = %q %#v", qwen.Family, qwen.Version)
@@ -211,6 +212,35 @@ func TestV2ProviderRoutesEnforceFormatAndNativeWirePaths(t *testing.T) {
 	}
 	if _, ok := v2ProviderRoute(v2ProviderScope{ID: "qwen-coding", Kind: "backend", Family: "qwen", Protocols: []string{claudeCodeAPIChat}}, qwen, claudeCodeAPIChat); ok {
 		t.Fatal("Coding Plan backend accepted Token Plan route")
+	}
+	family := v2ProviderScope{ID: "qwen", Kind: "family", Family: "qwen", Protocols: []string{claudeCodeAPIChat, claudeCodeAPIMessages}}
+	if _, ok := v2ProviderRoute(family, claudeCodeRoute{Name: "qwen-oauth", API: claudeCodeAPIChat, AccountProvider: accounts.ProviderQwenOAuth, AuthMode: accounts.AuthModeOAuth}, claudeCodeAPIMessages); ok {
+		t.Fatal("Qwen OAuth route inherited Token Plan Messages support")
+	}
+}
+
+func TestV2ProviderNativePathsComeFromAdapterRegistry(t *testing.T) {
+	for _, tc := range []struct {
+		provider accounts.Provider
+		api      string
+		want     string
+	}{
+		{accounts.ProviderKimi, claudeCodeAPIMessages, "/kimi/v1/messages"},
+		{accounts.ProviderQwenToken, claudeCodeAPIMessages, "/qwen-anthropic/v1/messages"},
+	} {
+		got, ok := v2ProviderNativePath(tc.provider, tc.api)
+		if !ok || got != tc.want {
+			t.Errorf("native path %s/%s = %q %v", tc.provider, tc.api, got, ok)
+		}
+	}
+}
+
+func TestPiAutomaticQwenRouteUsesUnifiedFamilyAndUnrestrictedFundingMode(t *testing.T) {
+	for _, provider := range []accounts.Provider{accounts.ProviderQwenOAuth, accounts.ProviderQwenToken, accounts.ProviderQwen} {
+		route := piAutomaticRoute(claudeCodeRoute{Name: string(provider), API: claudeCodeAPIChat, MessagesPath: "/provider/path", AccountProvider: provider, AuthMode: accounts.AuthModeAPIKey})
+		if route.Name != "qwen" || route.AccountProvider != accounts.ProviderQwen || route.AuthMode != "" || route.API != claudeCodeAPIChat || route.MessagesPath != "/qwen/v1/chat/completions" {
+			t.Errorf("automatic route for %s = %#v", provider, route)
+		}
 	}
 }
 

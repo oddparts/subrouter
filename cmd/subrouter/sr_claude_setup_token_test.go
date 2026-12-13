@@ -186,9 +186,7 @@ func TestClaudeAddTokenFlagNeedsNoClaudeCLI(t *testing.T) {
 	if err := os.MkdirAll(emptyBin, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	// No claude anywhere on PATH; the system dirs stay so the store can still
-	// reach macOS `security` for its keychain bookkeeping.
-	t.Setenv("PATH", emptyBin+string(os.PathListSeparator)+"/usr/bin"+string(os.PathListSeparator)+"/bin")
+	t.Setenv("PATH", emptyBin)
 	var out bytes.Buffer
 	runner := claudeRunner{
 		store:       store,

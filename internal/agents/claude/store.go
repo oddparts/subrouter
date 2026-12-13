@@ -16,7 +16,6 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
-	"os/user"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -749,8 +748,7 @@ func (s Store) stageProfileInstancePathsValidated(
 	ctx context.Context,
 	paths []string,
 ) ([]stagedProfileInstance, error) {
-	// Include already-owned stages so exact-removal replay fingerprints the
-	// journaled credential rather than a stale path-keyed Keychain item.
+	// Include already-owned stages when fingerprinting a journaled credential.
 	credentialSetVersion, err := s.profileCredentialVersionLocked(ctx, paths, true)
 	if err != nil {
 		return nil, err
@@ -1605,54 +1603,6 @@ func syncProfileRemovalParentsForOS(
 	return syncErr
 }
 
-type profileCredentialBackup struct {
-	path       string
-	credential CredentialInfo
-}
-
-func (s Store) profileCredentialBackups(
-	ctx context.Context,
-	instancePaths []string,
-) ([]profileCredentialBackup, error) {
-	if runtime.GOOS != "darwin" {
-		return nil, nil
-	}
-	backups := make([]profileCredentialBackup, 0, len(instancePaths))
-	for _, path := range instancePaths {
-		credential, err := s.readCredential(ctx, path)
-		if err != nil {
-			return nil, err
-		}
-		if credential != nil {
-			backups = append(backups, profileCredentialBackup{
-				path:       path,
-				credential: *credential,
-			})
-		}
-	}
-	return backups, nil
-}
-
-// deleteProfileKeychainCredentialsContext clears the Keychain item for every
-// spelling of each instance path. A Keychain service is derived from the exact
-// directory string Claude Code ran with, so an aliased legacy spelling keeps
-// its own item even though the filesystem paths collapse to one directory.
-func (s Store) deleteProfileKeychainCredentialsContext(ctx context.Context, instancePaths []string) error {
-	visited := make(map[string]struct{}, 2*len(instancePaths))
-	for _, instancePath := range instancePaths {
-		for _, spelling := range s.instancePathSpellings(instancePath) {
-			if _, seen := visited[spelling]; seen {
-				continue
-			}
-			visited[spelling] = struct{}{}
-			if err := deleteKeychainCredentialContext(ctx, spelling); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
 // instancePathSpellings returns the given instance path plus its legacy alias,
 // if the store exposes one.
 func (s Store) instancePathSpellings(instancePath string) []string {
@@ -1664,34 +1614,6 @@ func (s Store) instancePathSpellings(instancePath string) []string {
 		}
 	}
 	return spellings
-}
-
-func cloneProfilesFile(data profilesFile) profilesFile {
-	cloned := profilesFile{
-		Active:   data.Active,
-		Profiles: make(map[string]Profile, len(data.Profiles)),
-	}
-	for name, profile := range data.Profiles {
-		cloned.Profiles[name] = profile
-	}
-	return cloned
-}
-
-func (s Store) rollbackProfileRemoval(
-	ctx context.Context,
-	original profilesFile,
-	staged []stagedProfileInstance,
-	backups []profileCredentialBackup,
-) error {
-	if err := rollbackStagedProfileInstancesWithSync(staged, s.syncProfileRemovalParents); err != nil {
-		return err
-	}
-	for _, backup := range backups {
-		if err := s.writeCredential(ctx, backup.path, backup.credential); err != nil {
-			return err
-		}
-	}
-	return s.writeProfiles(original)
 }
 
 func (s Store) ListProfiles() []Profile {
@@ -1735,9 +1657,7 @@ func (s Store) ListAccounts(ctx context.Context) ([]accounts.Account, error) {
 		configDir := s.ClaudeConfigDir(profile.Name)
 		credential, err := s.ReadCredential(ctx, configDir)
 		if err != nil {
-			// One profile with a corrupt credential (e.g. a malformed
-			// keychain blob) must not drop every other Claude account.
-			// Skip it and keep loading the rest.
+			// A broken credential must not hide other Claude accounts.
 			slog.Warn("Claude profile credential unreadable, skipping", "profile", profile.Name, "error", err)
 			continue
 		}
@@ -1949,17 +1869,10 @@ func (s Store) ImportProfileCredential(name string, credential CredentialInfo) (
 			err = closeErr
 		}
 	}()
-	body, err := credentialPayload(credential)
-	if err != nil {
-		return err
-	}
-	if err := writePrivateFileAtomic(filepath.Join(instancePath, ".credentials.json"), body); err != nil {
+	if err := writeCredentialFile(instancePath, credential); err != nil {
 		return err
 	}
 	for _, path := range instancePaths {
-		if err := deleteKeychainCredential(path); err != nil {
-			return err
-		}
 		if profileInstancePathKey(path) == profileInstancePathKey(instancePath) {
 			continue
 		}
@@ -2007,7 +1920,6 @@ func (s Store) RemoveProfileContext(ctx context.Context, name string) (removed b
 	if err != nil {
 		return false, err
 	}
-	original := cloneProfilesFile(data)
 	credentialLocks, err := lockProfileCredentialPaths(ctx, instancePaths)
 	if err != nil {
 		return false, err
@@ -2017,10 +1929,6 @@ func (s Store) RemoveProfileContext(ctx context.Context, name string) (removed b
 			err = closeErr
 		}
 	}()
-	credentialBackups, err := s.profileCredentialBackups(ctx, instancePaths)
-	if err != nil {
-		return false, err
-	}
 	staged, err := s.stageProfileInstancePathsValidated(ctx, instancePaths)
 	if err != nil {
 		return false, err
@@ -2043,10 +1951,7 @@ func (s Store) RemoveProfileContext(ctx context.Context, name string) (removed b
 		if profileRegistryWriteCommitted(writeErr) {
 			// The registry deletion is already visible. Roll forward so a
 			// returned removed=true never leaves an invisible staged secret.
-			cleanupErr := errors.Join(
-				s.deleteProfileKeychainCredentialsContext(ctx, instancePaths),
-				deleteStagedProfileInstancesWithSync(staged, s.syncProfileRemovalParents),
-			)
+			cleanupErr := deleteStagedProfileInstancesWithSync(staged, s.syncProfileRemovalParents)
 			if cleanupErr != nil {
 				return true, errors.Join(writeErr, cleanupErr)
 			}
@@ -2054,24 +1959,6 @@ func (s Store) RemoveProfileContext(ctx context.Context, name string) (removed b
 			return true, nil
 		}
 		return false, errors.Join(writeErr, rollbackStagedProfileInstancesWithSync(staged, s.syncProfileRemovalParents))
-	}
-	if err := s.deleteProfileKeychainCredentialsContext(ctx, instancePaths); err != nil {
-		// The caller's deadline may be the reason cleanup failed. Rollback must
-		// have its own bounded lifetime so it can restore the credential and
-		// registry atomically instead of reusing an already-canceled context.
-		rollbackCtx, rollbackCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		rollbackErr := s.rollbackProfileRemoval(rollbackCtx, original, staged, credentialBackups)
-		rollbackCancel()
-		if rollbackErr == nil || profileRegistryWriteCommitted(rollbackErr) {
-			return false, errors.Join(err, rollbackErr)
-		}
-		slog.Error(
-			"Claude profile removal cleanup failed and rollback was incomplete; profile remains removed",
-			"profile", name,
-			"cleanup_error", err,
-			"rollback_error", rollbackErr,
-		)
-		return true, errors.Join(err, fmt.Errorf("rollback Claude profile removal: %w", rollbackErr))
 	}
 	if err := deleteStagedProfileInstancesWithSync(staged, s.syncProfileRemovalParents); err != nil {
 		slog.Warn(
@@ -2084,17 +1971,8 @@ func (s Store) RemoveProfileContext(ctx context.Context, name string) (removed b
 	return true, nil
 }
 
-// RemoveUnpublishedProfileContext removes a profile whose credential was
-// authenticated after the last successfully published account generation.
-// Unlike ordinary profile removal, cleanup failure must never restore this
-// profile: a later unrelated generation could then publish a credential that
-// no worker was told existed. The registry and canonical instance paths are
-// removed first while their cross-process locks are held. Keychain and staged
-// directory cleanup are best effort after that commit and any failure is
-// returned with removed=true.
-//
-// Callers must hold the account-disk transaction across this removal and the
-// subsequent publication of the credential-less generation.
+// RemoveUnpublishedProfileContext removes a grant omitted from the last published generation.
+// Callers hold the account-disk transaction through removal and publication.
 func (s Store) RemoveUnpublishedProfileContext(ctx context.Context, name string) (removed bool, err error) {
 	lock, err := lockProfileRegistryContext(ctx, s.ProfilesPath())
 	if err != nil {
@@ -2146,25 +2024,13 @@ func (s Store) RemoveUnpublishedProfileContext(ctx context.Context, name string)
 	}
 	if writeErr := s.writeProfiles(data); writeErr != nil {
 		if profileRegistryWriteCommitted(writeErr) {
-			cleanupErr := errors.Join(
-				s.deleteProfileKeychainCredentialsContext(ctx, instancePaths),
-				deleteStagedProfileInstancesWithSync(staged, s.syncProfileRemovalParents),
-			)
+			cleanupErr := deleteStagedProfileInstancesWithSync(staged, s.syncProfileRemovalParents)
 			return true, errors.Join(writeErr, cleanupErr)
 		}
 		return false, errors.Join(writeErr, rollbackStagedProfileInstancesWithSync(staged, s.syncProfileRemovalParents))
 	}
 
-	// The removal is committed at this point. In particular, do not restore the
-	// registry or staged credential when Keychain cleanup fails.
-	cleanupErr := errors.Join(
-		s.deleteProfileKeychainCredentialsContext(ctx, instancePaths),
-		deleteStagedProfileInstancesWithSync(staged, s.syncProfileRemovalParents),
-	)
-	if cleanupErr != nil {
-		return true, cleanupErr
-	}
-	return true, nil
+	return true, deleteStagedProfileInstancesWithSync(staged, s.syncProfileRemovalParents)
 }
 
 // PrepareUnpublishedProfileRemovalContext validates one profile under the
@@ -2306,10 +2172,8 @@ func (s Store) prepareExactProfileRemovalContext(
 }
 
 // CompleteUnpublishedProfileRemovalContext idempotently completes removal of
-// one exact journaled profile identity. It cleans the path-keyed Keychain
-// credential and every staged .remove-* directory even when registry removal
-// committed before a crash. A registry entry with the same name but a changed
-// instance directory is never removed.
+// one exact journaled profile identity, including staged directories left
+// after a crash. A profile that now uses a different instance is preserved.
 func (s Store) CompleteUnpublishedProfileRemovalContext(
 	ctx context.Context,
 	name string,
@@ -2449,7 +2313,6 @@ func (s Store) CompleteExactProfileRemovalContext(
 		return false, err
 	}
 	cleanupErr := errors.Join(
-		s.deleteProfileKeychainCredentialsContext(ctx, instancePaths),
 		deleteStagedProfileInstancesWithSync(staged, s.syncProfileRemovalParents),
 		deleteOrphanedStagedProfileInstancesWithSync(instancePaths, s.syncProfileRemovalParents),
 	)
@@ -2472,6 +2335,9 @@ func (s Store) profileCredentialVersionLockedRequiringAbsent(
 	includeStaged bool,
 	requireAbsent []stagedProfileInstance,
 ) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	requiredAbsent := make(map[string]struct{}, len(requireAbsent))
 	for _, entry := range requireAbsent {
 		normalized, err := normalizedProfileRemovalPath(entry.originalPath)
@@ -2498,66 +2364,41 @@ func (s Store) profileCredentialVersionLockedRequiringAbsent(
 		} else if !errors.Is(statErr, os.ErrNotExist) {
 			return "", statErr
 		}
+		var roots []string
 		if includeStaged {
-			// Validate every stage candidate even when a live credential wins the
-			// version comparison. Otherwise an unowned lookalike can be discovered
-			// only after the live credential has already been staged for deletion.
-			roots, listErr := stagedProfileInstanceRoots(instancePath)
-			if listErr != nil {
-				return "", listErr
-			}
-			// Once deletion has staged the live directory away, a stale path-keyed
-			// Keychain item must not mask the exact file payload owned by the
-			// journal. Prefer a live file, then its staged replacement, and only
-			// consult Keychain when neither exists.
-			livePayload, liveErr := os.ReadFile(filepath.Join(instancePath, ".credentials.json"))
-			if liveErr == nil {
-				entry.payloadPresent = true
-				entry.payload = livePayload
-				entries = append(entries, entry)
-				continue
-			}
-			if !errors.Is(liveErr, os.ErrNotExist) {
-				return "", liveErr
-			}
-			// A live directory, even one without a credential file, is a replacement
-			// boundary. Never substitute an older staged payload at the same path.
-			if !entry.instancePresent {
-				var actualStages []stagedProfileInstance
-				for _, root := range roots {
-					owned, readErr := readOwnedProfileRemovalStage(root, instancePath)
-					if readErr != nil {
-						return "", readErr
-					}
-					if !owned.prepared {
-						actualStages = append(actualStages, owned)
-					}
-				}
-				if len(actualStages) > 1 {
-					return "", fmt.Errorf("Claude profile credential has multiple stages for %q", instancePath)
-				}
-				if len(actualStages) == 1 {
-					entry.instancePresent = true
-					stagedPayload, readErr := os.ReadFile(filepath.Join(actualStages[0].stagedPath, ".credentials.json"))
-					if readErr == nil {
-						entry.payloadPresent = true
-						entry.payload = stagedPayload
-						entries = append(entries, entry)
-						continue
-					}
-					if !errors.Is(readErr, os.ErrNotExist) {
-						return "", readErr
-					}
-				}
+			// Validate stage ownership even when a live credential exists.
+			roots, err = stagedProfileInstanceRoots(instancePath)
+			if err != nil {
+				return "", err
 			}
 		}
-		payload, found, err := s.readCredentialPayloadLocked(ctx, instancePath)
-		if err != nil {
-			return "", err
+		credentialPath := instancePath
+		// A live directory without a credential also supersedes an older stage.
+		if !entry.instancePresent {
+			var actualStages []stagedProfileInstance
+			for _, root := range roots {
+				owned, err := readOwnedProfileRemovalStage(root, instancePath)
+				if err != nil {
+					return "", err
+				}
+				if !owned.prepared {
+					actualStages = append(actualStages, owned)
+				}
+			}
+			if len(actualStages) > 1 {
+				return "", fmt.Errorf("Claude profile credential has multiple stages for %q", instancePath)
+			}
+			if len(actualStages) == 1 {
+				entry.instancePresent = true
+				credentialPath = actualStages[0].stagedPath
+			}
 		}
-		if found {
+		payload, err := os.ReadFile(filepath.Join(credentialPath, ".credentials.json"))
+		if err == nil {
 			entry.payloadPresent = true
 			entry.payload = payload
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "", err
 		}
 		entries = append(entries, entry)
 	}
@@ -2797,45 +2638,6 @@ func stagedProfileCredentialVersion(
 	return profileCredentialEntriesVersion(entries)
 }
 
-func (s Store) readCredentialPayloadLocked(ctx context.Context, instancePath string) ([]byte, bool, error) {
-	body, err := os.ReadFile(filepath.Join(instancePath, ".credentials.json"))
-	if err == nil {
-		return body, true, nil
-	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return nil, false, err
-	}
-	if runtime.GOOS != "darwin" {
-		return nil, false, nil
-	}
-	u, err := user.Current()
-	if err != nil {
-		return nil, false, fmt.Errorf("resolve current user for Claude Keychain lookup: %w", err)
-	}
-	// Claude Code keys its Keychain service by the exact directory string it
-	// ran with, so a credential written under an aliased legacy spelling is
-	// invisible to the canonical spelling alone.
-	for _, spelling := range s.instancePathSpellings(instancePath) {
-		service := "Claude Code-credentials-" + keychainHash(spelling)
-		keychainCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		cmd := exec.CommandContext(keychainCtx, "security", "find-generic-password", "-s", service, "-a", u.Username, "-w")
-		body, err = cmd.Output()
-		cancel()
-		if err != nil {
-			var exitErr *exec.ExitError
-			if errors.As(err, &exitErr) && exitErr.ExitCode() == 44 {
-				continue
-			}
-			return nil, false, fmt.Errorf("read Claude credential from keychain: %w", err)
-		}
-		if len(bytes.TrimSpace(body)) == 0 {
-			continue
-		}
-		return body, true, nil
-	}
-	return nil, false, nil
-}
-
 func (s Store) CleanupInstance(dir string) error {
 	return s.CleanupInstanceContext(context.Background(), dir)
 }
@@ -2853,9 +2655,6 @@ func (s Store) CleanupInstanceContext(ctx context.Context, dir string) error {
 		return err
 	}
 	defer closeProfileCredentialLocks(credentialLocks)
-	if err := s.deleteProfileKeychainCredentialsContext(ctx, instancePaths); err != nil {
-		return err
-	}
 	for _, instancePath := range instancePaths {
 		if err := os.RemoveAll(instancePath); err != nil {
 			return err
@@ -3847,29 +3646,7 @@ func (s Store) ReadCredential(ctx context.Context, instancePath string) (credent
 			err = closeErr
 		}
 	}()
-	return s.readCredential(ctx, instancePath)
-}
-
-func (s Store) readCredential(ctx context.Context, instancePath string) (*CredentialInfo, error) {
-	if credential, ok := readCredentialFile(instancePath); ok {
-		return credential, nil
-	}
-	if runtime.GOOS != "darwin" {
-		return nil, nil
-	}
-	u, err := user.Current()
-	if err != nil {
-		return nil, nil
-	}
-	service := "Claude Code-credentials-" + keychainHash(instancePath)
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "security", "find-generic-password", "-s", service, "-a", u.Username, "-w")
-	body, err := cmd.Output()
-	if err != nil || len(strings.TrimSpace(string(body))) == 0 {
-		return nil, nil
-	}
-	return parseCredentialPayload(body, "keychain")
+	return readCredentialFile(instancePath)
 }
 
 func (s Store) RefreshCredentialIfExpired(ctx context.Context, client *http.Client, profile Profile) (accounts.Account, bool, error) {
@@ -3882,9 +3659,8 @@ func (s Store) ForceRefreshCredential(ctx context.Context, client *http.Client, 
 	return account, didRefresh, err
 }
 
-// RefreshCredentialDetailsIfExpired returns the credential snapshot used to
-// build the account so status callers do not need a second serialized disk or
-// Keychain read merely to obtain subscription metadata.
+// RefreshCredentialDetailsIfExpired includes the credential snapshot so status
+// callers can get subscription metadata without a second locked read.
 func (s Store) RefreshCredentialDetailsIfExpired(ctx context.Context, client *http.Client, profile Profile) (accounts.Account, *CredentialInfo, bool, error) {
 	return s.refreshProfileCredential(ctx, client, profile, false, nil)
 }
@@ -4053,7 +3829,7 @@ func (s Store) writeRefreshedCredentialIfUnchanged(ctx context.Context, instance
 		}
 	}()
 
-	current, err := s.readCredential(ctx, instancePath)
+	current, err := readCredentialFile(instancePath)
 	if err != nil {
 		return nil, err
 	}
@@ -4073,7 +3849,7 @@ func (s Store) writeRefreshedCredentialIfUnchanged(ctx context.Context, instance
 		merged.RefreshToken = refreshed.RefreshToken
 		merged.ExpiresAt = refreshed.ExpiresAt
 	}
-	if err := s.writeCredential(ctx, instancePath, merged); err != nil {
+	if err := writeCredentialFile(instancePath, merged); err != nil {
 		return nil, err
 	}
 	return &merged, nil
@@ -4097,7 +3873,7 @@ func (s Store) WriteCredential(ctx context.Context, instancePath string, credent
 			err = closeErr
 		}
 	}()
-	return s.writeCredential(ctx, instancePath, credential)
+	return writeCredentialFile(instancePath, credential)
 }
 
 func (s Store) ClearCredential(ctx context.Context, instancePath string) (err error) {
@@ -4106,9 +3882,6 @@ func (s Store) ClearCredential(ctx context.Context, instancePath string) (err er
 		return err
 	}
 	defer func() { err = errors.Join(err, lock.Close()) }()
-	if err := deleteKeychainCredentialContext(ctx, instancePath); err != nil {
-		return err
-	}
 	err = os.Remove(filepath.Join(instancePath, ".credentials.json"))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -4116,35 +3889,15 @@ func (s Store) ClearCredential(ctx context.Context, instancePath string) (err er
 	return err
 }
 
-func (s Store) writeCredential(ctx context.Context, instancePath string, credential CredentialInfo) error {
+func writeCredentialFile(instancePath string, credential CredentialInfo) error {
 	body, err := credentialPayload(credential)
 	if err != nil {
 		return err
 	}
-	filePath := filepath.Join(instancePath, ".credentials.json")
-	if _, err := os.Stat(filePath); err == nil {
-		return writePrivateFileAtomic(filePath, body)
-	}
-	if runtime.GOOS != "darwin" {
-		return fmt.Errorf("Claude credential persistence is only supported for .credentials.json files on %s", runtime.GOOS)
-	}
-	u, err := user.Current()
-	if err != nil {
-		return err
-	}
-	service := "Claude Code-credentials-" + keychainHash(instancePath)
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "security", "add-generic-password", "-U", "-s", service, "-a", u.Username, "-w", string(body))
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("write Claude credential to keychain: %w", err)
-	}
-	return nil
+	return writePrivateFileAtomic(filepath.Join(instancePath, ".credentials.json"), body)
 }
 
-// UpsertCredentialProfile stores one remotely managed Claude credential
-// without invoking Claude Code. Server-side tenant pools use file-backed
-// credentials so systemd services never depend on a login keychain.
+// UpsertCredentialProfile stores a remotely managed Claude grant on disk.
 func (s Store) UpsertCredentialProfile(name string, credential CredentialInfo) (Profile, error) {
 	name = strings.TrimSpace(name)
 	// Tenant uploads have the same storage and concurrency requirements as a
@@ -4162,68 +3915,23 @@ func (s Store) UpsertCredentialProfile(name string, credential CredentialInfo) (
 	return profile, importErr
 }
 
-func deleteKeychainCredential(instancePath string) error {
-	return deleteKeychainCredentialContext(context.Background(), instancePath)
-}
-
-func deleteKeychainCredentialContext(ctx context.Context, instancePath string) error {
-	if runtime.GOOS != "darwin" {
-		return nil
-	}
-	u, err := user.Current()
-	if err != nil {
-		return err
-	}
-	service := "Claude Code-credentials-" + keychainHash(instancePath)
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	output, err := exec.CommandContext(
-		ctx,
-		"security",
-		"delete-generic-password",
-		"-s", service,
-		"-a", u.Username,
-	).CombinedOutput()
-	if err == nil || strings.Contains(strings.ToLower(string(output)), "could not be found") {
-		return nil
-	}
-	return fmt.Errorf("delete Claude credential from keychain: %w", err)
-}
-
-func readCredentialFile(instancePath string) (*CredentialInfo, bool) {
+func readCredentialFile(instancePath string) (*CredentialInfo, error) {
 	body, err := os.ReadFile(filepath.Join(instancePath, ".credentials.json"))
-	if err != nil {
-		return nil, false
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
 	}
-	credential, err := parseCredentialPayload(body, "credentials file")
-	return credential, err == nil && credential != nil
+	if err != nil {
+		return nil, err
+	}
+	return parseCredentialPayload(body)
 }
 
-// parseCredentialPayload decodes a stored credential blob. source names where
-// the blob came from, and appears in the decode error along with a redacted
-// summary of the payload's shape: a decode failure is otherwise indistinguishable
-// between a keychain wrapper, a partial write, and a corrupt file.
-func parseCredentialPayload(body []byte, source string) (*CredentialInfo, error) {
+func parseCredentialPayload(body []byte) (*CredentialInfo, error) {
 	credential, err := decodeCredentialPayload(body)
 	if err == nil {
 		return credential, nil
 	}
-	// Claude Code may store the credential as generic-password data instead of
-	// a string. On macOS, `security ... -w` renders that data as hexadecimal
-	// text. Accept that representation only for keychain reads and only when
-	// the complete decoded value is itself a valid credential payload.
-	if source == "keychain" {
-		trimmed := bytes.TrimSpace(body)
-		if len(trimmed) > 0 && len(trimmed)%2 == 0 {
-			decoded := make([]byte, hex.DecodedLen(len(trimmed)))
-			if _, decodeErr := hex.Decode(decoded, trimmed); decodeErr == nil {
-				if credential, decodeErr := decodeCredentialPayload(decoded); decodeErr == nil {
-					return credential, nil
-				}
-			}
-		}
-	}
-	return nil, fmt.Errorf("%s from %s (%s): %w", unreadableCredentialPhrase, source, describeCredentialPayload(body, err), err)
+	return nil, fmt.Errorf("%s from credentials file (%s): %w", unreadableCredentialPhrase, describeCredentialPayload(body, err), err)
 }
 
 func decodeCredentialPayload(body []byte) (*CredentialInfo, error) {
@@ -4334,11 +4042,6 @@ func profileAccount(profile Profile, configDir string, credential *CredentialInf
 		),
 		Source: configDir,
 	}, true
-}
-
-func keychainHash(instancePath string) string {
-	sum := sha256.Sum256([]byte(instancePath))
-	return hex.EncodeToString(sum[:])[:8]
 }
 
 // UsageThrottleError preserves the provider's requested retry deadline so

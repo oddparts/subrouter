@@ -45,6 +45,41 @@ func TestClaudeOAuthWrongIdentityPreservesWorkingCredential(t *testing.T) {
 	assertWorkingOAuthCredential(t, runner, original)
 }
 
+func TestClaudeOAuthWithoutFileOffersSetupToken(t *testing.T) {
+	runner, root, original := oauthLoginOwnershipRunner(t)
+	if err := os.WriteFile(filepath.Join(root, "bin", "claude"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runner.authStatus = func(context.Context, string, string) (*claude.AuthStatus, error) {
+		return &claude.AuthStatus{LoggedIn: true, Email: "work@example.com"}, nil
+	}
+	err := runner.addOAuth(t.Context(), "work@example.com")
+	if err == nil || !strings.Contains(err.Error(), "sr add claude work@example.com") {
+		t.Fatalf("missing-file login error did not offer setup token: %v", err)
+	}
+	assertWorkingOAuthCredential(t, runner, original)
+}
+
+func TestClaudeListRequiresAStoredGrant(t *testing.T) {
+	runner, root, _ := oauthLoginOwnershipRunner(t)
+	name := "work@example.com"
+	if err := runner.store.ClearCredential(t.Context(), runner.store.ClaudeConfigDir(name)); err != nil {
+		t.Fatal(err)
+	}
+	record := filepath.Join(root, "auth-status-called")
+	cli := "#!/bin/sh\n: > " + shellQuote(record) + "\n"
+	if err := os.WriteFile(filepath.Join(root, "bin", "claude"), []byte(cli), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	infos := runner.fetchInfos(t.Context())
+	if len(infos) != 1 || infos[0].Auth != nil {
+		t.Fatal("profile without a credential file reported Claude Code login state")
+	}
+	if _, err := os.Stat(record); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("list checked Claude Code authentication for an empty profile: %v", err)
+	}
+}
+
 func TestClaudeOAuthStagedUploadFailurePreservesWorkingCredential(t *testing.T) {
 	runner, _, original := oauthLoginOwnershipRunner(t)
 	refused := errors.New("server rejected candidate")

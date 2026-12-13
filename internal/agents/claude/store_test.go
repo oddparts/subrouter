@@ -631,92 +631,26 @@ func TestRemoveProfileRemovesPreferredRealLegacyPath(t *testing.T) {
 	}
 }
 
-func TestRemoveProfileDeletesMacOSKeychainCredential(t *testing.T) {
-	if runtime.GOOS != "darwin" {
-		t.Skip("macOS Keychain is only available on Darwin")
-	}
-	home := t.TempDir()
-	store := Store{Dir: filepath.Join(home, ".subrouter", "codex")}
-	fakeBin := t.TempDir()
-	recordPath := filepath.Join(t.TempDir(), "security-arguments")
-	securityPath := filepath.Join(fakeBin, "security")
-	if err := os.WriteFile(securityPath, []byte("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$SUBROUTER_KEYCHAIN_TEST_RECORD\"\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("SUBROUTER_KEYCHAIN_TEST_RECORD", recordPath)
-
-	instancePath, err := store.CreateProfile("work")
+func TestWriteCredentialCreatesPrivateFile(t *testing.T) {
+	store := Store{Dir: t.TempDir()}
+	instance, err := store.CreateProfile("work")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.ImportProfileCredential("work", CredentialInfo{
-		AccessToken:  "access",
-		RefreshToken: "refresh",
-	}); err != nil {
+	want := CredentialInfo{AccessToken: "access", RefreshToken: "refresh"}
+	if err := store.WriteCredential(t.Context(), instance, want); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Truncate(recordPath, 0); err != nil {
-		t.Fatal(err)
+	got, err := store.ReadCredential(t.Context(), instance)
+	if err != nil || got == nil || !got.Equal(want) {
+		t.Fatalf("credential did not round-trip: %v", err)
 	}
-
-	removed, err := store.RemoveProfile("work")
-	if err != nil {
-		t.Fatal(err)
+	info, err := store.CredentialFileInfo(instance)
+	if err != nil || info == nil {
+		t.Fatalf("credential file was not created: %v", err)
 	}
-	if !removed {
-		t.Fatal("profile was not removed")
-	}
-	record, err := os.ReadFile(recordPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	wantServices := []string{
-		"Claude Code-credentials-" + keychainHash(instancePath),
-		"Claude Code-credentials-" + keychainHash(filepath.Join(home, ".codex-accounts", "claude", "work")),
-	}
-	for _, wantService := range wantServices {
-		if got := string(record); !strings.Contains(got, "delete-generic-password") || !strings.Contains(got, wantService) {
-			t.Fatalf("Keychain removal = %q, want delete for %q", got, wantService)
-		}
-	}
-}
-
-func TestProfileRemovalSnapshotRejectsOperationalKeychainFailure(t *testing.T) {
-	if runtime.GOOS != "darwin" {
-		t.Skip("macOS Keychain is only available on Darwin")
-	}
-	store := Store{Dir: filepath.Join(t.TempDir(), ".subrouter", "codex")}
-	if _, err := store.CreateProfile("work"); err != nil {
-		t.Fatal(err)
-	}
-	fakeBin := t.TempDir()
-	if err := os.WriteFile(filepath.Join(fakeBin, "security"), []byte("#!/bin/sh\necho locked >&2\nexit 1\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	_, found, err := store.SnapshotProfileRemovalContext(t.Context(), "work")
-	if err == nil || found || !strings.Contains(err.Error(), "read Claude credential from keychain") {
-		t.Fatalf("operational Keychain failure = found %v, err %v", found, err)
-	}
-}
-
-func TestProfileRemovalSnapshotAcceptsKeychainNotFound(t *testing.T) {
-	if runtime.GOOS != "darwin" {
-		t.Skip("macOS Keychain is only available on Darwin")
-	}
-	store := Store{Dir: filepath.Join(t.TempDir(), ".subrouter", "codex")}
-	if _, err := store.CreateProfile("work"); err != nil {
-		t.Fatal(err)
-	}
-	fakeBin := t.TempDir()
-	if err := os.WriteFile(filepath.Join(fakeBin, "security"), []byte("#!/bin/sh\nexit 44\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	snapshot, found, err := store.SnapshotProfileRemovalContext(t.Context(), "work")
-	if err != nil || !found || snapshot.CredentialVersion == "" {
-		t.Fatalf("missing Keychain snapshot = found %v snapshot %+v err %v", found, snapshot, err)
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+		t.Fatalf("credential file mode = %o, want 600", info.Mode().Perm())
 	}
 }
 
@@ -1628,71 +1562,6 @@ func TestPartialRollbackInPlaceCredentialRewriteFailsClosedAfterRestart(t *testi
 	}
 }
 
-func TestPartialRollbackKeychainCredentialRewriteFailsClosed(t *testing.T) {
-	if runtime.GOOS != "darwin" {
-		t.Skip("macOS Keychain is only available on Darwin")
-	}
-	home := t.TempDir()
-	store := Store{Dir: filepath.Join(home, ".subrouter", "codex")}
-	canonical := filepath.Join(store.InstancesDir(), "work")
-	legacyRoot, ok := store.legacyInstancePath(store.InstancesDir())
-	if !ok {
-		t.Fatal("test store did not expose legacy instance root")
-	}
-	legacy := filepath.Join(legacyRoot, "work")
-	if err := store.writeProfiles(profilesFile{Profiles: map[string]Profile{"work": {Name: "work", Dir: "work"}}}); err != nil {
-		t.Fatal(err)
-	}
-	for _, path := range []string{canonical, legacy} {
-		if err := os.MkdirAll(path, 0o700); err != nil {
-			t.Fatal(err)
-		}
-	}
-	keychainPayload := filepath.Join(t.TempDir(), "keychain-payload")
-	oldPayload := []byte(`{"claudeAiOauth":{"accessToken":"old","refreshToken":"old-refresh"}}`)
-	if err := os.WriteFile(keychainPayload, oldPayload, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	fakeBin := t.TempDir()
-	if err := os.WriteFile(filepath.Join(fakeBin, "security"), []byte("#!/bin/sh\ncat \"$SUBROUTER_TEST_KEYCHAIN_PAYLOAD\"\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("SUBROUTER_TEST_KEYCHAIN_PAYLOAD", keychainPayload)
-	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	paths := []string{canonical, legacy}
-	version, err := store.profileCredentialVersionLocked(t.Context(), paths, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	staged, err := stageProfileInstancePathsWithVersion(paths, version, syncProfileRemovalParents)
-	if err != nil {
-		t.Fatal(err)
-	}
-	calls := 0
-	err = rollbackStagedProfileInstancesWithOps(staged, syncProfileRemovalParents, func(source, destination string) error {
-		calls++
-		if calls == 1 {
-			return errors.New("injected first reverse rename failure")
-		}
-		return os.Rename(source, destination)
-	})
-	if err == nil {
-		t.Fatal("partial Keychain rollback unexpectedly succeeded")
-	}
-	newPayload := []byte(`{"claudeAiOauth":{"accessToken":"new","refreshToken":"new-refresh"}}`)
-	if err := os.WriteFile(keychainPayload, newPayload, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.ReconcileProfileInstanceStagesContext(t.Context()); err == nil || !strings.Contains(err.Error(), "credential changed") {
-		t.Fatalf("Keychain rewrite restart = %v", err)
-	}
-	for _, entry := range staged {
-		if _, err := os.Lstat(entry.stagingRoot); err != nil {
-			t.Fatalf("Keychain rewrite provenance %q was not preserved: %v", entry.stagingRoot, err)
-		}
-	}
-}
-
 func TestPartialRollbackUnsafeOperationMarkerFailsClosed(t *testing.T) {
 	for _, testCase := range []struct {
 		name string
@@ -2169,10 +2038,7 @@ func TestExactRemovalPreflightsUnmarkedStageBeforeMatchingLiveDeletion(t *testin
 	}
 }
 
-func TestExactProfileRemovalPrefersStagedCredentialOverDivergentKeychain(t *testing.T) {
-	if runtime.GOOS != "darwin" {
-		t.Skip("macOS Keychain is only available on Darwin")
-	}
+func TestExactProfileRemovalReplaysStagedCredential(t *testing.T) {
 	store := Store{Dir: filepath.Join(t.TempDir(), ".subrouter", "codex")}
 	instancePath, err := store.CreateProfile("work")
 	if err != nil {
@@ -2182,26 +2048,6 @@ func TestExactProfileRemovalPrefersStagedCredentialOverDivergentKeychain(t *test
 	if err := os.WriteFile(filepath.Join(instancePath, ".credentials.json"), original, 0o600); err != nil {
 		t.Fatal(err)
 	}
-
-	fakeBin := t.TempDir()
-	securityPath := filepath.Join(fakeBin, "security")
-	script := `#!/bin/sh
-if [ "$1" = "delete-generic-password" ]; then
-  exit 0
-fi
-case "$*" in
-  *"$SUBROUTER_STAGED_KEYCHAIN_SERVICE"*)
-    printf '%s\n' '{"claudeAiOauth":{"accessToken":"divergent","refreshToken":"divergent-refresh"}}'
-    exit 0
-    ;;
-esac
-exit 44
-`
-	if err := os.WriteFile(securityPath, []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("SUBROUTER_STAGED_KEYCHAIN_SERVICE", "Claude Code-credentials-"+keychainHash(instancePath))
 
 	snapshot, found, err := store.SnapshotProfileRemovalContext(t.Context(), "work")
 	if err != nil || !found {
@@ -2488,91 +2334,6 @@ func TestLivePathReappearanceAfterPostStageHashFailsFinalBoundary(t *testing.T) 
 	}
 }
 
-func TestPostStageKeychainMutationFailsBeforeRegistryCommit(t *testing.T) {
-	if runtime.GOOS != "darwin" {
-		t.Skip("macOS Keychain is only available on Darwin")
-	}
-	store := Store{Dir: filepath.Join(t.TempDir(), ".subrouter", "codex")}
-	instancePath, err := store.CreateProfile("work")
-	if err != nil {
-		t.Fatal(err)
-	}
-	keychainPayload := filepath.Join(t.TempDir(), "keychain-payload")
-	oldPayload := []byte(`{"claudeAiOauth":{"accessToken":"old","refreshToken":"old-refresh"}}`)
-	newPayload := []byte(`{"claudeAiOauth":{"accessToken":"new","refreshToken":"new-refresh"}}`)
-	if err := os.WriteFile(keychainPayload, oldPayload, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	fakeBin := t.TempDir()
-	if err := os.WriteFile(filepath.Join(fakeBin, "security"), []byte("#!/bin/sh\ncat \"$SUBROUTER_TEST_KEYCHAIN_PAYLOAD\"\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("SUBROUTER_TEST_KEYCHAIN_PAYLOAD", keychainPayload)
-	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	var hookErr error
-	store.afterProfileInstancesStagedForTest = func([]stagedProfileInstance) {
-		hookErr = os.WriteFile(keychainPayload, newPayload, 0o600)
-	}
-	removed, err := store.RemoveProfileContext(t.Context(), "work")
-	if hookErr != nil {
-		t.Fatal(hookErr)
-	}
-	if removed || !errors.Is(err, ErrProfileRemovalCredentialChanged) {
-		t.Fatalf("post-stage Keychain mutation = removed %v, err %v", removed, err)
-	}
-	if _, found := store.FindProfile("work"); !found {
-		t.Fatal("post-stage Keychain mutation deleted registry profile")
-	}
-	if info, err := os.Stat(instancePath); err != nil || !info.IsDir() {
-		t.Fatalf("post-stage Keychain rollback instance = %v, err %v", info, err)
-	}
-}
-
-func TestPostStageKeychainOnlyLiveDirectoryReappearanceFailsClosed(t *testing.T) {
-	if runtime.GOOS != "darwin" {
-		t.Skip("macOS Keychain is only available on Darwin")
-	}
-	store := Store{Dir: filepath.Join(t.TempDir(), ".subrouter", "codex")}
-	instancePath, err := store.CreateProfile("work")
-	if err != nil {
-		t.Fatal(err)
-	}
-	keychainPayload := filepath.Join(t.TempDir(), "keychain-payload")
-	if err := os.WriteFile(keychainPayload, []byte(`{"claudeAiOauth":{"accessToken":"same","refreshToken":"same-refresh"}}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	fakeBin := t.TempDir()
-	if err := os.WriteFile(filepath.Join(fakeBin, "security"), []byte("#!/bin/sh\ncat \"$SUBROUTER_TEST_KEYCHAIN_PAYLOAD\"\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("SUBROUTER_TEST_KEYCHAIN_PAYLOAD", keychainPayload)
-	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	var hookErr error
-	store.afterProfileInstancesStagedForTest = func(staged []stagedProfileInstance) {
-		if len(staged) != 1 {
-			hookErr = fmt.Errorf("staged entries = %d", len(staged))
-			return
-		}
-		hookErr = os.MkdirAll(staged[0].originalPath, 0o700)
-	}
-	removed, err := store.RemoveProfileContext(t.Context(), "work")
-	if hookErr != nil {
-		t.Fatal(hookErr)
-	}
-	if removed || !errors.Is(err, ErrProfileRemovalCredentialChanged) {
-		t.Fatalf("Keychain-only live-path reappearance = removed %v, err %v", removed, err)
-	}
-	if _, found := store.FindProfile("work"); !found {
-		t.Fatal("Keychain-only live-path reappearance deleted registry profile")
-	}
-	if info, err := os.Stat(instancePath); err != nil || !info.IsDir() {
-		t.Fatalf("Keychain-only replacement instance = %v, err %v", info, err)
-	}
-	if roots, err := stagedProfileInstanceRoots(instancePath); err != nil || len(roots) != 1 {
-		t.Fatalf("Keychain-only original recovery stage = %v, err %v", roots, err)
-	}
-}
-
 func TestExactRemovalDetectsIdenticalPayloadRemovedFromLegacyPath(t *testing.T) {
 	store := Store{Dir: filepath.Join(t.TempDir(), ".subrouter", "codex")}
 	payload := []byte(`{"claudeAiOauth":{"accessToken":"same","refreshToken":"same-refresh"}}`)
@@ -2609,24 +2370,15 @@ func TestExactRemovalDetectsIdenticalPayloadRemovedFromLegacyPath(t *testing.T) 
 	}
 }
 
-func TestExactRemovalDetectsKeychainOnlyPhysicalPathAddition(t *testing.T) {
-	if runtime.GOOS != "darwin" {
-		t.Skip("macOS Keychain is only available on Darwin")
-	}
+func TestExactRemovalDetectsEmptyPhysicalPathAddition(t *testing.T) {
 	store := Store{Dir: filepath.Join(t.TempDir(), ".subrouter", "codex")}
 	canonical, err := store.CreateProfile("work")
 	if err != nil {
 		t.Fatal(err)
 	}
-	fakeBin := t.TempDir()
-	securityPath := filepath.Join(fakeBin, "security")
-	if err := os.WriteFile(securityPath, []byte("#!/bin/sh\nprintf '%s\\n' '{\"claudeAiOauth\":{\"accessToken\":\"same\",\"refreshToken\":\"same-refresh\"}}'\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	snapshot, found, err := store.SnapshotProfileRemovalContext(t.Context(), "work")
 	if err != nil || !found {
-		t.Fatalf("Keychain-only snapshot = found %v, err %v", found, err)
+		t.Fatalf("empty directory snapshot = found %v, err %v", found, err)
 	}
 	legacyRoot, ok := store.legacyInstancePath(store.InstancesDir())
 	if !ok {
@@ -2638,11 +2390,11 @@ func TestExactRemovalDetectsKeychainOnlyPhysicalPathAddition(t *testing.T) {
 	}
 	completed, err := store.CompleteExactProfileRemovalContext(t.Context(), "work", snapshot)
 	if completed || !errors.Is(err, ErrProfileRemovalCredentialChanged) {
-		t.Fatalf("Keychain-only physical add race = completed %v, err %v", completed, err)
+		t.Fatalf("empty directory physical add race = completed %v, err %v", completed, err)
 	}
 	for _, path := range []string{canonical, legacy} {
 		if info, err := os.Stat(path); err != nil || !info.IsDir() {
-			t.Fatalf("Keychain-only instance %q was not preserved: %v", path, err)
+			t.Fatalf("empty directory instance %q was not preserved: %v", path, err)
 		}
 	}
 }
@@ -2940,182 +2692,6 @@ func TestSyncPrivateFileDirectoryPropagatesOpenFailure(t *testing.T) {
 	}
 }
 
-func TestRemoveProfileRollsBackWhenKeychainDeletionFails(t *testing.T) {
-	if runtime.GOOS != "darwin" {
-		t.Skip("macOS Keychain is only available on Darwin")
-	}
-	home := t.TempDir()
-	store := Store{Dir: filepath.Join(home, ".subrouter", "codex")}
-	instancePath, err := store.CreateProfile("work")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := store.ImportProfileCredential("work", CredentialInfo{
-		AccessToken:  "access",
-		RefreshToken: "refresh",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	fakeBin := t.TempDir()
-	securityPath := filepath.Join(fakeBin, "security")
-	if err := os.WriteFile(
-		securityPath,
-		[]byte("#!/bin/sh\necho 'forced keychain deletion failure' >&2\nexit 1\n"),
-		0o700,
-	); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
-
-	removed, removeErr := store.RemoveProfile("work")
-	if removeErr == nil {
-		t.Fatal("profile removal ignored the keychain deletion failure")
-	}
-	if removed {
-		t.Fatal("failed profile removal was reported as committed")
-	}
-	if _, ok := store.FindProfile("work"); !ok {
-		t.Fatal("keychain failure left the profile absent from the registry")
-	}
-	credential, err := store.ReadCredential(t.Context(), instancePath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if credential == nil || credential.AccessToken != "access" || credential.RefreshToken != "refresh" {
-		t.Fatalf("keychain failure did not restore the staged credential: %+v", credential)
-	}
-	stagingRoots, err := filepath.Glob(filepath.Join(filepath.Dir(instancePath), ".work.remove-*"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(stagingRoots) != 0 {
-		t.Fatalf("profile rollback left staging roots: %v", stagingRoots)
-	}
-}
-
-func TestRemoveProfileContextUsesFreshDeadlineForRollback(t *testing.T) {
-	if runtime.GOOS != "darwin" {
-		t.Skip("macOS Keychain is only available on Darwin")
-	}
-	home := t.TempDir()
-	store := Store{Dir: filepath.Join(home, ".subrouter", "codex")}
-	fakeBin := t.TempDir()
-	securityPath := filepath.Join(fakeBin, "security")
-	if err := os.WriteFile(
-		securityPath,
-		[]byte("#!/bin/sh\ncase \"$1\" in\ndelete-generic-password) sleep 1 ;;\nesac\nexit 0\n"),
-		0o700,
-	); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
-
-	instancePath, err := store.CreateProfile("work")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := store.ImportProfileCredential("work", CredentialInfo{
-		AccessToken: "access", RefreshToken: "refresh",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
-	defer cancel()
-	removed, removeErr := store.RemoveProfileContext(ctx, "work")
-	if removeErr == nil {
-		t.Fatal("profile removal ignored the expired keychain cleanup context")
-	}
-	if removed {
-		t.Fatal("rolled-back profile removal was reported as committed")
-	}
-	if _, ok := store.FindProfile("work"); !ok {
-		t.Fatal("fresh rollback context did not restore the profile registry")
-	}
-	credential, err := store.ReadCredential(t.Context(), instancePath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if credential == nil || credential.AccessToken != "access" || credential.RefreshToken != "refresh" {
-		t.Fatalf("fresh rollback context did not restore the credential: %+v", credential)
-	}
-}
-
-func TestRemoveProfileReportsCommittedRemovalWhenCleanupAndRollbackFail(t *testing.T) {
-	if runtime.GOOS != "darwin" {
-		t.Skip("macOS Keychain is only available on Darwin")
-	}
-	home := t.TempDir()
-	store := Store{Dir: filepath.Join(home, ".subrouter", "codex")}
-	instancePath, err := store.CreateProfile("work")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := store.ImportProfileCredential("work", CredentialInfo{
-		AccessToken: "access", RefreshToken: "refresh",
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	fakeBin := t.TempDir()
-	securityPath := filepath.Join(fakeBin, "security")
-	if err := os.WriteFile(
-		securityPath,
-		[]byte("#!/bin/sh\nif [ \"$1\" = \"find-generic-password\" ]; then exit 44; fi\nrm -rf \"$SUBROUTER_TEST_INSTANCE_PARENT\"/.work.remove-*\necho 'forced cleanup and rollback failure' >&2\nexit 1\n"),
-		0o700,
-	); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("SUBROUTER_TEST_INSTANCE_PARENT", filepath.Dir(instancePath))
-	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
-
-	removed, removeErr := store.RemoveProfile("work")
-	if removeErr == nil {
-		t.Fatal("profile removal ignored cleanup and rollback failures")
-	}
-	if !removed {
-		t.Fatalf("durably removed profile was not reported as committed: %v", removeErr)
-	}
-	if _, ok := store.FindProfile("work"); ok {
-		t.Fatal("failed rollback unexpectedly restored the profile registry")
-	}
-}
-func TestCleanupInstanceDeletesMacOSKeychainCredentialAliases(t *testing.T) {
-	if runtime.GOOS != "darwin" {
-		t.Skip("macOS Keychain is only available on Darwin")
-	}
-	home := t.TempDir()
-	store := Store{Dir: filepath.Join(home, ".subrouter", "codex")}
-	fakeBin := t.TempDir()
-	recordPath := filepath.Join(t.TempDir(), "security-arguments")
-	securityPath := filepath.Join(fakeBin, "security")
-	if err := os.WriteFile(securityPath, []byte("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$SUBROUTER_KEYCHAIN_TEST_RECORD\"\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("SUBROUTER_KEYCHAIN_TEST_RECORD", recordPath)
-
-	instancePath, dir, err := store.CreateTempInstance()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := store.CleanupInstance(dir); err != nil {
-		t.Fatal(err)
-	}
-	record, err := os.ReadFile(recordPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	wantServices := []string{
-		"Claude Code-credentials-" + keychainHash(instancePath),
-		"Claude Code-credentials-" + keychainHash(filepath.Join(home, ".codex-accounts", "claude", dir)),
-	}
-	for _, wantService := range wantServices {
-		if got := string(record); !strings.Contains(got, "delete-generic-password") || !strings.Contains(got, wantService) {
-			t.Fatalf("Keychain cleanup = %q, want delete for %q", got, wantService)
-		}
-	}
-}
-
 func TestCredentialLocksDoNotCoupleDistinctProfiles(t *testing.T) {
 	root := t.TempDir()
 	seen := map[uint32]string{}
@@ -3309,9 +2885,9 @@ func TestReadCredentialFile(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, ".credentials.json"), []byte(`{"claudeAiOauth":{"accessToken":"tok","refreshToken":"refresh","subscriptionType":"pro"}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	credential, ok := readCredentialFile(dir)
-	if !ok {
-		t.Fatal("credential not read")
+	credential, err := readCredentialFile(dir)
+	if err != nil || credential == nil {
+		t.Fatalf("credential not read: %v", err)
 	}
 	if credential.AccessToken != "tok" {
 		t.Fatalf("access token = %q, want tok", credential.AccessToken)

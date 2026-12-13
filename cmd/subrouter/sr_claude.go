@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -30,7 +31,7 @@ Usage:
                                 (runs 'claude setup-token' to mint it)
     --token TOKEN|-             Use an existing setup token or read it from stdin
     --oauth                     Use browser OAuth instead (same as 'sr claude login')
-  sr claude login [name]        Add a profile with browser OAuth (defaults to the account email)
+  sr claude login [name]        Add a profile with file-backed browser OAuth (defaults to the account email)
   sr claude list                List managed profiles and setup-token expiry
   sr claude remove <name>       Remove a local profile
   sr claude push [name]         Upload a profile to the default Subrouter server
@@ -108,8 +109,6 @@ func (r claudeRunner) run(ctx context.Context, args []string) error {
 		}
 		return r.addSetupToken(ctx, options)
 	case "login":
-		// The pre-setup-token flow, kept verbatim: browser OAuth writes a
-		// refreshable credential and the profile name defaults to the email.
 		options, err := parseClaudeAddArgs(args[1:])
 		if err != nil {
 			return err
@@ -436,6 +435,26 @@ func formatSetupTokenExpiry(expiresAt, now time.Time) string {
 	}
 }
 
+func readClaudeOAuthEmail(instancePath string) string {
+	body, err := os.ReadFile(filepath.Join(instancePath, ".claude.json"))
+	if err != nil {
+		return ""
+	}
+	var state struct {
+		OAuthAccount struct {
+			EmailAddress string `json:"emailAddress"`
+		} `json:"oauthAccount"`
+	}
+	if err := json.Unmarshal(body, &state); err != nil {
+		return ""
+	}
+	email := strings.TrimSpace(state.OAuthAccount.EmailAddress)
+	if !strings.Contains(email, "@") {
+		return ""
+	}
+	return email
+}
+
 func (r claudeRunner) addOAuth(ctx context.Context, name string) (returnErr error) {
 	if r.pushStagedAfterAdd == nil && r.pushAfterAdd != nil {
 		return fmt.Errorf("Claude OAuth upload requires staged credential ownership")
@@ -465,8 +484,8 @@ func (r claudeRunner) addOAuth(ctx context.Context, name string) (returnErr erro
 		expectedEmail = name
 	}
 	if exists && expectedEmail == "" {
-		resolver := claudeProfileEmailResolver{store: &r.store}
-		expectedEmail = resolver.lookup(name)
+		instancePath := r.store.PreferredInstancePath(r.store.InstancePath(name))
+		expectedEmail = readClaudeOAuthEmail(instancePath)
 		if expectedEmail == "" {
 			previous, err := statusForPath(ctx, claudePath, r.store.ClaudeConfigDir(name))
 			if err != nil {
@@ -494,7 +513,10 @@ func (r claudeRunner) addOAuth(ctx context.Context, name string) (returnErr erro
 		return err
 	}
 	fmt.Fprintln(r.out, "Starting Claude Code...")
-	fmt.Fprintln(r.out, "Complete the OAuth login in your browser; Claude closes automatically once the login lands.")
+	fmt.Fprintln(r.out, "Complete the OAuth login in your browser. Claude closes automatically when it writes the credential file.")
+	if runtime.GOOS == "darwin" {
+		fmt.Fprintln(r.out, "If Claude stays open after login, exit it. For setup-token enrollment, run 'sr add claude <name>'.")
+	}
 	cmd := exec.CommandContext(ctx, claudePath, "/login")
 	cmd.Dir, cmd.Stdin, cmd.Stdout, cmd.Stderr = configDir, r.in, r.out, r.errOut
 	cmd.Env = claude.EnvForConfigDir(configDir)
@@ -513,12 +535,15 @@ func (r claudeRunner) addOAuth(ctx context.Context, name string) (returnErr erro
 	if !strings.Contains(email, "@") || claude.ValidateProfileNameAllowEmail(email) != nil {
 		return fmt.Errorf("Claude login did not report a valid account email")
 	}
-	credential, err := r.store.ReadCredential(ctx, configDir)
-	if err != nil || credential == nil || strings.TrimSpace(credential.AccessToken) == "" || strings.TrimSpace(credential.RefreshToken) == "" {
-		return errors.Join(fmt.Errorf("Claude OAuth login did not produce a complete credential"), err)
-	}
 	if expectedEmail != "" && !strings.EqualFold(email, strings.TrimSpace(expectedEmail)) {
 		return fmt.Errorf("Claude login used %q, expected %q", email, expectedEmail)
+	}
+	credential, err := r.store.ReadCredential(ctx, configDir)
+	if err != nil || credential == nil || strings.TrimSpace(credential.AccessToken) == "" || strings.TrimSpace(credential.RefreshToken) == "" {
+		if name == "" {
+			name = email
+		}
+		return errors.Join(fmt.Errorf("Claude OAuth login did not write a complete credential file. For setup-token enrollment, run 'sr add claude %s'", name), err)
 	}
 	if name == "" {
 		name = email
@@ -700,35 +725,24 @@ func (r claudeRunner) fetchInfos(ctx context.Context) []claude.ProfileInfo {
 		go func() {
 			defer wg.Done()
 			claudeConfigDir := r.store.ClaudeConfigDir(profile.Name)
-			var auth *claude.AuthStatus
-			var credential *claude.CredentialInfo
-			var authErr, credentialErr error
-			var inner sync.WaitGroup
-			inner.Add(2)
-			go func() {
-				defer inner.Done()
-				auth, authErr = claude.AuthStatusForPath(ctx, claudePath, claudeConfigDir)
-			}()
-			go func() {
-				defer inner.Done()
-				credential, credentialErr = r.store.ReadCredential(ctx, claudeConfigDir)
-			}()
-			inner.Wait()
-			if authErr != nil {
-				infos[i].Error = authErr
+			credential, err := r.store.ReadCredential(ctx, claudeConfigDir)
+			if err != nil {
+				infos[i].Error = err
 				return
 			}
-			if credentialErr != nil {
-				infos[i].Error = credentialErr
+			infos[i].Credential = credential
+			if credential == nil || credential.AccessToken == "" || credential.LongLived() {
+				return
+			}
+			auth, err := claude.AuthStatusForPath(ctx, claudePath, claudeConfigDir)
+			if err != nil {
+				infos[i].Error = err
 				return
 			}
 			infos[i].Auth = auth
-			infos[i].Credential = credential
-			if credential != nil && credential.AccessToken != "" {
-				usage, err := claude.FetchUsage(ctx, r.client, credential.AccessToken)
-				if err == nil {
-					infos[i].Usage = usage
-				}
+			usage, err := claude.FetchUsage(ctx, r.client, credential.AccessToken)
+			if err == nil {
+				infos[i].Usage = usage
 			}
 		}()
 	}

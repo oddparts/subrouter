@@ -174,6 +174,7 @@ func writeAccountSelectionUnavailable(w http.ResponseWriter, err error) {
 // local 503 instead of returning one account's provider 429 body.
 func poolExhaustedResponse(err error, req *http.Request) *http.Response {
 	header := make(http.Header)
+	header.Set(subrouterReasonHeader, accountSelectionFailureReason(err))
 	header.Set("Content-Type", "text/plain; charset=utf-8")
 	var exhausted *poolExhaustedError
 	if errors.As(err, &exhausted) && exhausted.retryAfterSeconds > 0 {

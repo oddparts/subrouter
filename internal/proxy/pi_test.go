@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"oddparts.dev/subrouter/internal/accounts"
 	"oddparts.dev/subrouter/internal/tenant"
@@ -392,5 +393,30 @@ func TestV2InPlaceRefreshAndReload(t *testing.T) {
 	ref.mu.Unlock()
 	if allowed.accepts(next) {
 		t.Fatal("reload did not invalidate prior discovery")
+	}
+}
+
+func TestV2ExhaustedQwenPoolBeforeSend(t *testing.T) {
+	up := newCCFakeUpstream(t, map[string]http.HandlerFunc{
+		"/v1/models":           jsonHandler(`{"data":[{"id":"qwen4-max"}]}`),
+		"/v1/chat/completions": func(w http.ResponseWriter, r *http.Request) { t.Error("exhausted subscription received inference") },
+	})
+	a := accounts.Account{ID: "qwen-subscription:member", Provider: accounts.ProviderQwenOAuth, AuthMode: accounts.AuthModeOAuth, Token: "fixture"}
+	scheduler := selectacct.NewSchedulerRef(selectacct.NewScheduler(nil))
+	h := Server{Sessions: newSessionStore(t), MaxBodyBytes: 4096, SchedulerRef: scheduler, QwenOAuthUpstream: up.url(t, "/v1"), Accounts: []accounts.Account{a}}.Handler()
+	if w := piRequest(h, "models", ""); w.Code != 200 || !strings.Contains(w.Body.String(), "qwen4-max") {
+		t.Fatal("model discovery failed")
+	}
+	scheduler.MarkExhaustedUntil(a.Provider, a.ID, "", time.Now().Add(time.Hour))
+	w := piRequest(h, "c/openai/chat/completions", `{"model":"qwen4-max","messages":[],"stream":true}`)
+	var reply struct {
+		Error     piAPIError
+		Subrouter piAccounting
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &reply); err != nil {
+		t.Fatal(err)
+	}
+	if w.Code != 429 || reply.Error.Code != "insufficient_quota" || w.Header().Get("Retry-After") == "" || w.Header().Get("X-Subrouter-Account-ID") != "" || reply.Subrouter.AccountID != nil || reply.Subrouter.Cost.Kind != "no_charge" {
+		t.Fatalf("status %d code %q retry %q attributed %t cost %q", w.Code, reply.Error.Code, w.Header().Get("Retry-After"), reply.Subrouter.AccountID != nil, reply.Subrouter.Cost.Kind)
 	}
 }

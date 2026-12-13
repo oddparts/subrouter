@@ -143,6 +143,7 @@ func (s Server) serveV2(w http.ResponseWriter, r *http.Request) {
 		payload["model"], _ = json.Marshal(m.wireModel)
 		resp := s.piAttempt(r, m, payload)
 		if !recoveryState(r.Context()).started.Load() && resp.status >= 400 {
+			resp.header.Del("X-Subrouter-Account-ID")
 			resp.header.Set("X-Subrouter-No-Dispatch", "1")
 		}
 		piReply(w, api, resp)

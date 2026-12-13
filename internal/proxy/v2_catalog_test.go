@@ -94,6 +94,9 @@ func TestV2PiCatalogPublishesNativeOperationAndModelFacts(t *testing.T) {
 		t.Fatalf("Qwen compatibility settings = %#v", qwen.Settings)
 	}
 	codex := piMetadata(tests[1].row, tests[1].route, "gpt-6-test")
+	if codex.Context != 128000 {
+		t.Fatalf("Codex without a maximum should use the default, got %d", codex.Context)
+	}
 	body, ok := codex.Settings["body"].(map[string]any)
 	if !ok || body["store"] != false {
 		t.Fatalf("Codex required body settings = %#v", codex.Settings)

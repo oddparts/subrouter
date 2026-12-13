@@ -53,9 +53,9 @@ func TestPiCatalogAndNativeStreams(t *testing.T) {
 				t.Error("old client version")
 			}
 			if r.Header.Get("Authorization") == "Bearer first" {
-				jsonHandler(`{"models":[{"slug":"gpt-6.3-astra","context_window":80000}]}`)(w, r)
+				jsonHandler(`{"models":[{"slug":"gpt-6.3-astra","context_window":272000,"max_context_window":872000}]}`)(w, r)
 			} else {
-				jsonHandler(`{"models":[{"slug":"gpt-6.3-astra","context_window":40000},{"slug":"new-model"}]}`)(w, r)
+				jsonHandler(`{"models":[{"slug":"gpt-6.3-astra","context_window":272000,"max_context_window":600000},{"slug":"new-model"}]}`)(w, r)
 			}
 		},
 		"/kimi/v1/models":           jsonHandler(`{"data":[{"id":"k3"}]}`),
@@ -85,7 +85,7 @@ func TestPiCatalogAndNativeStreams(t *testing.T) {
 		Data    []piModel
 		Partial bool
 	}
-	if json.Unmarshal(w.Body.Bytes(), &result) != nil || result.Partial || len(result.Data) != 4 || result.Data[0].ID != "gpt-6.3-astra" || result.Data[0].Context != 40000 {
+	if json.Unmarshal(w.Body.Bytes(), &result) != nil || result.Partial || len(result.Data) != 4 || result.Data[0].ID != "gpt-6.3-astra" || result.Data[0].Context != 600000 {
 		up.mu.Lock()
 		defer up.mu.Unlock()
 		for path := range up.bodies {

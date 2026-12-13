@@ -211,6 +211,7 @@ func piMetadata(row map[string]any, route claudeCodeRoute, id string) piModel {
 		m.Output = piKnownLimit(m.Output, 64000)
 	case accounts.ProviderCodex:
 		if route.AuthMode == accounts.AuthModeOAuth {
+			m.Context = piKnownLimit(n("max_context_window"), m.Context)
 			m.Images = true
 			m.Output = piKnownLimit(m.Output, 128000)
 			m.Settings["body"] = map[string]any{"store": false}

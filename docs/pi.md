@@ -54,6 +54,10 @@ Use the catalog's compatibility settings on each model. Set the system role
 when developer messages are unsupported. Qwen uses `enable_thinking`. Apply
 `settings.body` to native requests. Null limits mean unknown.
 
+For Codex, `context_window` is the smallest maximum advertised by any
+eligible account. If an account omits `max_context_window`, its default
+window counts as its limit.
+
 Subrouter checks each credential's catalog, caches complete results for 30
 seconds and retries partial discovery after three seconds. A missing model
 can trigger an earlier refresh. Keep saved selections when `partial` is true.

@@ -19,6 +19,10 @@ export async function registerV2(pi, read) {
     throw Error("Invalid v2 usage inventory");
   }
   if (!data.length || new Set(data.map(m => m.id)).size !== data.length) throw Error("Invalid model inventory");
+  if (process.env.PI_V2_CANARY_WINDOWS === "1") {
+    const catalog = await read("/v1/models?client_version=0.177.3");
+    console.log("V2 windows " + JSON.stringify(codexWindows(data, catalog.models)));
+  }
   if (report) {
     const summary = summarize(data, accounts);
     const spec = await read("/api/v2/openapi.json");
@@ -51,7 +55,10 @@ export default async function (pi) {
   await registerV2(pi, async path => {
     const response = await fetch(origin + path, {
       redirect:"error", signal:AbortSignal.timeout(15000),
-      headers: path.startsWith("/api/") ? { Authorization:"Bearer " + process.env.SUBROUTER_TOKEN } : {},
+      headers: path.startsWith("/_subrouter/") ? {} : {
+        Authorization:"Bearer " + process.env.SUBROUTER_TOKEN,
+        ...(path.startsWith("/v1/") ? {"User-Agent":"codex_cli_rs/0.177.3"} : {}),
+      },
     });
     if (!response.ok) throw Error("Subrouter canary received HTTP " + response.status);
     if (path === "/api/v2/openapi.json") {
@@ -65,6 +72,13 @@ export default async function (pi) {
     }
     return response.json();
   });
+}
+
+export function codexWindows(data, models) {
+  const windows = new Map(data.map(m => [m.id, m.context_window]));
+  return models.filter(m => m.visibility === "list" && windows.has(m.slug)).map(m => ({
+    id:m.slug, default:m.context_window, max:m.max_context_window, v2:windows.get(m.slug),
+  }));
 }
 
 export function summarize(data, accounts) {

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { registerV2 } from "./pi-v2-canary.mjs";
+import { codexWindows, registerV2 } from "./pi-v2-canary.mjs";
 
 test("the canary checks the server version before requesting v2", async () => {
   let calls = 0;
@@ -65,4 +65,13 @@ test("a native answer must have matching terminal identity, cost and content",as
   const respond=async()=>new Response('data: {"choices":[{"delta":{"content":"PONG"}}]}\n\ndata: {"choices":[],"subrouter":{"account_id":"k7m4xp2n","cost":{"kind":"unknown"}}}\n\ndata: [DONE]\n\n',{headers:{"X-Subrouter-Account-ID":"k7m4xp2n"}});
   assert.equal((await probeChat("k3",[{id:"k7m4xp2n",models:["k3"]}],respond)).complete,true);
   assert.equal((await probeChat("k3",[],respond)).complete,false);
+});
+
+test("report the default and maximum for visible Codex models in v2", () => {
+  const data = [{id:"astra",context_window:872000}];
+  const upstream = [
+    {slug:"astra",visibility:"list",context_window:272000,max_context_window:872000},
+    {slug:"private",visibility:"hide",context_window:1000},
+  ];
+  assert.deepEqual(codexWindows(data,upstream),[{id:"astra",default:272000,max:872000,v2:872000}]);
 });

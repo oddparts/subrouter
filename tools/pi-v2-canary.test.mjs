@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { codexWindows, registerV2 } from "./pi-v2-canary.mjs";
+import { codexWindows, coverage, registerV2 } from "./pi-v2-canary.mjs";
 
 test("the canary checks the server version before requesting v2", async () => {
   let calls = 0;
@@ -74,4 +74,10 @@ test("report the default and maximum for visible Codex models in v2", () => {
     {slug:"private",visibility:"hide",context_window:1000},
   ];
   assert.deepEqual(codexWindows(data,upstream),[{id:"astra",default:272000,max:872000,v2:872000}]);
+});
+
+test("coverage counts measured quota including zero without printing identities", () => {
+  const accounts = [{id:"private", pool:"codex",state:"serving",models:["a","b"],windows:[{seconds:18000}]}];
+  const data = [0,null].map(remaining_percent => ({quota:[{account_id:"private",remaining_percent}]}));
+  assert.deepEqual(coverage(data, accounts),[{pool:"codex",state:"serving",models:2,windows:[18000],quota:1}]);
 });

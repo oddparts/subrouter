@@ -201,3 +201,54 @@ func TestV2PrepaidBalanceWithoutQuotaWindow(t *testing.T) {
 		t.Fatal("prepaid balance lost or synthesized a quota")
 	}
 }
+
+func TestV2UsageAndCatalogShareCompleteSweep(t *testing.T) {
+	for _, first := range []string{"models", "usage"} {
+		t.Run(first, func(t *testing.T) {
+			a := accounts.Account{ID: "kimi-code", Provider: accounts.ProviderKimi, AuthMode: accounts.AuthModeOAuth, Token: "fixture"}
+			source := &stubOAuthUsageSource{
+				stubOAuthSource: stubOAuthSource{provider: a.Provider, listed: []accounts.Account{a}, refreshed: a},
+				windows: []accounts.UsageWindow{
+					{Name: "5h", UsedPercent: 25, LimitWindowSeconds: 18000},
+					{Name: "7d", UsedPercent: 80, LimitWindowSeconds: 604800},
+				},
+			}
+			ref := &AccountRef{
+				accounts: []accounts.Account{a}, store: accounts.CodexStore{Dir: t.TempDir()}, claudeStore: agentclaude.Store{Dir: t.TempDir()},
+				client: http.DefaultClient, oauthSources: []OAuthAccountSource{source},
+			}
+			ref.usageStatusCache = ref.pendingUsageStatuses()
+			ref.usageStatusAt = time.Now()
+			up := newCCFakeUpstream(t, map[string]http.HandlerFunc{"/kimi/v1/models": jsonHandler(`{"data":[{"id":"k3"}]}`)})
+			h := Server{AccountRef: ref, KimiUpstream: up.url(t, "/kimi"), Sessions: newSessionStore(t)}.Handler()
+			if w := piRequest(h, "usage?snapshot=1", ""); w.Code != 200 || source.refreshCalls != 0 {
+				t.Fatal("snapshot must stay passive")
+			}
+			var swept time.Time
+			for _, path := range []string{first, "usage", "models"} {
+				w := piRequest(h, path, "")
+				var doc struct {
+					Data     []piModel
+					Accounts []piAccount
+				}
+				if err := json.Unmarshal(w.Body.Bytes(), &doc); err != nil || w.Code != 200 {
+					t.Fatalf("%s status %d: %v", path, w.Code, err)
+				}
+				ref.usageStatusMu.Lock()
+				at := ref.usageSweepAt
+				ref.usageStatusMu.Unlock()
+				if at.IsZero() || !swept.IsZero() && !at.Equal(swept) {
+					t.Fatal("expected one complete sweep for both resources")
+				}
+				swept = at
+				if path == "usage" {
+					if len(doc.Accounts) != 1 || len(doc.Accounts[0].Windows) != 2 {
+						t.Fatal("missing account windows")
+					}
+				} else if len(doc.Data) != 1 || len(doc.Data[0].Quota) != 2 || doc.Data[0].Quota[0].Remaining == nil || *doc.Data[0].Quota[0].Remaining != 75 {
+					t.Fatal("missing model quota")
+				}
+			}
+		})
+	}
+}

@@ -446,10 +446,16 @@ prefixes, vendor account IDs or credential fingerprints in account references.
 The `auth_mode` field describes authentication. Pool and plan describe
 the account separately.
 
-For pool callers, `GET /usage` shares model discovery with `GET /models`.
-Use `GET /usage?snapshot=1` to skip discovery. Callers without pool access
-always get a cache-only read. Both modes use the latest quota readings.
-A null `models` field means support is unknown.
+For pool callers, `GET /usage` and `GET /models` share model discovery and
+a cached account usage sweep. Both wait up to five seconds for quota
+collection, then use the latest available readings. Provider collection
+limits still apply. Use `GET /usage?snapshot=1` to skip both lookups.
+Callers without pool access always get a cache-only read.
+
+A null `models` field means support is unknown. Accounts that need login or
+are disabled do not make the catalog partial. A failed discovery on a
+serving account does. An exhausted account keeps its advertised models.
+Check its windows for remaining quota and reset times.
 
 The example below shows one account in `GET /usage`. All values are illustrative.
 

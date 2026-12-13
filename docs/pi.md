@@ -102,8 +102,11 @@ and usage. A `resync` event means refresh both.
 
 Read `GET /api/v2/usage` alongside discovery or on its own. Pool callers
 share the same model discovery as `GET /models`. Both reuse recent results.
-Usage windows come from the latest sweep. For a cache-only read, use
-`?snapshot=1`. A null `models` field means support is unknown.
+Both endpoints share the usage sweep and wait up to five seconds for
+quota readings. For a cache-only read use `GET /usage?snapshot=1`.
+A null `models` field means support is unknown. The catalog is partial
+when discovery fails for a serving account. Disabled accounts and those
+requiring login are excluded from discovery.
 Each account has one state, its pool, plan, models and measured windows.
 Recent history contains up to 60 observations per window from the last
 hour, retained with the credential-bound usage snapshot. Compare rates only

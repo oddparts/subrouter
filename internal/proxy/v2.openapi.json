@@ -841,7 +841,7 @@
           {
             "in": "query",
             "name": "snapshot",
-            "description": "Use cached model observations only. Without pool access this is always enabled. Quota readings always come from the latest sweep.",
+            "description": "Use cached model and quota observations only. Without pool access this is always enabled.",
             "schema": {
               "type": "string",
               "enum": ["1"]

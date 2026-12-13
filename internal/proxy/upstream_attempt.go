@@ -257,6 +257,10 @@ func (t inflightAttemptTransport) RoundTrip(req *http.Request) (*http.Response, 
 	reserved := admission != nil
 	if admission == nil && t.attempt.server.admission != nil {
 		key := admissionKeyFor(schedulerAccountProvider(account.Provider), account.ID, t.attempt.poolModel)
+		if key.provider == accounts.ProviderQwenToken && modelMetadataIntent(req.Context()) {
+			// Keep inference pauses and catalog throttles independent.
+			key.model = "catalog"
+		}
 		var err error
 		admission, err = t.attempt.server.acquireAccountAdmission(req.Context(), key, admissionSessionKey{agent: t.attempt.agent, session: t.attempt.session})
 		if err != nil {

@@ -13,7 +13,7 @@ export async function registerV2(pi, read) {
     const supported = accounts.filter(a => a.models?.length).length;
     console.log("V2 initial usage " + JSON.stringify({accounts:accounts.length, accountsWithModels:supported}));
   }
-  const { data } = await read("/api/v2/models");
+  const { data, partial } = await read("/api/v2/models");
   const { accounts } = await read("/api/v2/usage");
   if (!accounts.length || accounts.some(a => !/^[0-9abcdefghjkmnpqrstvwxyz]{8}$/.test(a.id) || !Array.isArray(a.windows))) {
     throw Error("Invalid v2 usage inventory");
@@ -25,6 +25,7 @@ export async function registerV2(pi, read) {
   }
   if (report) {
     const summary = summarize(data, accounts);
+    console.log("V2 coverage " + JSON.stringify({partial, pools:coverage(data, accounts)}));
     const spec = await read("/api/v2/openapi.json");
     const capabilities = await read("/api/v2/capabilities");
     const advertised = capabilities.operations.map(op => op.split(" ")[1]);
@@ -78,6 +79,14 @@ export function codexWindows(data, models) {
   const windows = new Map(data.map(m => [m.id, m.context_window]));
   return models.filter(m => m.visibility === "list" && windows.has(m.slug)).map(m => ({
     id:m.slug, default:m.context_window, max:m.max_context_window, v2:windows.get(m.slug),
+  }));
+}
+
+export function coverage(data, accounts) {
+  return accounts.map(a => ({
+    pool:a.pool, state:a.state, models:a.models?.length ?? null,
+    windows:a.windows.map(w => w.seconds ?? w.unit),
+    quota:data.filter(m => m.quota?.some(q => q.account_id === a.id && q.remaining_percent != null)).length,
   }));
 }
 

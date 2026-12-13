@@ -420,6 +420,8 @@ func (s Server) piCatalogRequest(r *http.Request, requestedID string) ([]piModel
 		cache.models, cache.partial = []piModel{}, true
 		return cache.models, true
 	}
+	usageRows, _ := s.piUsageSnapshot()
+	asOf := time.Now()
 	type source struct {
 		route    claudeCodeRoute
 		account  accounts.Account
@@ -452,7 +454,10 @@ func (s Server) piCatalogRequest(r *http.Request, requestedID string) ([]piModel
 			if scoped && providerScope.ID == "qwen" && requestedAPI == claudeCodeAPIChat {
 				providerMatches = accountProviderOrCodex(a).Family() == accounts.ProviderQwen
 			}
-			if !entry.Policy.AvailableAt(time.Now()) || !providerMatches || route.AuthMode != "" && route.AuthMode != a.AuthMode {
+			if !providerMatches || route.AuthMode != "" && route.AuthMode != a.AuthMode {
+				continue
+			}
+			if s.piAccountState(entry, usageRows[piAccountIdentity(a)], asOf) != "serving" {
 				continue
 			}
 			if scoped && !providerScope.allows(a) {

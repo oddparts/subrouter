@@ -221,8 +221,14 @@ func (s Server) v2Discovery(w http.ResponseWriter, r *http.Request, usageOnly bo
 	var models []piModel
 	var partial bool
 	requestedID := r.PathValue("id")
+	snapshot := usageOnly && (r.URL.Query().Get("snapshot") == "1" || !s.v2Allowed(r, v2Route{permission: "pool"}))
+	if ref := s.AccountRef; !snapshot && r.PathValue("provider") == "" && ref != nil && ref.store.Dir != "" {
+		ctx, cancel := context.WithTimeout(r.Context(), claudeCodeFetchDeadline)
+		ref.UsageStatuses(ctx)
+		cancel()
+	}
 	switch {
-	case usageOnly && (r.URL.Query().Get("snapshot") == "1" || !s.v2Allowed(r, v2Route{permission: "pool"})):
+	case snapshot:
 		models, partial = s.piCachedCatalog(r)
 	case requestedID == "":
 		models, partial = s.piCatalog(r)

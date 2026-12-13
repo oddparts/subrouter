@@ -226,12 +226,7 @@ func (r *AccountRef) piLoginRequired(a accounts.Account) bool {
 		strings.Contains(reason, "unreadable credential")
 }
 
-func (s Server) piUsage(items []accounts.AccountWithPolicy, models []piModel, asOf time.Time) ([]piAccount, error) {
-	out := make([]piAccount, 0, len(items))
-	var balances map[string]claudeWebBalanceRecord
-	if s.claudeWebBalances != nil {
-		balances = s.claudeWebBalances.load().Balances
-	}
+func (s Server) piUsageSnapshot() (map[string]AccountUsageStatus, map[piWindowKey][]piReading) {
 	rows := make(map[string]AccountUsageStatus)
 	var history map[piWindowKey][]piReading
 	if ref := s.AccountRef; ref != nil {
@@ -242,6 +237,16 @@ func (s Server) piUsage(items []accounts.AccountWithPolicy, models []piModel, as
 		history = ref.piHistory
 		ref.usageStatusMu.Unlock()
 	}
+	return rows, history
+}
+
+func (s Server) piUsage(items []accounts.AccountWithPolicy, models []piModel, asOf time.Time) ([]piAccount, error) {
+	out := make([]piAccount, 0, len(items))
+	var balances map[string]claudeWebBalanceRecord
+	if s.claudeWebBalances != nil {
+		balances = s.claudeWebBalances.load().Balances
+	}
+	rows, history := s.piUsageSnapshot()
 	for _, item := range items {
 		a := item.Account
 		pool := accountProviderOrCodex(a)

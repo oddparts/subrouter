@@ -594,6 +594,7 @@ type AccountRef struct {
 	piHistory            map[piWindowKey][]piReading
 	v2Calibration        *v2CalibrationStore
 	usageStatusAt        time.Time
+	usageSweepAt         time.Time // Partial score updates do not refresh the entire pool.
 	lastGoodUsage        map[string]usageStatusSnapshot
 	// usageStatusSweep is the in-flight live sweep concurrent callers join;
 	// usageStatusEpoch advances on invalidation so a sweep that started
@@ -1941,7 +1942,7 @@ func (r *AccountRef) UsageStatuses(ctx context.Context) []AccountUsageStatus {
 		return statuses
 	}
 	r.usageStatusMu.Lock()
-	if !r.usageStatusAt.IsZero() && time.Since(r.usageStatusAt) < usageStatusCacheTTL && r.usageStatusCache != nil {
+	if !r.usageSweepAt.IsZero() && time.Since(r.usageSweepAt) < usageStatusCacheTTL && r.usageStatusCache != nil {
 		out := append([]AccountUsageStatus(nil), r.usageStatusCache...)
 		r.usageStatusMu.Unlock()
 		if !r.claudeStatusResetsNeedRefresh(ctx, out) {
@@ -2300,6 +2301,7 @@ func (r *AccountRef) mergeUsageStatusesLocked(out []AccountUsageStatus, epoch ui
 		r.usageStatusCache = append([]AccountUsageStatus(nil), out...)
 		r.recordPiUsage(out)
 		r.usageStatusAt = now
+		r.usageSweepAt = now
 	}
 	return out
 }
@@ -2319,6 +2321,7 @@ func (r *AccountRef) InvalidateUsageStatusCache() {
 
 func (r *AccountRef) invalidateUsageStatusCacheLocked() {
 	r.usageStatusAt = time.Time{}
+	r.usageSweepAt = time.Time{}
 	r.usageStatusCache = nil
 	r.usageStatusEpoch++
 	r.usageStatusSweep = nil

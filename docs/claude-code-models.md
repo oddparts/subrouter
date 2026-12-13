@@ -22,14 +22,14 @@ family. You can still select a hidden variant by its full ID.
 | Other configured providers | provider name | Protocol from the provider registry |
 
 Discovery uses the caller's account permissions and enabled backend credentials.
-A model-bound lease exposes only its model. Discovery has a two-second catalog
+Discovery has a two-second catalog
 deadline and limits background refresh time. Transient catalog failures can
 keep last-good metadata for up to 24 hours. Credential and policy changes
 invalidate cached results. Catalog reads skip inference quota collection.
 
 The gateway translates non-Claude requests through the existing account router.
 The selected route determines the credential pool. Retries stay in that pool
-when providers list the same model ID. Pins, leases, and no-retry restrictions
+when providers list the same model ID. Account pins and no-retry restrictions
 apply to translated requests. An interrupted stream reports an error before
 an incomplete tool call can finish. A model's context window triggers Claude
 Code compaction when the prompt reaches the limit.
@@ -48,5 +48,5 @@ again if the initial picker shows only built-in models.
 
 The [macOS update canary](../tools/claude-code-canary.md) checks cold discovery,
 a warm start, and reopening the picker after delayed discovery. It uses a local
-catalog and rejects inference. The Go suite tests provider routing, lease
+catalog and rejects inference. The Go suite tests provider routing, pool
 checks, translation, and failure handling against fake upstreams.

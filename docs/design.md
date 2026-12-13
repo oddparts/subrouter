@@ -123,17 +123,14 @@ Codex:
 - Read accounts from `~/.subrouter/codex/accounts/*.json`.
 - OAuth accounts provide `tokens.access_token` and optional `tokens.account_id`.
 - API-key accounts provide `OPENAI_API_KEY`.
-- Login, imports, switching, API-key accounts, server login, and admin-key usage are native Go commands under `sr` and `subrouter`. The older `cx` and `subrouter cx` forms remain compatibility aliases.
+- Login, imports, API-key accounts, server login, and admin-key usage are native Go commands under `sr` and `subrouter`. The older `cx` and `subrouter cx` forms remain compatibility aliases.
 
 Claude Code:
 
 - Read profile metadata from `~/.subrouter/codex/claude.json`.
 - Read per-profile credentials from `~/.subrouter/codex/claude/<profile>` or macOS Keychain using Claude Code's `Claude Code-credentials-<hash>` service naming.
-- Profile switching, env output, run, remove, and login are native Go commands under `sr claude`. `sr add claude` stores a one-year `claude setup-token` credential (access token, recorded expiry, `user:inference` scope, no refresh token); `sr claude login` keeps the refreshable browser OAuth credential. Every refresh path no-ops without a refresh token, so a setup token is used until its expiry and then fails closed with a terminal `no usable credential` error naming the re-add command.
-- Bare `sr claude` manages local profiles. `sr claude proxy [claude args...]` is
-  the explicit profileless pooled launcher: it uses the selected Subrouter
-  server, needs no local daemon when that server is remote, and passes Claude
-  arguments through unchanged.
+- Profile enrollment and removal are native Go commands under `sr claude`. `sr add claude` stores a one-year `claude setup-token` credential (access token, recorded expiry, `user:inference` scope, no refresh token); `sr claude login` keeps the refreshable browser OAuth credential. Every refresh path no-ops without a refresh token, so a setup token is used until its expiry and then fails closed with a terminal `no usable credential` error naming the re-add command.
+- `sr claude` manages enrollment and profiles. Configure Claude Code with the server URL and pool key.
 
 ## Proxy behavior
 

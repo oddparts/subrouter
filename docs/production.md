@@ -27,7 +27,7 @@ To guard against that, give each server a stable, unique name in the container e
 SUBROUTER_HOST_ID=router-a
 ```
 
-On startup the server stamps that name onto every Codex OAuth account. From then on, any process whose `SUBROUTER_HOST_ID` differs, or is unset, refuses to refresh those accounts or export them with `sr switch`. The server fails over to other accounts instead of racing the owner.
+On startup the server stamps that name onto every Codex OAuth account. From then on, any process whose `SUBROUTER_HOST_ID` differs, or is unset, refuses to refresh those accounts. The server fails over to other accounts instead of racing the owner.
 
 - Export the same value in shells that run `sr` against this host's account store, or those commands are refused too.
 - Keep the name stable. Renaming the host or removing the variable locks every claimed account until the old name is restored or each account is signed in again.

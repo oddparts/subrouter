@@ -112,129 +112,13 @@ Subrouter stores the normalized email on the session assignment for up to 30 day
 
 Only send this header when storing the normalized email in Subrouter session state and a truncated hash in proxy logs is acceptable under your privacy policy. Protect the admin-gated sessions endpoint and log access accordingly; the value is self-reported and must not be treated as verified identity.
 
-## Codex CLI
+## Connect a harness
 
-`subrouter codex` is a direct Codex wrapper. Use it anywhere you would use `codex`:
-
-```bash
-subrouter codex
-subrouter codex exec "your prompt"
-subrouter codex --version
-```
-
-The wrapper is intentionally opt-in. Plain `codex` keeps Codex's normal direct
-OpenAI configuration and does not depend on a running Subrouter; `sr codex`
-routes that process through the configured Subrouter account pool. A session
-started or migrated through the wrapper should be reopened with the directly
-copyable `sr codex resume <session-id>` form.
-
-The wrapper launches the child with an authenticated custom provider pointed at
-Subrouter:
-
-```toml
-model_provider = "subrouter"
-[model_providers.subrouter]
-base_url = "http://127.0.0.1:31415/v1"
-experimental_bearer_token = "subrouter"
-wire_api = "responses"
-supports_websockets = true
-```
-
-Bare `sr codex`, `sr codex resume` and `sr codex fork` put this provider in
-their own Codex home, `~/.subrouter/codex-home`, instead of passing it as `-c`
-flags. Codex runs a warm shared background server per Codex home, but any `-c`
-flag makes it start a cold in-process server on every launch. That home's
-`config.toml` is regenerated each launch from yours, plus the provider; settings
-Codex saves there from inside `sr codex` (`/model`, dismissed notices, project
-and hook trust) are kept unless you change the same setting in your own config.
-Every other entry links to your Codex home, so sessions, auth, skills and
-plugins are shared with plain `codex`. Launches that need per-launch settings
-(`-m`, `-c`, `--profile`, account or user pins, `SUBROUTER_CODEX_BASE_URL`,
-the built-in local relay, `exec`) keep the `-c` flags. Set
-`SUBROUTER_CODEX_SHARED_DAEMON=0` to always use them.
-
-`sr codex` never edits your own `~/.codex/config.toml` and does not depend on
-`~/.codex/auth.json`. This is intentional: an expired or logged-out local ChatGPT credential must not prevent
-a request from reaching Subrouter, where the selected pool account is applied.
-Do not set a dummy `OPENAI_API_KEY`; the wrapper supplies a non-secret provider
-token only for the local hop. Subrouter replaces it with the selected account
-before forwarding. Responses and realtime WebSocket requests use the same
-route. Resume through `sr codex resume ...` so the provider overrides are
-present on the resumed process.
-
-`sr codex` owns its routing overrides. It removes older Subrouter provider,
-backend `-c`, and local-provider `--oss` values from a copied or saved command
-before adding the selected server, preventing another provider or a retired URL
-from overriding the current configuration. Session managers can preserve the
-opt-in launcher identity via the exported `SUBROUTER_CODEX_LAUNCHER` and
-`SUBROUTER_CODEX_RESUME_COMMAND` variables; their value follows the invoked
-`sr`, `subrouter`, or `cx` alias.
-
-Override the subrouter URL with `SUBROUTER_CODEX_BASE_URL` if needed. See [docs/codex.md](docs/codex.md) for details and the custom-provider fallback.
-
-If `SUBROUTER_CODEX_BASE_URL` is not set, the wrapper uses local `127.0.0.1:31415/v1`. To make `sr codex`, Codex Desktop's app-server, and the default `sr` usage view use a remote Subrouter, register and select a named server:
-
-```bash
-sr server add team --url http://100.64.0.1:31415 --default
-```
-
-For a server reached through Tailscale, record its exact node ID so a MagicDNS
-rename does not strand clients:
-
-```bash
-sr server add team \
-  --url http://current-host.example.ts.net:31415 \
-  --tailscale-node-id nEXAMPLE11CNTRL \
-  --default
-```
-
-Subrouter loads `tailscale status --json`, requires an exact node-ID match, and
-only trusts the stored URL when its host is still one of that node's advertised
-addresses and its health check passes. Otherwise it rebuilds only the URL host,
-tries the node's current MagicDNS name and Tailscale IPs, health-checks the
-candidate, and atomically updates the server registry. It never matches a
-similar hostname, and discovery is time-bounded and fail-closed. The CLI is
-found through `PATH` or the standard macOS Tailscale app bundle; set
-`SUBROUTER_TAILSCALE_BIN` only for a non-standard installation.
-Replacing a named server with a different `--url` clears its prior node binding
-unless `--tailscale-node-id` is supplied again. If discovery for the unpinned
-default fails, `sr codex` may use a healthy local daemon under the normal local
-fallback policy; an explicit environment pin remains fail-closed.
-
-`sr server add --default` and `sr server use <name>` write these top-level keys in `CODEX_HOME/config.toml`, or `~/.codex/config.toml` when `CODEX_HOME` is unset:
-
-```toml
-openai_base_url = "http://100.64.0.1:31415/v1"
-chatgpt_base_url = "http://100.64.0.1:31415/backend-api"
-experimental_realtime_ws_base_url = "http://100.64.0.1:31415/v1"
-```
-
-Use `--no-codex-config` to change only Subrouter's selected server. Use `sr server use local` or `sr server clear-default` to return to the local daemon and rewrite Codex config to `127.0.0.1:31415`.
-
-The server name is only a local nickname. Use whatever matches your setup, such as `team`, `prod`, or `staging`. For a one-off command, set `SUBROUTER_SERVER=team` (`SUBROUTER_CODEX_SERVER` is an older alias; when both are set, `SUBROUTER_SERVER` wins).
-Rename a local server nickname with `sr server rename <old> <new>`.
-
-Top-level `sr` account commands follow the selected target. If `sr server use team` is active, `sr add`, `sr add-key`, `sr list`, `sr status`, `sr usage`, and `sr pick` talk to that server. If the selected target is local, those same commands use the local account store. Commands without a remote-safe implementation fail before editing local auth when a server is selected. Use `SUBROUTER_SERVER=local sr <command>` for a one-off local command.
-
-Set `SUBROUTER_CODEX_USER_EMAIL` to attribute Codex traffic to a teammate:
-
-```bash
-SUBROUTER_CODEX_USER_EMAIL=alice@example.com subrouter codex exec "your prompt"
-```
-
-Force a specific Subrouter account, including an API-key account, with `SUBROUTER_CODEX_ACCOUNT_ID`:
-
-```bash
-SUBROUTER_CODEX_ACCOUNT_ID=team-codex-1 subrouter codex exec "your prompt"
-SUBROUTER_CODEX_ACCOUNT_ID=apikey:team-codex-1 subrouter codex exec "your prompt"
-```
-
-The wrapper always uses the custom `subrouter` provider with WebSockets enabled
-and sends `X-Subrouter-Agent: codex`. These variables add
-`X-Subrouter-User-Email` and `X-Subrouter-Account-ID`. Subrouter still replaces
-outbound credentials before forwarding upstream.
-
-Codex Desktop is separate from the CLI wrapper. Its app-server reads `CODEX_HOME/config.toml`, and its Electron shell reads `CODEX_API_BASE_URL` at process start. See [docs/codex.md](docs/codex.md) for the desktop routing setup.
+Use the server URL and an inference key in the harness's own configuration.
+See [Codex](docs/codex.md), [Claude Code](docs/claude-code-models.md),
+[Pi](docs/pi.md), and the [provider adapter matrix](docs/provider-adapters.md).
+The [native client canary](tools/native-client-canary.md) exercises configured
+clients against a local Subrouter container.
 
 ## Codex accounts
 
@@ -242,8 +126,7 @@ Personal and team ChatGPT workspaces can use the same email. Add each workspace
 with a separate `sr add codex` login and select the workspace in the browser.
 New accounts use a stable key derived from the provider user ID and workspace
 ID. Email is display data. Existing identifiers stay valid, including after an
-email change. Use `sr switch` to choose interactively, or `sr list --ids` when
-an exact stable identifier is needed for a script or removal. Adding,
+email change. Use `sr list --ids` when an exact stable identifier is needed. Adding,
 refreshing, or repairing one workspace does not
 replace another workspace's credentials.
 
@@ -281,143 +164,15 @@ go run ./cmd/subrouter status
 sr status
 ```
 
-The supported Codex commands include `add`, `add-key`, `import`, `list`, `switch`, `g`, `gui`, `gui-switch`, `remove`, `status`, `usage`, `server`, `add-admin-key`, `admin-keys`, `remove-admin-key`, `attach-project`, `claude`, and `gemini`. The older `subrouter cx <command>` form remains as a compatibility alias.
+## Claude accounts
 
-`sr switch` also syncs compatible ChatGPT Codex credentials into:
+Enroll a subscription with `sr add claude <label>` or use
+`sr add claude <label> --oauth` for an isolated browser login. Select the
+intended server before enrollment. Setup tokens expire after a year. An
+OAuth profile can refresh on the server that owns it.
 
-```text
-~/.codex/auth.json
-~/.local/share/opencode/auth.json      # provider key: openai
-~/.pi/agent/auth.json                  # provider key: openai-codex
-```
-
-OpenCode uses XDG data home, so `XDG_DATA_HOME` changes its auth path. pi uses `PI_CODING_AGENT_DIR` when set. Existing unrelated provider credentials in those files are preserved.
-
-Claude profiles are also native Go and use the same Subrouter store:
-
-```bash
-sr add claude <profile>                 # 1-year setup token (default)
-sr add claude <profile> --token -       # paste an existing setup token on stdin
-sr claude login <profile>               # classic browser OAuth login (refresh token)
-sr claude list
-sr claude switch <profile>
-sr claude env
-sr claude run <profile>
-sr claude proxy [claude args...]
-```
-
-`sr add claude` runs `claude setup-token`, which mints a Claude subscription
-access token that is valid for one year and has no refresh token. Paste the
-printed token at the prompt (or pass it with `--token <token>` / `--token -`);
-Subrouter verifies it against Anthropic, records the expiry, and stores it
-without ever calling the OAuth refresh endpoint for that profile. `sr claude
-list`, `sr add claude`, and server status print the expiry date, warn inside
-the last 30 days, and name the re-add command once the token has expired,
-because a setup token cannot renew itself. `sr claude login` (or `sr add claude
---oauth`) is the earlier flow: Claude Code's browser OAuth writes a refreshable
-credential and the profile name defaults to the account email. Profiles created
-that way keep refreshing exactly as before; the two kinds coexist in one store
-and one server pool.
-
-`sr claude list` reports only isolated local managed profiles and their local
-login state. `sr claude run <profile>` launches one of those profiles directly
-and refuses to start Claude when its local login is unavailable. Bare
-`sr claude` chooses an initial account preference and launches through the
-selected Subrouter server's pooled Claude accounts; `sr claude proxy` does the
-same without the picker, and `sr claude proxy --account <profile>` pins one
-server-pool account with no failover. Server-pool availability is separate from
-local managed-profile login state, so the same label can be usable in
-`sr status` while `sr claude list` says its local profile is not logged in.
-See [Claude proxy home migration](docs/claude-proxy-migration.md) for the shared
-configuration and memory-permission behavior.
-Remote server-pool launches need neither local Claude profiles nor a local
-Subrouter daemon; Claude arguments such as `--resume <session-id>` pass through
-unchanged.
-
-To use other models from Claude Code, point it at `/claude-code`. See
-[Use Subrouter models in Claude Code](docs/claude-code-models.md).
-
-Overload (Anthropic 529 or another 5xx) should be rare and brief, and it is
-API-wide, so by default Subrouter waits it out on the session's own account,
-where its prompt cache lives: it retries after 1s, 2s, 4s and 8s, then every
-15s, for up to 8 minutes from the first attempt (no retry starts past that),
-then passes the 529 to Claude Code, which gives a request 10 minutes.
-`SUBROUTER_CLAUDE_OVERLOAD_MAX_WAIT` on the daemon changes the cap (a Go
-duration; `0` keeps retrying until the client disconnects) and
-`SUBROUTER_CLAUDE_OVERLOAD_RETRY_INTERVAL` the steady gap (at least 500ms; the
-ramp is capped at it, so `2s` retries after 1s, 2s, 2s, ...). With
-`SUBROUTER_CLAUDE_OVERLOAD_RETRY_HEADER=1` on the daemon a client may choose
-its own with the `X-Subrouter-Retry: interval=2s,max-wait=20m` header (either
-key optional; the interval is clamped to 500ms-60m and max-wait capped at 60m,
-and `max-wait=0` also means 60m: only the operator's `MAX_WAIT=0` makes the
-wait unbounded), which is what
-`sr claude --retry-interval 2s --retry-max-wait 20m` sends. To retry harder:
-
-```bash
-# daemon: every 2s after the ramp, for up to 20 minutes
-SUBROUTER_CLAUDE_OVERLOAD_RETRY_INTERVAL=2s SUBROUTER_CLAUDE_OVERLOAD_MAX_WAIT=20m subrouter serve
-# or per launch, when the daemon sets SUBROUTER_CLAUDE_OVERLOAD_RETRY_HEADER=1
-sr claude --retry-interval 2s --retry-max-wait 20m
-```
-
-Past 10 minutes Claude Code's own request timeout ends the request first. A
-long wait is
-logged on its first retry and then about once a minute, and
-`/_subrouter/health` counts requests currently waiting under
-`overload_retry_held`.
-
-If you really want to move a conversation, start or fork a new session (it is
-placed fresh), or launch with `sr claude proxy --account <profile>`. For
-operators who prefer it, `SUBROUTER_CLAUDE_OVERLOAD_REROUTE=1` on the daemon
-opts in to trying one other account, once per request, after the first two
-retries; it costs the conversation its prompt cache. Codex capacity errors
-follow the same rule; see
-[docs/codex.md](docs/codex.md#selected-model-is-at-capacity).
-
-For manual client configuration, authenticate to the Subrouter proxy rather
-than exposing an upstream Claude OAuth token. A trusted local or legacy
-single-tenant server accepts the non-secret placeholder `subrouter`:
-
-```json
-{
-  "env": {
-    "ANTHROPIC_BASE_URL": "http://127.0.0.1:31415",
-    "ANTHROPIC_AUTH_TOKEN": "subrouter",
-    "ANTHROPIC_CUSTOM_HEADERS": "X-Subrouter-Agent: claude"
-  }
-}
-```
-
-For a tenant-scoped shared server, put the tenant key in the URL path and use
-the same key as the auth token:
-
-```json
-{
-  "env": {
-    "ANTHROPIC_BASE_URL": "https://router.example/t/srt_REDACTED",
-    "ANTHROPIC_AUTH_TOKEN": "srt_REDACTED",
-    "ANTHROPIC_CUSTOM_HEADERS": "X-Subrouter-Agent: claude"
-  }
-}
-```
-
-Remote tenant servers must use HTTPS unless they are reached over a verified
-Tailscale address. Plain HTTP is allowed only on loopback or after Subrouter
-verifies and pins the destination to a loopback or tailnet IP; a `*.ts.net`
-name alone is not trusted. Because `/t/<key>` contains a credential, URL logs
-and diagnostics must redact that path segment. The
-`X-Subrouter-Agent: claude` marker remains required as the agent discriminator;
-it does not replace the tenant path or token. `sr claude proxy` sets all three
-values correctly from the selected server.
-Subrouter then selects a Claude OAuth account from its own store, strips client
-auth before forwarding, and adds the OAuth beta header. Claude Code prompt
-caching does not require Subrouter-specific cache settings: Subrouter keeps the
-same Claude conversation pinned to the same Claude account when that account is
-still available, and forwards the client `Anthropic-Beta` values and request
-body `cache_control` blocks unchanged.
-
-For Gemini models available through Google Antigravity, see the
-[Antigravity guide](docs/antigravity.md).
+For Claude Code model discovery across providers, see the
+[Claude Code configuration guide](docs/claude-code-models.md).
 
 ## API-key providers
 
@@ -427,7 +182,7 @@ the URL it calls and Subrouter replaces the outbound credential with whichever
 account it selects:
 
 The [provider adapter matrix](docs/provider-adapters.md) distinguishes a server
-route from a dedicated native-CLI launcher and records which paths have live
+route from the native client configuration and records which paths have live
 account validation. A server adapter does not by itself change how the vendor's
 CLI is launched.
 
@@ -498,24 +253,11 @@ refreshable profile. `sr status` shows the verified email, plan, and available
 quota for each model family when Google exposes them. See the
 [Antigravity guide](docs/antigravity.md) for protocol and account details.
 
-For backward compatibility, a router with no managed Antigravity profiles
-continues serving its historical host Keychain login. The first successful
-`sr agy add` retires that singleton from new routing and makes the explicit
-managed inventory authoritative; this avoids adding the same refresh chain to
-the pool twice.
-
 Subrouter rejects the same refresh grant under two labels and preserves that
 grant identity when Google rotates the stored token. It deliberately does not
 trust unsigned JWT claims to decide account identity. Two independently
 authorized grants for the same Google user cannot be proven equivalent from
 AGY's credential format and may therefore be stored under distinct labels.
-
-Native proxy launchers check the selected router before starting the vendor
-CLI. New sessions keep provider-and-working-directory affinity.
-Kimi's workspace-relative `--continue` operations keep that same affinity;
-Qwen deliberately rejects continue and resume operations, as detailed below.
-An explicit Kimi session ID instead keeps provider-and-session affinity across
-working directories, without reading vendor session files.
 
 Kimi's CLI owns one global OAuth login, while Subrouter can keep additional
 subscription logins in isolated profiles without switching or rewriting that
@@ -531,46 +273,11 @@ sr kimi login work
 sr kimi login personal
 sr kimi list
 sr kimi remove personal
-sr kimi -p 'Summarize the current changes'
-sr kimi --account work -p 'Review this workspace'
-sr kimi --session <session-id> -p 'Continue the routed session'
 ```
 
-The labels are the management and status names; Subrouter does not infer an
-email or account name from undocumented token contents. Each profile refreshes
-atomically and is independently schedulable; `active` means a persistent session
-is assigned, `rec` is the next eligible profile, and `ready` means authenticated
-with quota but currently idle.
-Plain `kimi` remains direct and interactive. Each routed `sr kimi -p` launch
-gets a fresh private `KIMI_CODE_HOME` containing only a routed model config, so
-Kimi does not automatically load the user's provider catalog, OAuth token, or
-other global Kimi settings. This is configuration isolation, not an OS sandbox:
-the child still runs as the user and has the user's ordinary filesystem access.
-The child links only the validated `sessions/` directory and
-`session_index.jsonl`, so existing and newly written sessions remain resumable
-without copying or rewriting the rest of `~/.kimi-code`. Cleanup removes only
-the child-local tree and never follows those links. Routed Kimi uses the common
-`kimi-for-coding` model with a 262144-token context for both managed OAuth and
-verified coding-key accounts, forces the same routed model for subagents, and
-disables auto-update for the child. Credential/provider control,
-migration/update, and long-lived server modes (`login`, `provider`, `migrate`,
-`upgrade`, `update`, `acp`, `web`, and `server`) are rejected;
-use plain `kimi` for those direct operations.
-Kimi 0.39.0 registers credential/provider and server-launching slash commands
-inside the interactive TUI and exposes no supported config or environment
-denylist for them. Routed interactive launches therefore fail closed. Prompt
-mode does not start that TUI dispatcher, so `-p` remains supported for new
-sessions and with an explicit `--session`/`--resume` ID or `--continue`.
-New sessions and `--continue` use the working-directory assignment; an explicit
-session ID uses the same pooled assignment from any working directory.
-This session-link boundary currently requires macOS or Linux; `sr kimi` fails
-closed on Windows while plain `kimi` remains available there.
-The default routed prompt is pooled and may fail over. `sr kimi --account work -p ...` pins
-that child to the exact routed profile or key with no account failover; bare
-`--account` opens a pinned-account picker. This per-launch pin does not change
-the global recommendation or the corresponding pooled session assignment. `sr kimi
-proxy` remains an explicit alias. Put
-vendor arguments after `--` when they could be confused with wrapper options.
+Use the Messages endpoint under `/kimi/v1` from a compatible client. Labels
+identify managed profiles, and each profile refreshes independently.
+
 Kimi Code subscription API keys can also be added with
 `sr add-key --provider kimi`. Kimi documents that every device and API key under
 one membership shares the same quota, so extra keys are failover credentials,
@@ -590,7 +297,6 @@ Each account keeps its backend's credentials, upstream and quota state.
 sr qwen subscription login personal
 sr add-key --provider qwen --backend token-plan
 sr add-key --provider qwen --backend coding-plan
-sr qwen --model qwen3.8-max
 ```
 
 `sr status` groups these accounts under Qwen. Its JSON account records name
@@ -783,45 +489,8 @@ operator explicitly binds the command to the exact local state with
 `SUBROUTER_STATE_DIR`. This avoids reporting success after editing a different
 store from the running daemon.
 
-Launch Qwen Code through the selected Qwen pool with:
-
-```bash
-sr qwen
-sr qwen --model qwen3.8-max
-sr qwen --account large-plan
-```
-
-Plain `qwen` remains direct. The proxy launcher keeps the normal Qwen session
-store but forces Qwen's `--bare` mode for the routed child, so saved settings,
-extensions, skills, and MCP servers are not loaded. This is stronger than
-setting `OPENAI_BASE_URL`: Qwen deep-merges arbitrary custom `modelProviders`
-catalogs through `providerProtocol` and has separate fast, advisor, vision,
-compaction, image, voice, and fallback selectors. Bare mode removes that saved
-catalog and selector surface; the routed launcher also rejects
-`--fallback-model` and `--proxy` and disables the in-session `/auth` and
-`/model` provider switches. Qwen can restore a recorded provider when a session
-resumes, including its built-in OAuth catalog, so `sr qwen` rejects `--continue`
-and `--resume`; use a new routed session or plain `qwen` for that existing
-direct session. Direct Alibaba keys are replaced with non-secret process
-sentinels so Qwen cannot restore them from `.env`. The process overlay is
-removed when Qwen exits and contains no real plan key. If Qwen system-policy
-files or their path environment variables are present, the launcher fails
-closed instead of hiding administrator policy. Qwen's `serve`, ACP, `review`, and
-model-bearing channel-service modes can reload saved environment routing while
-they run, and container sandbox relaunches cannot reach the loopback relay or
-retain all routing guards. The routed wrapper therefore refuses those modes,
-container sandbox flags, and provider-qualified model selectors; use plain
-`qwen` when that direct behavior is required.
-When Alibaba returns a 429 for one plan account, Subrouter replays the
-generation request with another stored Qwen account and moves that sticky
-session to the successful account. A launch with `--account` instead pins the
-exact plan account and returns that account's error rather than failing over;
-bare `--account` opens a clearly labeled pinned picker. `sr qwen proxy` remains
-an explicit alias. Account-scoped pinned session identities keep parallel pins
-from replacing the pooled working-directory assignment.
-
-Standalone local status probes use the documented vendor default upstream;
-custom serving upstreams are not persisted into the CLI configuration.
+Configure the harness for `/qwen/v1` and select a model the pool serves.
+Subrouter handles account selection and retries before streaming output.
 
 ### Two protocols against one subscription
 
@@ -869,14 +538,14 @@ One self-hosted Subrouter can serve several isolated tenant pools under `<state-
 
 Clients authenticate by base URL prefix, because agent CLIs can only override base URLs: point Codex at `https://host/t/<key>/v1` and Claude Code at `ANTHROPIC_BASE_URL=https://host/t/<key>`. The key is also accepted as a Bearer token or `x-api-key` header (Claude Code's `ANTHROPIC_AUTH_TOKEN` lands there). Account selection, sticky sessions, usage scoring, and transcripts are all scoped to the tenant's pool; an unknown or revoked key gets a 401. Requests without a tenant key keep the legacy single-tenant behavior.
 
-`sr server add <name> --url <url> --tenant-key srt_...` stores the key on a server entry, after which `sr codex`, `sr claude push`, `sr server login/sync`, and the status commands operate on that tenant's pool automatically. Tenant CRUD lives on the admin-gated `/_subrouter/tenants` endpoints; tenant-scoped reads and account import (`/t/<key>/_subrouter/{accounts,account-status,usage-status,sessions,account-import}`) are authorized by the tenant key itself.
+`sr server add <name> --url <url> --tenant-key srt_...` stores the key on a server entry, after which the enrollment and status commands operate on that pool. Tenant CRUD lives on the admin-gated `/_subrouter/tenants` endpoints; tenant-scoped reads and account import (`/t/<key>/_subrouter/{accounts,account-status,usage-status,sessions,account-import}`) are authorized by the tenant key itself.
 
 ## Selection policy
 
 On startup, Subrouter fetches current Codex usage for OAuth accounts and scores each account by its most constrained usage window. The scheduler keeps existing sessions sticky. For a new session it protects low-headroom accounts, spends healthy quota that resets soonest, then breaks ties by live assigned-session counts.
 If all else ties, subscription OAuth accounts are preferred before API-key accounts.
 
-The daemon refreshes usage scores used for routing every 10 minutes by default. It never rewrites interactive Codex, OpenCode, or pi auth; only an explicit account-manager command such as `sr switch` does that. Configure score refresh with `subrouter serve --sr-switch-interval 5m`, or disable it with `--sr-switch-interval 0`. If `--fetch-usage=false`, scheduled score refresh is disabled because fresh usage is required.
+The server refreshes usage scores every 10 minutes by default. Configure score refresh with `subrouter serve --sr-switch-interval 5m`, or disable it with `--sr-switch-interval 0`. If `--fetch-usage=false`, scheduled score refresh is disabled because fresh usage is required.
 
 By default, OAuth accounts are forwarded to `https://chatgpt.com/backend-api/codex` and API-key accounts are forwarded to `https://api.openai.com`. Subrouter accepts either `/v1/responses` or `/responses` from clients and normalizes the path for the selected account type.
 
@@ -1013,7 +682,9 @@ The server counts the tokens every successful model turn spent, per UTC hour, pr
 
 Counts follow OpenAI's convention: `input_tokens` is every prompt token, and `cached_input_tokens` and `cache_write_input_tokens` are parts of it (Anthropic's cache reads and writes are added back in to match). `reasoning_output_tokens` is part of `output_tokens`.
 
-The client is, in order: the `X-Subrouter-Client` header (1-64 characters from `A-Za-z0-9._-`, otherwise ignored); `user:<hash>` from the user email header, the same short hash the request log uses; the tailnet node name behind the connection when the peer is on a tailnet; otherwise `unknown`. `sr codex`, `sr claude`, and the native provider relay send `X-Subrouter-Client` with this machine's short host name; set `SUBROUTER_CLIENT_NAME` to choose another. The header is stripped before the request leaves for the provider.
+Subrouter can report usage by the configured `X-Subrouter-Client` label.
+When the client leaves that header unset, Subrouter uses a hashed user label
+or a known tailnet node name where available.
 
 ```sh
 curl -s -H "Authorization: Bearer $SUBROUTER_ADMIN_TOKEN" \
@@ -1026,9 +697,7 @@ For a team rollup by computer and connected account, use the private
 `/_subrouter/device-usage` endpoint with the same `since` parameter. It
 aggregates the retained rows by provider, serving account, model, and client
 label and returns first/last hour, request and token totals, account switches,
-and upstream errors. `X-Subrouter-Client` is the client label; the `sr`
-launchers use the machine's short host name by default, or
-`SUBROUTER_CLIENT_NAME` when a team wants a stable enrolled label. This view
+and upstream errors. `X-Subrouter-Client` is the client label; configure a stable label in the client when it supports custom headers. This view
 contains counters only and is admin-gated; it does not store or return
 prompts, completions, credentials, or raw IP addresses.
 

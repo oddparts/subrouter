@@ -4,14 +4,14 @@ Use your existing pool bearer token and the server URL with `/api/v2`
 appended. The server advertises `api_v2: true` on `/_subrouter/health`.
 Check that first on an older server. Read `GET /api/v2/openapi.json` for
 the supported operations and `GET /api/v2/capabilities` for client interfaces.
-Use ordinary pool credentials for the full catalog and usage. See the
-[complete v2 reference](api-v2.md) for scoped routes and access limits.
+Use a key scoped to the intended pool. See the [v2 reference](api-v2.md)
+for available routes and access limits.
 
 ## Integrating pi-ai
 
 The [OpenAPI document](../internal/proxy/v2.openapi.json) describes the
 released surface. Use the existing pool URL, such as
-`https://subrouter.loreland.org/api/v2`. Pass the bearer credential in a
+`https://subrouter.example/api/v2`. Pass the bearer credential in a
 header. Never put the credential in a query string.
 
 1. Read the `data` array from `GET /models`. Group rows by `(api, base_path)`
@@ -122,13 +122,4 @@ Run the controlled tests from the checkout with Go 1.26.11.
 
 ```sh
 go test ./internal/proxy -run '^(TestPi|TestV2)' -count=1
-```
-
-The live test requires a Loreland client environment that already supplies
-`SUBROUTER_TOKEN`. It sends small paid or quota-consuming requests to the
-fixed Loreland endpoint. The account-switch and interrupted-stream tests
-use controlled upstreams so they can force those conditions safely.
-
-```sh
-SUBROUTER_V2_LIVE_ACCEPTANCE=1 go test ./internal/proxy -run '^TestV2AcceptanceLiveLoreland$' -count=1
 ```

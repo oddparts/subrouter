@@ -1,24 +1,21 @@
-# Provider adapter and launcher matrix
+# Provider adapter matrix
 
-Subrouter's server route, native CLI launcher, and live-account validation are
-separate capabilities. A row marked “adapter” means the server can route and
-rewrite that wire protocol; it does not imply that invoking the vendor CLI by
-its ordinary name uses Subrouter.
+Configure the native client with a pool key and the endpoint for its protocol.
 
-| Adapter / account mode | Native launcher or client path | Credential owned by selected router | Upstream auth rewrite | Direct bypass | Stickiness and failover | `sr status` evidence | Hermetic coverage | Live-account evidence |
+| Adapter / account mode | Client path | Credential owned by selected router | Upstream auth rewrite | Direct bypass | Stickiness and failover | `sr status` evidence | Hermetic coverage | Live-account evidence |
 |---|---|---|---|---|---|---|---|---|
-| Codex OAuth and API key | `sr codex`; Responses at `/v1` | Isolated OAuth accounts and API keys | ChatGPT OAuth or OpenAI bearer selected per account; client placeholder removed | Plain `codex` | Per thread; quota, auth, and transport failover across eligible accounts | 5h/7d, reset credits, dollars, and named windows only when exposed | Full routing, credential isolation, retry, and launcher suites | User-tested |
-| Claude OAuth and API key | `sr claude proxy`; Anthropic Messages at router root | Isolated Claude profiles and API keys | Client auth removed; selected bearer and required beta headers added | Plain `claude` | Per conversation; pooled profile failover, with optional pinned launch | Plan, session, weekly, model-specific, and extra windows when exposed | Full routing, profile isolation, retry, and launcher suites | User-tested |
-| Kimi OAuth subscription | `sr kimi` (`proxy` alias); `/kimi/v1/messages` | Isolated managed Kimi profiles | Client auth removed; selected OAuth bearer and Kimi headers added | Plain `kimi` | Pooled per-session failover by default; `--account` is a hard per-launch pin with no account failover | Plan plus reported 5h/weekly/monthly total and code windows; active/ready/recommended state | H1, H2, H3 | User-tested |
-| Kimi API key | `sr kimi` (`proxy` alias); `/kimi/v1/messages` | Labeled API-key accounts | Client auth removed; selected bearer and `x-api-key` added | Plain `kimi` or direct vendor URL | Pooled 429/auth failover by default; `--account` is a hard per-launch pin | Key health; subscription windows only when the default Kimi authority exposes them | H1, H2, H3 | Server route user-tested; distinct-key ownership is label-based |
-| Qwen unified | `sr qwen`; OpenAI client at `/qwen/v1` | Existing subscription and plan accounts | Selected backend credentials and upstream | Plain `qwen` | Subscription-first selection; sticky failover across eligible backends; exact account pins | One Qwen group with separate backend plans and quotas | Mixed-backend generation, streams, and attribution | Requires deployed generation canary |
+| Codex OAuth and API key | Responses at `/v1` | Isolated OAuth accounts and API keys | ChatGPT OAuth or OpenAI bearer selected per account; client placeholder removed | Plain `codex` | Per thread; quota, auth, and transport failover across eligible accounts | 5h/7d, reset credits, dollars, and named windows only when exposed | Routing, credential isolation, and retry suites | User-tested |
+| Claude OAuth and API key | Anthropic Messages at router root or `/claude-code` | Isolated Claude profiles and API keys | Client auth removed; selected bearer and required beta headers added | Plain `claude` | Per conversation; pooled profile failover, with optional account header | Plan, session, weekly, model-specific, and extra windows when exposed | Routing, profile isolation, and retry suites | User-tested |
+| Kimi OAuth subscription | Messages at `/kimi/v1/messages` | Isolated managed Kimi profiles | Client auth removed; selected OAuth bearer and Kimi headers added | Plain `kimi` | Pooled per-session failover by default; an account header can pin a request with no account failover | Plan plus reported 5h/weekly/monthly total and code windows; active/ready/recommended state | H1, H2 | User-tested |
+| Kimi API key | Messages at `/kimi/v1/messages` | Labeled API-key accounts | Client auth removed; selected bearer and `x-api-key` added | Plain `kimi` or direct vendor URL | Pooled 429/auth failover by default; an account header can pin a request | Key health; subscription windows only when the default Kimi authority exposes them | H1, H2 | Server route user-tested; distinct-key ownership is label-based |
+| Qwen unified | OpenAI-compatible client at `/qwen/v1` | Existing subscription and plan accounts | Selected backend credentials and upstream | Plain `qwen` | Subscription-first selection; sticky failover across eligible backends; exact account pins | One Qwen group with separate backend plans and quotas | Mixed-backend generation, streams, and attribution | Requires deployed generation canary |
 | Qwen.ai Plus/Pro OAuth | OpenAI-compatible client at `/qwen-oauth/v1` | Isolated grants from `sr qwen subscription login <label>` | Client auth removed; selected subscription bearer added | Plain `qwen` | Sticky per-session selection; quota/auth failover within the subscription pool | Verified membership and email; quota windows unknown | Device login, refresh rotation, remote import, routing and failover suites | Requires a real subscription login and routed canary after deployment |
 | Qwen Coding Plan API key | OpenAI-compatible client at `/qwen/v1` | Labeled Coding Plan keys | Client auth removed; selected bearer added | Plain `qwen` with its normal provider | Per session; key failover | Key health/model count; quota not inferred | H1, H2 | No live generation canary recorded |
-| Qwen Token Plan, OpenAI protocol | Explicit client at `/qwen-token/v1` | Labeled Token Plan keys; optional per-key console credential is telemetry only | Client auth removed; selected plan bearer added | Plain `qwen` | Pooled key failover by default; `--account` is a hard per-launch pin; pool shared with Anthropic route | Vendor Lite/Standard/Pro, reported 5h/7d windows, login-needed state, active/recommended | H1, H2, H3 | Account and console status user-tested; native generation canary required after deployment |
+| Qwen Token Plan, OpenAI protocol | Explicit client at `/qwen-token/v1` | Labeled Token Plan keys; optional per-key console credential is telemetry only | Client auth removed; selected plan bearer added | Plain `qwen` | Pooled key failover by default; an account header can pin a request; pool shared with Anthropic route | Vendor Lite/Standard/Pro, reported 5h/7d windows, login-needed state, active/recommended | H1, H2 | Account and console status user-tested; generation canary required after deployment |
 | Qwen Token Plan, Anthropic protocol | Anthropic client at `/qwen-anthropic` | Same Token Plan pool as OpenAI route | Client auth removed; selected plan bearer and Anthropic version added | Direct vendor Anthropic endpoint | Same sticky account and exhaustion state as `/qwen-token` | Same shared account and console telemetry | H1, H2 | No live generation canary recorded |
-| Antigravity / AGY OAuth | `sr agy` routed native launcher; server route `/antigravity` | Isolated server OAuth accounts imported with `sr agy add <label>` | `CLOUD_CODE_URL` points AGY at a short-lived local relay; relay replaces client auth with the selected router OAuth bearer | Plain `agy` | Server-side pooled selection/failover is per session and model-family aware; `--account` is a hard pin | Verified email and plan when exposed; independent Gemini and Claude/GPT quota families; ready/active/error | H1, H2, H3, H4 | Shadow proved two identities, pinned and pooled real 2xx Gemini generations via the daily consumer Cloud Code endpoint |
+| Antigravity / AGY OAuth | Cloud Code at `/antigravity` | Isolated server OAuth accounts imported with `sr agy add <label>` | Subrouter supplies the selected Google OAuth bearer | Plain `agy` | Server-side pooled selection/failover is per session and model-family aware; an account header can pin a request | Verified email and plan when exposed; independent Gemini and Claude/GPT quota families; ready/active/error | H1, H2, H3 | Shadow proved two identities, pinned and pooled real 2xx Gemini generations via the daily consumer Cloud Code endpoint |
 | Grok API key | OpenAI-compatible client at `/grok/v1` | Labeled xAI keys | Client auth removed; selected bearer added | Direct xAI URL | Per session; key failover | Key health/model count; quota not inferred | H1, H2 | No live-account canary recorded |
-| Grok OAuth subscription | OpenAI-compatible client at `/grok/v1` | Router-managed Grok OAuth credential | Client auth removed; OAuth bearer plus CLI subscription headers added | Direct Grok CLI | Sticky session; current OAuth source is one login, while API keys can remain alternates | Stored/auth error and active session; no quota claim | H1, H4 | No live-account canary recorded |
+| Grok OAuth subscription | OpenAI-compatible client at `/grok/v1` | Router-managed Grok OAuth credential | Client auth removed; OAuth bearer plus CLI subscription headers added | Direct Grok CLI | Sticky session; current OAuth source is one login, while API keys can remain alternates | Stored/auth error and active session; no quota claim | H1, H3 | No live-account canary recorded |
 | OpenRouter API key | OpenAI-compatible client at `/openrouter/v1` | Labeled OpenRouter keys | Client auth removed; selected bearer added | Direct OpenRouter URL | Per session; key failover | Key health and vendor credit data when `/key` exposes it | H1, H2 | No auditable in-repository live canary recorded |
 | DeepSeek API key | OpenAI-compatible client at `/deepseek/v1` | Labeled DeepSeek keys | Client auth removed; selected bearer added | Direct DeepSeek URL | Per session; key failover | Key health/model count; quota not inferred | H1, H2 | No live-account canary recorded |
 | Together API key | OpenAI-compatible client at `/together/v1` | Labeled Together keys | Client auth removed; selected bearer added | Direct Together URL | Per session; key failover | Key health/model count; quota not inferred | H1, H2 | No live-account canary recorded |
@@ -37,62 +34,10 @@ Hermetic coverage key:
   `internal/proxy/qwen_failover_test.go` and
   `internal/proxy/keyed_credential_failover_test.go` prove account ownership,
   sticky placement, 429/auth failover, and the shared Token Plan pool.
-- **H3 — native launch:** `cmd/subrouter/sr_native_proxy_test.go` proves local
-  relay composition, credential scrubbing, process-only Kimi/Qwen routing,
-  system-policy refusal, direct-home preservation, and strict per-launch pins.
-- **H4 — OAuth lifecycle and quota:** `internal/proxy/oauth_source_test.go`,
+- **H3 — OAuth lifecycle and quota:** `internal/proxy/oauth_source_test.go`,
   `internal/proxy/scoreaccounts_test.go`, and provider-store/usage tests prove
   refresh behavior, verified telemetry, model-family isolation, and safe
   handling of missing quota buckets.
-
-## Native launcher boundary
-
-The dedicated launchers are explicit `sr` commands while the plain vendor
-commands remain direct:
-
-```text
-sr codex
-sr claude proxy
-sr kimi
-sr qwen
-```
-
-The older `sr kimi proxy` and `sr qwen proxy` spellings remain aliases. Kimi
-and Qwen default to the router's pooled scheduler. A leading
-`--account <selector>` pins only that launched child to the exact account and
-disables account failover; bare `--account` opens a pinned picker. The option is
-wrapper-owned only before the first vendor argument or `--`, so vendor arguments
-remain unambiguous. None of these choices changes the global recommendation.
-
-Kimi and Qwen launchers preserve their normal session stores. Kimi uses its
-documented in-memory model override and forces that model for resumed sessions.
-Qwen uses a temporary highest-precedence provider overlay because saved
-`modelProviders` outrank a simple base-URL environment variable. It refuses to
-run when an existing system policy is configured rather than masking that
-policy. The overlay disables Qwen's `/auth` and `/model` provider switches and
-shadows direct Alibaba credentials with non-secret process sentinels.
-
-AGY exposes `CLOUD_CODE_URL` as a supported endpoint override. `sr agy` uses
-that override to send Cloud Code requests through a short-lived local relay;
-the relay injects the server-selected isolated OAuth credential, so account
-pooling, quota-aware stickiness, refresh, and bounded failover work like the
-other routed clients. Imports, identity verification, and read-only status
-remain available through the same managed inventory. The local AGY login is
-only needed for CLI startup; plain `agy` remains direct and unaffected.
-
-Pooled native-launcher account affinity for new sessions is
-provider-and-working-directory scoped. Kimi's workspace-relative `--continue`
-operations keep that same affinity; Qwen deliberately rejects continue and
-resume operations. An explicit Kimi session ID is instead provider-and-session
-scoped, so it retains one router assignment across working directories without
-inspecting or persisting vendor session files. A hard-pinned launch carries the
-forced account only through the short-lived local relay and uses an
-account-scoped session identity. The router never falls back
-to a different account, parallel pins do not fight over one assignment, and a
-pin does not replace the corresponding pooled session assignment.
-
-Before starting the child, every native launcher performs an authenticated
-`HEAD` preflight against the exact data-plane root.
 
 ## Remote OAuth ownership
 
@@ -107,9 +52,8 @@ Implemented and hermetically tested, but without an auditable in-repository
 live-account canary, are OpenRouter, Grok, DeepSeek, Together, Fireworks,
 OpenCode Zen, Z.AI, Qwen Coding Plan, the Qwen Token Plan Anthropic protocol,
 and declared custom OpenAI-compatible routes. Operators with those accounts
-are invited to run an exact routed canary and record a credential-free result
-or artifact reference.
+are invited to run an exact routed canary and record a credential-free result.
 
-Live validation should be recorded only after a real request crosses the exact
-launcher and selected router. A successful status probe or local vendor login
+Live validation should be recorded only after a real request crosses the configured
+client and selected router. A successful status probe or local vendor login
 does not count as a routed generation canary.

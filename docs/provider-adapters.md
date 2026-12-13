@@ -10,7 +10,7 @@ chosen route, or use the [v2 catalog](pi.md) for clients that support it.
 | Claude OAuth, setup tokens, and API keys | Messages at the server root or `/claude-code` | `sr add claude` or `sr add-key --provider claude`. See [Claude Code](claude-code-models.md). |
 | Qwen.ai subscriptions and Alibaba plans | OpenAI-compatible at `/qwen/v1` | See [Qwen accounts and quota](qwen.md). |
 | Kimi OAuth and API keys | Messages at `/kimi/v1/messages` | `sr kimi login <label>` or `sr add-key --provider kimi`. |
-| Antigravity Google OAuth | Cloud Code at `/antigravity` | `sr agy add <label>`. See [Antigravity](antigravity.md). |
+| Antigravity Google OAuth | Cloud Code at `/antigravity` | `sr agy add <label> --credential-file <path>`. See [Antigravity](antigravity.md). |
 | Grok OAuth and API keys | OpenAI-compatible at `/grok/v1` | `sr add grok` for local subscription enrollment or `sr add-key --provider grok`. |
 | OpenRouter, DeepSeek, Together, Fireworks, OpenCode Zen, and Z.AI API keys | OpenAI-compatible at `/<provider>/v1` | `sr add-key --provider <name>`. Use `opencode-zen` for OpenCode Zen. |
 

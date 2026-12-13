@@ -1,14 +1,11 @@
 package antigravity
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -145,17 +142,10 @@ func TestParseCredentialUnwrapsTheKeyringEnvelope(t *testing.T) {
 	}
 }
 
-// stubOAuthClients fixes the candidate list for a refresh test and clears the
-// working-pair cache, restoring both afterwards.
-func stubOAuthClients(t *testing.T, clients ...oauthClient) {
+func stubOAuthClient(t *testing.T, client oauthClient) {
 	t.Helper()
-	restore := oauthClientsForRefresh
-	oauthClientsForRefresh = func() []oauthClient { return clients }
-	workingClient.Store(nil)
-	t.Cleanup(func() {
-		oauthClientsForRefresh = restore
-		workingClient.Store(nil)
-	})
+	t.Setenv("SUBROUTER_ANTIGRAVITY_CLIENT_ID", client.id)
+	t.Setenv("SUBROUTER_ANTIGRAVITY_CLIENT_SECRET", client.secret)
 }
 
 func stubTokenURL(t *testing.T, server *httptest.Server) {
@@ -188,7 +178,7 @@ func TestRefreshCredentialExchangesTheRefreshToken(t *testing.T) {
 	}))
 	defer server.Close()
 	stubTokenURL(t, server)
-	stubOAuthClients(t, oauthClient{id: "test-client-id", secret: "test-client-secret"})
+	stubOAuthClient(t, oauthClient{id: "test-client-id", secret: "test-client-secret"})
 
 	refreshed, err := RefreshCredential(context.Background(), server.Client(),
 		CredentialInfo{AccessToken: "stale", RefreshToken: "rt", IDToken: "old-id"}, reference)
@@ -237,7 +227,7 @@ func TestRefreshCredentialDoesNotReplaySecretsAcrossRedirects(t *testing.T) {
 	}))
 	defer redirector.Close()
 	stubTokenURL(t, redirector)
-	stubOAuthClients(t, oauthClient{id: "client-id", secret: "client-secret"})
+	stubOAuthClient(t, oauthClient{id: "client-id", secret: "client-secret"})
 
 	_, err := RefreshCredential(t.Context(), redirector.Client(), CredentialInfo{RefreshToken: "refresh-secret"}, reference)
 	if err == nil || !strings.Contains(err.Error(), "308") {
@@ -260,7 +250,7 @@ func TestRefreshCredentialAdoptsARotatedRefreshToken(t *testing.T) {
 	}))
 	defer server.Close()
 	stubTokenURL(t, server)
-	stubOAuthClients(t, oauthClient{id: "test-client-id", secret: "test-client-secret"})
+	stubOAuthClient(t, oauthClient{id: "test-client-id", secret: "test-client-secret"})
 
 	refreshed, err := RefreshCredential(context.Background(), server.Client(),
 		CredentialInfo{RefreshToken: "original"}, reference)
@@ -281,7 +271,7 @@ func TestRefreshCredentialSurfacesInvalidGrant(t *testing.T) {
 	}))
 	defer server.Close()
 	stubTokenURL(t, server)
-	stubOAuthClients(t, oauthClient{id: "test-client-id", secret: "test-client-secret"})
+	stubOAuthClient(t, oauthClient{id: "test-client-id", secret: "test-client-secret"})
 
 	_, err := RefreshCredential(context.Background(), server.Client(), CredentialInfo{RefreshToken: "dead"}, reference)
 	if err == nil {
@@ -305,7 +295,7 @@ func TestRefreshCredentialRejectsAnEmptyAccessToken(t *testing.T) {
 	}))
 	defer server.Close()
 	stubTokenURL(t, server)
-	stubOAuthClients(t, oauthClient{id: "test-client-id", secret: "test-client-secret"})
+	stubOAuthClient(t, oauthClient{id: "test-client-id", secret: "test-client-secret"})
 
 	if _, err := RefreshCredential(context.Background(), server.Client(), CredentialInfo{RefreshToken: "rt"}, reference); err == nil {
 		t.Fatal("a 200 with no access token must be rejected")
@@ -315,133 +305,8 @@ func TestRefreshCredentialRejectsAnEmptyAccessToken(t *testing.T) {
 // The CLI binary carries more than one OAuth client and does not record which
 // one a credential was issued to, so a rejection of the client — not of the
 // credential — must advance to the next candidate.
-func TestRefreshCredentialTriesTheNextClientOnInvalidClient(t *testing.T) {
-	var attempts []string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if err := r.ParseForm(); err != nil {
-			t.Errorf("ParseForm failed: %v", err)
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		attempts = append(attempts, r.Form.Get("client_id"))
-		if r.Form.Get("client_secret") == "wrong-secret" {
-			w.WriteHeader(http.StatusUnauthorized)
-			// What Google actually returns for a known id with a wrong secret.
-			_, _ = w.Write([]byte(`{"error":"unauthorized_client","error_description":"Unauthorized"}`))
-			return
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "fresh-access", "expires_in": 3600})
-	}))
-	defer server.Close()
-	stubTokenURL(t, server)
-	stubOAuthClients(t,
-		oauthClient{id: "wrong-client", secret: "wrong-secret"},
-		oauthClient{id: "right-client", secret: "right-secret"},
-	)
-
-	refreshed, err := RefreshCredential(context.Background(), server.Client(), CredentialInfo{RefreshToken: "rt"}, reference)
-	if err != nil {
-		t.Fatalf("refresh failed: %v", err)
-	}
-	if refreshed.AccessToken != "fresh-access" {
-		t.Fatalf("AccessToken = %q, want the refreshed value", refreshed.AccessToken)
-	}
-	if len(attempts) != 2 || attempts[0] != "wrong-client" || attempts[1] != "right-client" {
-		t.Fatalf("attempts = %v, want the wrong client tried once then the right one", attempts)
-	}
-
-	// The working pair is cached, so the next refresh presents it first
-	// instead of re-paying the failed attempt.
-	attempts = nil
-	if _, err := RefreshCredential(context.Background(), server.Client(), CredentialInfo{RefreshToken: "rt"}, reference); err != nil {
-		t.Fatalf("second refresh failed: %v", err)
-	}
-	if len(attempts) != 1 || attempts[0] != "right-client" {
-		t.Fatalf("attempts = %v, want only the cached working client", attempts)
-	}
-}
-
-// invalid_grant is about the credential, not the client. Retrying it against
-// every candidate would multiply a terminal failure into one per client.
-func TestRefreshCredentialDoesNotRetryInvalidGrantAcrossClients(t *testing.T) {
-	var attempts int
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		attempts++
-		w.WriteHeader(http.StatusBadRequest)
-		_, _ = w.Write([]byte(`{"error":"invalid_grant","error_description":"Token has been expired or revoked."}`))
-	}))
-	defer server.Close()
-	stubTokenURL(t, server)
-	stubOAuthClients(t,
-		oauthClient{id: "first", secret: "first-secret"},
-		oauthClient{id: "second", secret: "second-secret"},
-	)
-
-	_, err := RefreshCredential(context.Background(), server.Client(), CredentialInfo{RefreshToken: "dead"}, reference)
-	if err == nil {
-		t.Fatal("a 400 invalid_grant must be an error")
-	}
-	if !strings.Contains(err.Error(), "invalid_grant") {
-		t.Fatalf("error %q must carry invalid_grant so the proxy marks the account for re-auth", err)
-	}
-	if attempts != 1 {
-		t.Fatalf("attempts = %d, want exactly one: invalid_grant is terminal for the credential", attempts)
-	}
-}
-
-func TestPrepareManagedCredentialDiscoversClientAcrossInvalidGrant(t *testing.T) {
-	var attempts []string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if err := r.ParseForm(); err != nil {
-			t.Fatal(err)
-		}
-		attempts = append(attempts, r.Form.Get("client_id"))
-		if r.Form.Get("client_id") == "old-client" {
-			w.WriteHeader(http.StatusBadRequest)
-			_, _ = w.Write([]byte(`{"error":"invalid_grant"}`))
-			return
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "fresh", "refresh_token": "rotated", "expires_in": 3600})
-	}))
-	defer server.Close()
-	stubTokenURL(t, server)
-	stubOAuthClients(t,
-		oauthClient{id: "old-client", secret: "old-secret"},
-		oauthClient{id: "current-client", secret: "current-secret"},
-	)
-
-	credential, err := PrepareManagedCredential(context.Background(), server.Client(), CredentialInfo{RefreshToken: "rt"}, reference)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(attempts) != 2 || credential.OAuthClientID != "current-client" || credential.OAuthClientSecret != "current-secret" || credential.RefreshToken != "rotated" {
-		t.Fatalf("prepared credential attempts=%v client=%q secret=%q refresh=%q", attempts, credential.OAuthClientID, credential.OAuthClientSecret, credential.RefreshToken)
-	}
-}
-
-func TestRefreshCredentialUsesCachedClientBeforeDiscoveringCandidates(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "fresh", "expires_in": 3600})
-	}))
-	defer server.Close()
-	stubTokenURL(t, server)
-	discoveryCalls := 0
-	restore := oauthClientsForRefresh
-	oauthClientsForRefresh = func() []oauthClient { discoveryCalls++; return nil }
-	workingClient.Store(&oauthClient{id: "cached", secret: "cached-secret"})
-	t.Cleanup(func() { oauthClientsForRefresh = restore; workingClient.Store(nil) })
-	if _, err := RefreshCredential(context.Background(), server.Client(), CredentialInfo{RefreshToken: "rt"}, reference); err != nil {
-		t.Fatal(err)
-	}
-	if discoveryCalls != 0 {
-		t.Fatalf("candidate discovery ran %d times with a working cached client", discoveryCalls)
-	}
-}
-
-// With no installed CLI and no configured client there is nothing to refresh
-// with; the error must say so rather than reporting an upstream failure.
 func TestRefreshCredentialReportsWhenNoClientIsAvailable(t *testing.T) {
-	stubOAuthClients(t)
+	stubOAuthClient(t, oauthClient{})
 	_, err := RefreshCredential(context.Background(), nil, CredentialInfo{RefreshToken: "rt"}, reference)
 	if err == nil {
 		t.Fatal("refresh with no available OAuth client must fail")
@@ -451,60 +316,6 @@ func TestRefreshCredentialReportsWhenNoClientIsAvailable(t *testing.T) {
 	}
 }
 
-// The binary scan must find every client id and secret the CLI carries and
-// pair each id with each secret, because the binary does not record which
-// belong together.
-func TestOAuthClientsFromBinaryExtractsTheCrossProduct(t *testing.T) {
-	// The fixture values are assembled at run time so the source carries no
-	// string shaped like a real Google client id or secret; committing one,
-	// even a fake, trips push protection.
-	idSuffix := ".apps.googleusercontent" + ".com"
-	idOne := "1111111111111-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" + idSuffix
-	idTwo := "2222222222222-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" + idSuffix
-	secretOne := "GOCSPX-" + "fakeSecretOne000000000000000"
-	secretTwo := "GOCSPX-" + "fakeSecretTwo000000000000000"
-	binary := bytes.Join([][]byte{
-		[]byte("padding\x00" + idOne + "\x00"),
-		[]byte(secretOne),
-		[]byte(idTwo),
-		[]byte(secretTwo + "\x00tail"),
-		[]byte(idOne),
-	}, []byte("noise"))
-	path := filepath.Join(t.TempDir(), "agy")
-	if err := os.WriteFile(path, binary, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	clients := oauthClientsFromBinary(path)
-	if len(clients) != 4 {
-		t.Fatalf("got %d candidates, want 2 ids x 2 secrets = 4: %+v", len(clients), clients)
-	}
-	seen := make(map[oauthClient]bool)
-	for _, client := range clients {
-		seen[client] = true
-	}
-	for _, want := range []oauthClient{
-		{idOne, secretOne},
-		{idOne, secretTwo},
-		{idTwo, secretOne},
-		{idTwo, secretTwo},
-	} {
-		if !seen[want] {
-			t.Fatalf("candidate %+v missing from %+v", want, clients)
-		}
-	}
-}
-
-func TestOAuthClientsFromBinaryHandlesAMissingBinary(t *testing.T) {
-	if clients := oauthClientsFromBinary(filepath.Join(t.TempDir(), "absent")); clients != nil {
-		t.Fatalf("got %+v, want no candidates for a missing binary", clients)
-	}
-	if clients := oauthClientsFromBinary(""); clients != nil {
-		t.Fatalf("got %+v, want no candidates without a binary path", clients)
-	}
-}
-
-// An explicitly configured client wins over the binary scan, and a half-set
-// pair is ignored rather than presented upstream.
 func TestOAuthClientFromEnvRequiresBothValues(t *testing.T) {
 	t.Setenv("SUBROUTER_ANTIGRAVITY_CLIENT_ID", "env-id")
 	t.Setenv("SUBROUTER_ANTIGRAVITY_CLIENT_SECRET", "env-secret")
@@ -516,5 +327,24 @@ func TestOAuthClientFromEnvRequiresBothValues(t *testing.T) {
 	t.Setenv("SUBROUTER_ANTIGRAVITY_CLIENT_SECRET", "")
 	if _, ok := oauthClientFromEnv(); ok {
 		t.Fatal("a client id without a secret must not be used")
+	}
+}
+
+func TestRefreshCredentialUsesTheImportedClientBinding(t *testing.T) {
+	credential, err := ParseCredential([]byte(`{"token":{"refresh_token":"fixture"},"oauth_client_id":"bound","oauth_client_secret":"fixture"}`), "test", reference)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stubOAuthClient(t, oauthClient{id: "configured", secret: "fixture"})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.FormValue("client_id") != "bound" {
+			t.Error("refresh did not use the imported OAuth client")
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "fixture", "expires_in": 3600})
+	}))
+	defer server.Close()
+	stubTokenURL(t, server)
+	if _, err := RefreshCredential(t.Context(), server.Client(), credential, reference); err != nil {
+		t.Fatal(err)
 	}
 }

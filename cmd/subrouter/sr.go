@@ -132,7 +132,7 @@ Advanced setup:
 Provider accounts:
   sr claude             Manage Claude accounts
   sr antigravity        Manage Antigravity accounts
-  sr agy add <label>    Enroll the current AGY Google login
+  sr agy add <label> --credential-file <path>  Enroll an Antigravity OAuth account
 
   sr server             Legacy form of sr remote
   sr server add <name> --url <url> [--default]

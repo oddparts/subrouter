@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
+	"os"
 	"strings"
 	"time"
 
@@ -11,13 +13,12 @@ import (
 	"oddparts.dev/subrouter/internal/proxy"
 )
 
-const antigravityManagementHelp = `Usage: sr agy add <label>
+const antigravityManagementHelp = `Usage: sr agy add <label> --credential-file <path>
        sr agy list
        sr agy remove <label>
 
-Use 'sr agy add <label>' to enroll the current 'agy' Google login into the
-selected Subrouter pool. Repeat after signing into each account. Use 'sr status'
-for quota and use plain 'agy' for inference.
+Enroll a Google OAuth credential from a file into the selected pool.
+Use 'sr status' for quota and plain 'agy' for inference.
 `
 
 func (r srRunner) antigravityManage(ctx context.Context, args []string) error {
@@ -28,20 +29,13 @@ func (r srRunner) antigravityManage(ctx context.Context, args []string) error {
 	store := &agentantigravity.Store{}
 	switch args[0] {
 	case "add", "import":
-		if len(args) != 2 {
-			return fmt.Errorf("usage: sr agy add <label>")
-		}
-		credential, ok, err := agentantigravity.ReadLocalCredential(ctx, time.Now())
+		grant, err := antigravityEnrollmentGrant(args)
 		if err != nil {
-			return fmt.Errorf("read current agy login: %w", err)
+			return err
 		}
-		if !ok {
-			return fmt.Errorf("plain agy is not logged in; sign in with 'agy', then rerun 'sr agy add %s'", strings.TrimSpace(args[1]))
-		}
-		grant := credential
-		credential, err = agentantigravity.PrepareManagedCredential(ctx, r.client, credential, time.Now())
+		credential, err := agentantigravity.RefreshCredential(ctx, r.client, grant, time.Now())
 		if err != nil {
-			return fmt.Errorf("validate current agy login before import: %w", err)
+			return fmt.Errorf("validate Antigravity OAuth credential: %w", err)
 		}
 		var acct baseaccount.Account
 		err = proxy.PublishAccountDiskMutation(ctx, r.store.StoreDir(), func() (bool, error) {
@@ -98,20 +92,13 @@ func (r srRunner) antigravityRemote(ctx context.Context, server srServerConfig, 
 	}
 	switch args[0] {
 	case "add", "import":
-		if len(args) != 2 {
-			return fmt.Errorf("usage: sr agy add <label>")
-		}
-		credential, ok, err := agentantigravity.ReadLocalCredential(ctx, time.Now())
+		grant, err := antigravityEnrollmentGrant(args)
 		if err != nil {
-			return fmt.Errorf("read current agy login: %w", err)
+			return err
 		}
-		if !ok {
-			return fmt.Errorf("plain agy is not logged in; sign in with 'agy', then rerun 'sr agy add %s'", strings.TrimSpace(args[1]))
-		}
-		grant := credential
-		credential, err = agentantigravity.PrepareManagedCredential(ctx, r.client, credential, time.Now())
+		credential, err := agentantigravity.RefreshCredential(ctx, r.client, grant, time.Now())
 		if err != nil {
-			return fmt.Errorf("validate current agy login before import: %w", err)
+			return fmt.Errorf("validate Antigravity OAuth credential: %w", err)
 		}
 		credential = antigravityRemoteImportCredential(credential, grant)
 		if err := r.uploadServerAntigravityAccount(ctx, server, args[1], credential); err != nil {
@@ -150,9 +137,29 @@ func (r srRunner) antigravityRemote(ctx context.Context, server srServerConfig, 
 	}
 }
 
+func antigravityEnrollmentGrant(args []string) (agentantigravity.CredentialInfo, error) {
+	if len(args) != 4 || args[2] != "--credential-file" || args[3] == "" {
+		return agentantigravity.CredentialInfo{}, fmt.Errorf("usage: sr agy add <label> --credential-file <path>")
+	}
+	file, err := os.Open(args[3])
+	if err != nil {
+		return agentantigravity.CredentialInfo{}, fmt.Errorf("open Antigravity credential file: %w", err)
+	}
+	defer file.Close()
+	const maxCredentialBytes = 64 << 10
+	body, err := io.ReadAll(io.LimitReader(file, maxCredentialBytes+1))
+	if err != nil {
+		return agentantigravity.CredentialInfo{}, fmt.Errorf("read Antigravity credential file: %w", err)
+	}
+	if len(body) > maxCredentialBytes {
+		return agentantigravity.CredentialInfo{}, fmt.Errorf("Antigravity credential file exceeds %d bytes", maxCredentialBytes)
+	}
+	return agentantigravity.ParseCredential(body, "Antigravity credential file", time.Now())
+}
+
 func antigravityRemoteImportCredential(prepared, original agentantigravity.CredentialInfo) agentantigravity.CredentialInfo {
 	// Preserve the submitted grant for server-side duplicate detection while
-	// carrying the OAuth client binding discovered during local validation. The
+	// carrying the OAuth client binding used during local validation. The
 	// server independently refresh-attests this original grant before storage.
 	prepared.RefreshToken = original.RefreshToken
 	return prepared

@@ -23,9 +23,7 @@ type CredentialInfo struct {
 	TokenType    string
 	Scope        string
 	// OAuthClientID and OAuthClientSecret bind an imported refresh-token chain
-	// to the public installed-app client that issued it. The AGY Keychain blob
-	// omits this association, so import discovers it once and persists it with
-	// the managed profile; a router need not have the same CLI binary installed.
+	// to the installed-app client that issued it.
 	OAuthClientID     string `json:"oauth_client_id,omitempty"`
 	OAuthClientSecret string `json:"oauth_client_secret,omitempty"`
 	// ExpiresAt is when the access token stops being accepted. Zero means the
@@ -49,14 +47,16 @@ const keyringBase64Prefix = "go-keyring-base64:"
 // The CLI self-updates in the background, so accepting both is what keeps a
 // stored credential readable across an update rather than a hedge.
 type credentialPayload struct {
-	AccessToken  string          `json:"access_token"`
-	RefreshToken string          `json:"refresh_token"`
-	IDToken      string          `json:"id_token"`
-	TokenType    string          `json:"token_type"`
-	Scope        string          `json:"scope"`
-	Expiry       string          `json:"expiry"`
-	ExpiryDate   json.RawMessage `json:"expiry_date"`
-	ExpiresIn    int64           `json:"expires_in"`
+	AccessToken       string          `json:"access_token"`
+	RefreshToken      string          `json:"refresh_token"`
+	IDToken           string          `json:"id_token"`
+	TokenType         string          `json:"token_type"`
+	Scope             string          `json:"scope"`
+	Expiry            string          `json:"expiry"`
+	ExpiryDate        json.RawMessage `json:"expiry_date"`
+	ExpiresIn         int64           `json:"expires_in"`
+	OAuthClientID     string          `json:"oauth_client_id"`
+	OAuthClientSecret string          `json:"oauth_client_secret"`
 }
 
 // ParseCredential decodes a stored Antigravity credential. source names where
@@ -68,7 +68,9 @@ func ParseCredential(body []byte, source string, _ time.Time) (CredentialInfo, e
 	// The current CLI nests the oauth2.Token under "token" next to an
 	// "auth_method" marker; earlier versions persisted the token flat.
 	var envelope struct {
-		Token json.RawMessage `json:"token"`
+		Token             json.RawMessage `json:"token"`
+		OAuthClientID     string          `json:"oauth_client_id"`
+		OAuthClientSecret string          `json:"oauth_client_secret"`
 	}
 	if err := json.Unmarshal(body, &envelope); err == nil && len(envelope.Token) > 0 {
 		body = envelope.Token
@@ -81,11 +83,17 @@ func ParseCredential(body []byte, source string, _ time.Time) (CredentialInfo, e
 		return CredentialInfo{}, fmt.Errorf("%s from %s (bytes=%d): no access or refresh token", unreadableCredentialPhrase, source, len(body))
 	}
 	credential := CredentialInfo{
-		AccessToken:  payload.AccessToken,
-		RefreshToken: payload.RefreshToken,
-		IDToken:      payload.IDToken,
-		TokenType:    payload.TokenType,
-		Scope:        payload.Scope,
+		AccessToken:       payload.AccessToken,
+		RefreshToken:      payload.RefreshToken,
+		IDToken:           payload.IDToken,
+		TokenType:         payload.TokenType,
+		Scope:             payload.Scope,
+		OAuthClientID:     payload.OAuthClientID,
+		OAuthClientSecret: payload.OAuthClientSecret,
+	}
+	if credential.OAuthClientID == "" && credential.OAuthClientSecret == "" {
+		credential.OAuthClientID = envelope.OAuthClientID
+		credential.OAuthClientSecret = envelope.OAuthClientSecret
 	}
 	expiry, err := payload.expiresAt()
 	if err != nil {
@@ -102,7 +110,7 @@ func (p credentialPayload) expiresAt() (time.Time, error) {
 	if raw := strings.TrimSpace(p.Expiry); raw != "" {
 		parsed, err := time.Parse(time.RFC3339, raw)
 		if err != nil {
-			return time.Time{}, fmt.Errorf("expiry %q is not RFC 3339: %w", raw, err)
+			return time.Time{}, errors.New("expiry is not RFC 3339")
 		}
 		return parsed.UTC(), nil
 	}
@@ -139,7 +147,7 @@ func parseEpochMillis(raw json.RawMessage) (int64, error) {
 		return 0, nil
 	}
 	if err := json.Unmarshal([]byte(text), &millis); err != nil {
-		return 0, fmt.Errorf("expiry_date %q is not an epoch-millisecond value", text)
+		return 0, errors.New("expiry_date is not an epoch-millisecond value")
 	}
 	return millis, nil
 }

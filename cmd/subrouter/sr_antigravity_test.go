@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -54,5 +55,22 @@ func TestSRAGYListsAccountsOnSelectedServer(t *testing.T) {
 	}
 	if got := out.String(); got != "google (antigravity-subscription:google)\n" {
 		t.Fatalf("AGY account list = %q", got)
+	}
+}
+
+func TestSRAGYEnrollmentRequiresExplicitCredentialFile(t *testing.T) {
+	if _, err := antigravityEnrollmentGrant([]string{"add", "work"}); err == nil || !strings.Contains(err.Error(), "--credential-file") {
+		t.Fatal("expected enrollment to require a credential file")
+	}
+	path := filepath.Join(t.TempDir(), "credential.json")
+	if err := os.WriteFile(path, []byte(`{"refresh_token":"fixture","oauth_client_id":"client","oauth_client_secret":"fixture"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	grant, err := antigravityEnrollmentGrant([]string{"add", "work", "--credential-file", path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if grant.RefreshToken == "" || grant.OAuthClientID != "client" || grant.OAuthClientSecret == "" {
+		t.Fatal("the credential file did not supply the grant and its client binding")
 	}
 }

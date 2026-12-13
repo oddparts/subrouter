@@ -7,12 +7,19 @@ endpoints in API-key mode use the Gemini API.
 
 ## Enroll accounts
 
-1. Sign in to a Google account using `agy`.
-2. Run `sr agy add <label>` with the intended server selected. This imports
-   the current AGY login into the selected server. On macOS, the client
-   reads that login from Keychain during enrollment.
-3. Sign in to the next account and repeat with a different label.
-4. Run `sr status` and confirm each verified email appears as its own profile.
+Select the target Subrouter server, then import an OAuth credential file:
+
+```sh
+sr agy add <label> --credential-file <path>
+```
+
+The JSON must contain a refresh token issued for Antigravity. Supply
+`oauth_client_id` and `oauth_client_secret` for the OAuth client that issued
+the grant. You can also set `SUBROUTER_ANTIGRAVITY_CLIENT_ID` and
+`SUBROUTER_ANTIGRAVITY_CLIENT_SECRET` in the enrollment environment.
+Subrouter validates the grant and stores its client binding with the account.
+
+Use a different label for each grant. Run `sr status` to inspect the pool.
 
 ## Routing and quota
 

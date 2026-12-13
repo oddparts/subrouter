@@ -26,18 +26,13 @@ install -m 0755 subrouter_0.2.0-oddparts.1_darwin_arm64 ~/.local/bin/subrouter
 Reinstall with the same Go command to update a Go-managed install. Release
 binaries can use `subrouter update --check`, `subrouter update` and
 `subrouter rollback`. For an Odd Parts prerelease, select the tag explicitly:
-`subrouter update --version v0.2.0-oddparts.1`. Forgejo release binaries use
-their private repository.
+`subrouter update --version v0.2.0-oddparts.1`.
 For authenticated updates, use a repository read credential in
 `~/.config/subrouter/release-token` with mode `0600`. To select a different
 repository, set `SUBROUTER_RELEASE_SOURCE` and, if needed, set
-`SUBROUTER_RELEASE_TOKEN_FILE` to its read credential path. Existing users with
-the old per-user macOS updater can unload
-`ai.manaflow.subrouter-cli-autoupdate` and switch to the Go updater.
-
+`SUBROUTER_RELEASE_TOKEN_FILE` to its read credential path.
 Configure the client with `subrouter server add <name> --url <server-url>`.
-Run this on the client machine. Install or update the shared server through its
-Ansible role.
+Run this on the client machine. See [container upgrades](upgrades.md) when updating a shared server.
 
 ## Build from a checkout
 
@@ -76,4 +71,4 @@ The shared workflow triggers on the tag at each forge.
 The Forgejo job builds and tests the server image from the tagged checkout.
 It publishes the release with the immutable
 image digest in its notes. The GitHub job publishes client binaries and
-checksums. Ansible uses the digest from the internal release for a rollout.
+checksums. Pin the image digest when deploying a server.

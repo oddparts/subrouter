@@ -1,52 +1,35 @@
 # Subrouter
 
-Subrouter is a local AI coding-agent proxy. It routes traffic across Codex accounts with sticky conversation-to-account assignment so cached context stays useful.
+Subrouter shares subscriptions across coding harnesses, gives clients access
+to models from multiple providers, and automatically balances quota across
+eligible accounts. Separate pools let workloads use different accounts and
+billing rules.
 
-## Goals
+See the [product design](docs/product-design.md) for supported deployments and
+the workflows a change must preserve.
 
-- Run fast on a Mac Mini.
-- Forward requests with normal Go reverse-proxy behavior, including headers and streaming responses.
-- Support subscription accounts first, API keys second.
-- Keep each conversation pinned to one account.
-- Pick a fresh account for a new conversation based on available rate-limit headroom.
-- Provide the Codex account manager and daemon in one Go binary.
+## Run Subrouter
 
-## Install
+Use the release container for a shared server. The [Compose example](deploy/docker/README.md)
+starts an account pool with persistent state and file-backed credentials.
+See [production readiness](docs/production.md) for authentication, health
+checks, and upgrades.
 
-With Go installed:
+For direct local use, run the binary on loopback:
 
 ```sh
-go install oddparts.dev/subrouter/cmd/subrouter@v0.2.0-oddparts.1
+subrouter serve --addr 127.0.0.1:31415
 ```
 
-Or download the macOS or Linux binary and its checksum from a published
-release. See [builds and releases](docs/releases.md) for installation,
-updates, and builds from a checkout. The `subrouter` executable accepts the
-commands documented here as `sr`. Existing `sr` and `cx` aliases also work.
+Install the client from a release or with Go. See [builds and releases](docs/releases.md)
+for the available binaries and update commands. The `subrouter` executable
+accepts the commands documented as `sr`.
 
-### Local macOS daemon
+## Shared server
 
-On macOS, install Subrouter as a localhost-only LaunchAgent:
-
-```bash
-make build
-./bin/subrouter install-daemon
-```
-
-This installs the binary to `~/bin/subrouter`, installs `~/bin/sr` and `~/bin/cx` as symlinks to the same Go binary, writes `~/Library/LaunchAgents/ai.manaflow.subrouter.plist`, starts the service, and runs:
-
-```bash
-~/bin/subrouter serve --addr 127.0.0.1:31415 --sr-switch-interval 10m
-```
-
-Transcript recording is off by default. Enable it explicitly with `subrouter install-daemon --transcripts ~/.subrouter/transcripts`.
-
-The 10 minute `sr` auto-switch interval is the default. Override it with `subrouter install-daemon --sr-switch-interval 5m`, or disable it with `--sr-switch-interval 0`. The old `--cx-switch-interval` flag remains a compatibility alias.
-
-### Shared server
-
-Ansible deploys the released container by digest. For local testing, see
-[the Docker Compose example](deploy/docker/README.md).
+Register the server with `sr server add <name> --url <url>`. Enroll accounts
+from your client machine with `sr server login <name>` or select the server
+and use the provider's enrollment command.
 
 Useful endpoints:
 
@@ -67,7 +50,7 @@ GET /_subrouter/dashboard
 GET /_subrouter/transcripts
 ```
 
-`/_subrouter/health` is liveness. `/_subrouter/ready` returns 503 while the process is draining. `/_subrouter/drain` is loopback-only and tells the process to reject new proxy sessions while allowing active sessions to continue. `GET /_subrouter/account-status` validates only expired OAuth tokens; `POST /_subrouter/account-status` force-refreshes token chains and should be reserved for explicit diagnostics. `GET /_subrouter/usage-status` returns account usage data. `sr server status <name>` uses `?refresh=1` to check current provider usage for the stored accounts, including after a previously cached telemetry 429. Use `?snapshot=1` for a read-only historical controller snapshot without another provider usage sweep.
+`/_subrouter/health` is liveness. `/_subrouter/ready` returns 503 while the process is draining. `/_subrouter/drain` is loopback-only and tells the process to reject new proxy sessions while allowing active sessions to continue. `GET /_subrouter/account-status` validates only expired OAuth tokens; `POST /_subrouter/account-status` force-refreshes token chains and should be reserved for explicit diagnostics. `GET /_subrouter/usage-status` returns account usage data. `sr server status <name>` reads the saved usage snapshot. Add `--refresh` to ask the server to check current provider usage.
 
 Claude OAuth accounts also report `limit_resets`: provider-granted manual resets
 with counts, expiry, the quota windows each grant clears, and whether it can be
@@ -80,54 +63,15 @@ provider data shows **unknown**. A normal browser OAuth enrollment with
 profile with the same name.
 
 
-For servers that listen on a non-loopback address, set an admin token before exposing account, session, dashboard, or transcript endpoints:
-
-```bash
-TOKEN="$(openssl rand -hex 32)"
-sudo sr install-systemd --addr 0.0.0.0:31415 --admin-token "$TOKEN"
-sr server add team --url http://100.64.0.1:31415 --admin-token "$TOKEN" --default
-```
+Configure separate proxy, admin, and account-import credentials before
+exposing a shared listener. See [production readiness](docs/production.md)
+for the credential boundaries.
 
 When `SUBROUTER_ADMIN_TOKEN` or `--admin-token` is set, non-loopback requests to sensitive `/_subrouter/*` endpoints must send `Authorization: Bearer <token>` or `X-Subrouter-Admin-Token: <token>`. Loopback stays trusted for ordinary admin endpoints. Account onboarding uses a distinct `SUBROUTER_ACCOUNT_IMPORT_TOKEN`; that token authorizes only `GET` and `POST /_subrouter/account-import` and cannot access admin APIs or proxy traffic.
 
 A server with neither credential configured rejects every account import, including `sr add`. That state is reported as `"account_import": "disabled"` by `/_subrouter/health` and logged as a warning at startup, and `sr doctor` runs the same preflight `sr add` runs against the selected server.
 
-Serving processes accept and refresh only Codex OAuth credentials created by an isolated Subrouter login. This keeps proxy refresh-token chains independent from interactive `~/.codex/auth.json`. After upgrading a local store that contains older accounts without provenance metadata, run `sr codex migrate-isolation` (or add `--device-auth`) once; it enumerates the affected accounts, requires each login to match the expected identity, and leaves the active Codex login unchanged. For a shared server use `sr server sync <name> --all`, or repair an individual hosted credential with `sr account repair <account-id>`. Complete this migration before starting the upgraded serving process: upgraded serving rejects affected credentials immediately rather than continuing to use them until their access tokens expire. `sr doctor` and `sr status` report the remaining local migration count without exposing credential material.
-
-Canary preflight has one explicit quarantine exception for a trusted server-attested account that is known to share the machine's interactive refresh chain but is already excluded from routing. Pass `--allow-shared-active ACCOUNT` to `sr codex isolation-check`, or set the host-local `SUBROUTER_CODEX_ISOLATION_ALLOW_SHARED` environment variable to a comma-separated account email or immutable account ID. This exception changes only the preflight result; serving still rejects the shared chain before refresh. Keep the selector in private host configuration and never commit it to a public repository.
-
-For a sensitive migration, choose one credential layout deliberately:
-
-- A full isolated production cutover uses `sr codex enroll-isolated` without
-  `--only`. It stages the complete account inventory and keeps the legacy
-  service independently usable until the routed canaries pass.
-- For offline or canary validation only, repeat `--only ACCOUNT` to enroll
-  selected accounts. A partial candidate cannot pass the full activation
-  preflight.
-- An ordinary in-place upgrade keeps the original store and uses
-  `sr codex migrate-isolation` when needed. It does not provide an independent
-  credential rollback guarantee.
-
-See the optional
-[rollback-isolated transactional cutover](docs/upgrades.md#transactional-per-user-launchagent-migration)
-for the full production procedure.
-
-### Tailnet authentication for self-hosted servers
-
-A server whose port is already restricted to a tailnet by ACL does not need a second credential system on top of it. Start it with `--tailscale-auth` (or `SUBROUTER_TAILSCALE_AUTH=1`) and non-loopback callers are authenticated by their tailnet identity instead:
-
-```bash
-subrouter serve --addr 0.0.0.0:31415 --tailscale-auth
-sr server add mac-mini --url http://mac-mini.tailnet.ts.net:31415   # no tokens
-sr add                                                              # just works
-```
-
-Identity comes from this machine's own tailscaled through `tailscale whois`, so it is an assertion about a WireGuard-authenticated peer rather than a claim carried in the request, and account imports are logged with the tailnet user or tags that made them. Narrow it further with `--tailscale-auth-users lawrence@example.com` or `--tailscale-auth-tags tag:dev-workstation`; with neither, every tailnet peer is accepted, which is the point of the mode.
-
-Enabling it closes the unsecured legacy default: a caller the tailnet does not recognize gets only the token path, never open access. Configured tokens keep working alongside it. It is refused together with `--multi-tenant`, because a shared cloud deployment authenticates tenants rather than network peers, and `/_subrouter/health` reports the active mode as `"auth": "tailnet" | "token" | "tenant" | "open"`.
-
-Provision shared server credentials through its Ansible role. Client commands
-use the registered URL and credentials over HTTP.
+Serving processes accept and refresh only Codex OAuth credentials created by an isolated Subrouter login. This keeps proxy refresh-token chains independent from interactive `~/.codex/auth.json`. After upgrading a local store that contains older accounts without provenance metadata, run `sr codex migrate-isolation` (or add `--device-auth`) once; it enumerates the affected accounts, requires each login to match the expected identity, and leaves the active Codex login unchanged. For a shared server, use `sr server sync <name> --all`. Complete this migration before starting the upgraded serving process: upgraded serving rejects affected credentials immediately rather than continuing to use them until their access tokens expire. `sr doctor` and `sr status` report the remaining local migration count without exposing credential material.
 
 Transcript recording is off by default. To persist raw Subrouter transcripts, pass a transcript directory:
 
@@ -135,53 +79,14 @@ Transcript recording is off by default. To persist raw Subrouter transcripts, pa
 subrouter serve --transcripts ~/.subrouter/transcripts
 ```
 
-To keep every model call without local disk, stream transcripts to an Azure blob container instead: `--transcript-azure-container-url https://<account>.blob.core.windows.net/<container>` (or `SUBROUTER_TRANSCRIPT_AZURE_CONTAINER_URL`) with a create+write SAS in `SUBROUTER_TRANSCRIPT_AZURE_SAS_FILE` (or an account key in `SUBROUTER_TRANSCRIPT_AZURE_KEY_FILE`). When both are set the recorder and `recompress` use the SAS (the key variables are shared with the raw-file syncer and may name another account), and `export`/`verify` use the key. The SAS never needs read, list or delete: every blob name is new.
+Recordings use one JSONL file per agent and session under
+`by-agent/<agent-type>/by-session/<agent-session-id>.jsonl`. They can contain
+full prompts and responses. Protect the files and transcript endpoints as
+sensitive data. Token and quota reporting remain available with recording off.
 
-- **Bodies.** Each agent session gets a segment blob, `bodies/v1/YYYY/MM/DD/HH/<host>/<agent>/<session>/<segment>.zst`: JSON lines of events in independent zstd frames (16 MiB of events each, best level) followed by a seekable-format seek table, staged as 4 MiB blocks while the session runs and committed after 15 idle minutes, one hour, or 256 MiB compressed. Each block carries its Content-MD5, which the service checks; each frame is decoded and compared before it is staged. Bodies are text when they are UTF-8; a request body is a `delta` (copy and insert operations) against one of the session's previous bodies whenever that is smaller, proven to rebuild before it is written, with chains capped at 48 so one call never needs more than that; compressed request bodies (Codex sends zstd) are stored decoded with their encoding and wire SHA-256. Every body carries its SHA-256.
-- **Index.** Every model call is one JSON row in `index/v1/YYYY/MM/DD/HH/<host>-<pid>-<n>.jsonl.zst`, written every ten minutes once the segments it points into are committed: time, `client_node`/`client_user`/`client_ip` (tailnet whois, resolved on the writer goroutine and cached; `unknown` when unresolvable), agent, session, provider, upstream, route (`fable-bedrock-primary`, `fable-fallback`, `azure-codex`), `served_by` (from response headers: `bedrock`, `azure`, `anthropic`, `openai`), account and serving account, model, method, path, status, ttfb and duration, input/cached/cache-write/output/reasoning tokens (input is the whole prompt), stop reason, the client's own session and turn ids from its headers (`client_session_id`, `client_turn_id`, for joining to local Claude Code and Codex trajectories) and `session_grouping` (`fallback` when the request named no session), the requested reasoning settings (`thinking_type`, `thinking_display`, `thinking_budget_tokens`, `reasoning_effort`, `reasoning_summary`) and where the response's reasoning went (`thinking_blocks`, visible `thinking_chars`, `thinking_signature_bytes`, `redacted_thinking_bytes`, `reasoning_encrypted_bytes`, `reasoning_summary_chars`; sizes only, nothing is decrypted), request and response SHA-256 and size, and the blob plus byte range of the request (from the first frame its delta chain needs) and of the response. Websocket turns are one row per client message.
-- **Bounded.** Events wait in a 256 MiB queue and blocks in a 512 MiB upload backlog; open frames and delta bases are capped at 1 GiB by committing the least active sessions early. Past a cap events are dropped and counted, never waited for; blocks retry with backoff. `/_subrouter/transcript-stats` reports drops, commits, lost segments and backlog.
-
-Query the index in place with DuckDB:
-
-```bash
-duckdb -c "INSTALL azure; LOAD azure; CREATE SECRET (TYPE azure, PROVIDER credential_chain, ACCOUNT_NAME 'cmuxmodeltranscripts'); SELECT client_node, model, count(*) AS calls, sum(output_tokens) AS output FROM read_json('az://calls/index/v1/2026/10/*/*/*.jsonl.zst') GROUP BY ALL ORDER BY calls DESC"
-```
-
-`subrouter transcripts export --container URL --from 2026-10-15 [--to ...] [--session ID] [--call REQUEST_ID]` rebuilds calls from the index, reading only each row's byte ranges, and writes one JSON line per call (row, request body, response body); `subrouter transcripts verify` checks every rebuilt body against its SHA-256 and fails on any mismatch. Both also replay whole segment files given as arguments. Reading needs a read+list SAS or the account key. `subrouter transcripts recompress --local-dir DIR [--delete]` converts a raw spool written by the local format into segments (deleting each file only after its segments are committed), and `--source URL` converts the old append blobs without touching them; `--dry-run` measures without uploading.
-
-Without a container URL, `--transcripts DIR` writes JSONL files keyed by agent type and session id under `by-agent/<agent-type>/by-session/<agent-session-id>.jsonl`. They include Subrouter metadata, redacted headers, HTTP/SSE body chunks, HTTP/SSE body summaries, and WebSocket message payloads as base64 with byte counts and SHA-256 hashes. Each event includes `agent_type` and `agent_session_id`; Codex events also include `codex_session_id` for matching `~/.codex/sessions` JSONL files. This is intentionally storage-heavy and can contain sensitive request/response payloads. Authorization-style headers are redacted, but bodies are stored in full. The dashboard's transcript list and the GCS and append-blob syncers below apply to this format only.
-
-The synthetic model-catalog session is never recorded. Every Codex client polls `/models` continuously, all of it lands under one session id, and each poll would write the request metadata plus the whole catalog body: on the team server that single file reached 30 GB in two days, dwarfed every real transcript, saturated the upload, and filled the disk. Its responses are still inspected for quota signals; they are just not written down.
-
-When transcript recording is enabled, `/_subrouter/dashboard` serves an internal HTML dashboard over the same Subrouter listener. It shows token usage over time, usage by user email, usage by selected account, session assignments, transcript summaries, and links to sanitized transcript event JSON under `/_subrouter/transcripts/<agent-type>/<session-id>`. Raw internal trajectory JSON with decoded body text is available under `/_subrouter/transcripts/<agent-type>/<session-id>/raw`.
-
-To mirror transcripts to GCS without blocking proxy requests, also pass a `gs://` destination:
-
-```bash
-subrouter serve \
-  --transcripts ~/.subrouter/transcripts \
-  --transcript-gcs-uri gs://bucket/prefix \
-  --transcript-gcs-sync-timeout 30m \
-  --transcript-local-retention 24h \
-  --transcript-max-local-bytes 2GiB
-```
-
-Azure blob storage is the other destination, and the only one that works off GCP: the GCS syncer authenticates through the GCE metadata server, so a Mac or a laptop can reach a bucket only by shelling out to `gsutil`.
-
-```bash
-export SUBROUTER_TRANSCRIPT_AZURE_KEY_FILE=/var/lib/subrouter/transcript-azure-key   # or SUBROUTER_TRANSCRIPT_AZURE_SAS
-subrouter serve \
-  --transcripts /var/lib/subrouter/transcripts \
-  --transcript-azure-url https://<account>.blob.core.windows.net/<container>/<prefix> \
-  --transcript-local-retention 24h \
-  --transcript-max-local-bytes 2GiB
-```
-
-The Azure syncer writes append blobs, so each byte uploads once. Transcripts are append-only and large (a busy session reaches gigabytes within hours), and re-sending the whole file every interval is how the first version earned "503 The server is busy" from Azure. Before a local file is deleted, the blob is snapshotted server side, which preserves exactly the retired bytes with no upload at all; only a file that was never uploaded is copied the slow way, under `_archive/<path>/<time>-<size>-<hash>.jsonl`. A throttled or failed request is retried with backoff, and one failing file no longer stops the rest of the pass. Uploads are paced at 2 MiB/s by default (`--transcript-azure-max-bytes-per-second`, `0` for no cap). The first backlog upload saturated the host's uplink for hours, and the proxy shares that link: health probes from the tailnet timed out and SSH stalled while gigabytes of transcript went out. Transcripts are background data and the proxy is the product, so the upload yields; the cap still clears more per hour than a busy day of sessions produces. Retention runs before and after the upload pass, because a backlog can occupy the whole interval and a spool that only prunes afterwards keeps growing past its cap the entire time. A file whose blob has not caught up is never retired: the append pass finishes it first.
-
-Both destinations follow the same rules: upload on the background interval, never on the request path, and delete a local file only after the exact bytes exist remotely. The Azure syncer signs its own requests with the storage account key (Shared Key), so the host needs no Azure CLI. A configured destination with no usable credential logs a warning at startup rather than starting quietly and copying nothing.
-
-The daemon uploads with the GCS JSON API on a background interval. Local transcript writes stay on the request path; GCS upload failures are logged and retried later. Local cleanup only runs after a successful GCS sync. Files selected for cleanup are copied to an immutable `_archive/` object before local deletion so future resumed sessions cannot overwrite the only cloud copy.
+The admin dashboard shows account policy and session information. When
+transcripts are available, it also shows transcript summaries and links to
+recorded events.
 
 For best cache behavior, clients should send a stable header per conversation:
 
@@ -203,7 +108,7 @@ For teammate-level graphs, clients can also send a self-reported user header:
 X-Subrouter-User-Email: alice@example.com
 ```
 
-Subrouter stores the normalized email on the session assignment for up to 30 days after the session's last activity. Proxy logs contain only a truncated SHA-256 `user_hash`, not the email. The full value is available through admin-authorized `GET /_subrouter/sessions`; hosted tenant keys additionally need `manage_accounts`. An administrator can delete the complete assignment and its email with `DELETE /_subrouter/sessions?agent_type=TYPE&session_id=ID`. This is observability metadata, not authentication. To force a selected account, send `X-Subrouter-Account-ID`; Codex API-key labels can omit the `apikey:` prefix, and an API-key account for another provider is identified as `<provider>:<label>`, such as `qwen-token:work`. Subrouter strips `X-Subrouter-Session`, `X-Subrouter-Agent`, `X-Subrouter-User-Email`, `X-Subrouter-User`, `X-User-Email`, `X-Subrouter-Account-ID`, and `X-Subrouter-Account` before forwarding upstream.
+Subrouter stores the normalized email on the session assignment for up to 30 days after the session's last activity. Proxy logs contain only a truncated SHA-256 `user_hash`, not the email. The full value is available through admin-authorized `GET /_subrouter/sessions`; restricted tenant keys also need `manage_accounts`. An administrator can delete the complete assignment and its email with `DELETE /_subrouter/sessions?agent_type=TYPE&session_id=ID`. This is observability metadata, not authentication. To force a selected account, send `X-Subrouter-Account-ID`; Codex API-key labels can omit the `apikey:` prefix, and an API-key account for another provider is identified as `<provider>:<label>`, such as `qwen-token:work`. Subrouter strips `X-Subrouter-Session`, `X-Subrouter-Agent`, `X-Subrouter-User-Email`, `X-Subrouter-User`, `X-User-Email`, `X-Subrouter-Account-ID`, and `X-Subrouter-Account` before forwarding upstream.
 
 Only send this header when storing the normalized email in Subrouter session state and a truncated hash in proxy logs is acceptable under your privacy policy. Protect the admin-gated sessions endpoint and log access accordingly; the value is self-reported and must not be treated as verified identity.
 
@@ -364,7 +269,7 @@ sr server diff team
 
 `sr server sync` prints the plan and asks before opening login. Use `--yes` for unattended sync, `--email you@example.com` to reauth one email, or `--all` to replace every local OAuth email on the server with a new server-owned refresh-token chain. The server status check may refresh valid server-owned OAuth chains in place because Codex refresh tokens rotate.
 
-Account login first checks the protected endpoint with `GET`, then sends the new credential with authenticated `POST`. It never transfers credentials with SSH, SCP, or gcloud. The server validates and atomically stores the credential, hot-reloads the account pool, and leaves existing HTTP and WebSocket proxy connections running. Use `--device-auth` only when the browser and CLI cannot share a localhost callback, such as a headless or remote shell.
+Account login first checks the protected endpoint with `GET`, then sends the new credential with authenticated `POST`. The server validates and atomically stores the credential, hot-reloads the account pool, and leaves existing HTTP and WebSocket proxy connections running. Use `--device-auth` only when the browser and CLI cannot share a localhost callback, such as a headless or remote shell.
 
 Account-management commands are built into the `subrouter` binary:
 
@@ -511,9 +416,8 @@ same Claude conversation pinned to the same Claude account when that account is
 still available, and forwards the client `Anthropic-Beta` values and request
 body `cache_control` blocks unchanged.
 
-Gemini has its own `sr gemini` namespace and store scaffold so future routing
-cannot collide with Codex or Claude state. It is not currently a routed
-provider or a native launcher.
+For Gemini models available through Google Antigravity, see the
+[Antigravity guide](docs/antigravity.md).
 
 ## API-key providers
 
@@ -587,46 +491,12 @@ includes every quota window with utilization, reset, and any reported quantities
 missing quantities remain null. The condensed API-key rows report key
 health and only quota data the provider actually exposes.
 
-The Antigravity CLI exposes one fixed Keychain login and no account selector.
-See [the native AGY runbook](docs/antigravity.md) for the safe profile and
-acceptance procedure.
-Subrouter turns that slot into an explicit import source: sign plain `agy` into
-an account, run `sr agy add <label>`, and repeat for each account. Each import
-is validated by an OAuth refresh and stored as an isolated, independently
-refreshable router profile; the vendor Keychain item is never changed by import.
-`sr agy` launches native AGY using a pooled local profile, while
-`sr agy --account <label-or-email>` pins one process. Direct
-`GEMINI_API_KEY` and Application Default Credentials are separate supported
-authentication paths, not additional selectable OAuth profiles
-([install](https://antigravity.google/docs/cli/install/),
-[headless auth](https://antigravity.google/docs/cli/headless/),
-[enterprise](https://antigravity.google/docs/enterprise/)).
-
-Plain `agy` remains the vendor's supported direct CLI. The current AGY release
-does not expose a reliable transparent proxy hook: explicitly setting its only
-endpoint override changes vendor behavior even when that override names
-Google's normal endpoint. Native `sr agy` therefore uses process-scoped
-Keychain profile switching rather than endpoint rewriting. The selected
-identity is verified after switching, and the prior slot is restored on exit;
-pooled selection applies between launches, never by changing an existing
-process. Only the explicit `sr agy add` command transfers a validated
-credential to the selected self-hosted router through its protected
-account-import endpoint. `sr status` reports each managed profile as
-`ready`, `active`, or `error`. When Google's read-only OAuth services expose
-telemetry for that exact profile, it also reports the provider-verified email
-and plan plus independent Gemini and Claude/GPT quota pools. Named 5-hour and
-weekly buckets retain their own remaining percentage and reset; missing or
-disabled buckets stay unknown, and one exhausted family never collapses the
-other. Older accounts that expose only per-model quota retain each exact model
-as its own routing pool; compact Use names the most constrained known model
-without guessing it into a 5-hour or weekly cadence. Telemetry is
-bounded and account-specific; Subrouter does not scrape the AGY TUI or attach a
-managed profile to an unrelated host language-server login. The server adapter
-retains isolated account selection, family-aware scheduling, OAuth refresh, and
-hard-pin semantics for compatible clients. Plain `agy` uses the current
-Keychain login directly. If the host or process is hard-killed during a native
-launch, rerun `sr agy recover` before launching again; the swap journal restores
-the prior Keychain slot without touching the live server.
+To enroll an Antigravity account, sign in with `agy` and run
+`sr agy add <label>` with the intended server selected. Repeat for each Google
+account. Subrouter validates each grant and stores an independently
+refreshable profile. `sr status` shows the verified email, plan, and available
+quota for each model family when Google exposes them. See the
+[Antigravity guide](docs/antigravity.md) for protocol and account details.
 
 For backward compatibility, a router with no managed Antigravity profiles
 continues serving its historical host Keychain login. The first successful
@@ -640,10 +510,8 @@ trust unsigned JWT claims to decide account identity. Two independently
 authorized grants for the same Google user cannot be proven equivalent from
 AGY's credential format and may therefore be stored under distinct labels.
 
-Native proxy launchers preflight the selected router before starting the vendor
-CLI. Hosted or otherwise lease-required routers are rejected until Subrouter has
-a native-launcher session-lease client; local and ordinary self-hosted routers
-remain supported. New sessions keep provider-and-working-directory affinity.
+Native proxy launchers check the selected router before starting the vendor
+CLI. New sessions keep provider-and-working-directory affinity.
 Kimi's workspace-relative `--continue` operations keep that same affinity;
 Qwen deliberately rejects continue and resume operations, as detailed below.
 An explicit Kimi session ID instead keeps provider-and-session affinity across
@@ -955,11 +823,6 @@ from replacing the pooled working-directory assignment.
 Standalone local status probes use the documented vendor default upstream;
 custom serving upstreams are not persisted into the CLI configuration.
 
-To put a new provider on an already-running macOS daemon, follow
-[docs/upgrades.md](docs/upgrades.md#replacing-the-binary-in-place-on-macos).
-Replacing a live executable with `cp` invalidates its code signature and macOS
-kills every respawn.
-
 ### Two protocols against one subscription
 
 Some vendors serve the same subscription over both the OpenAI and the Anthropic
@@ -991,8 +854,8 @@ sr serve --openai-compatible acme=https://gateway.acme.test/v1
 sr serve --openai-compatible 'acme|acme-relay=https://gateway.acme.test/v1'
 ```
 
-A declared provider gets the same routing, auth, lease, import, and CLI handling
-as a built-in one. A standalone local or remote `sr add-key --provider <name>`
+A declared provider gets the same routing, authentication, import, and CLI
+handling as a built-in one. A standalone local or remote `sr add-key --provider <name>`
 carries the validated custom name to the serving process, which accepts the
 account only when that process declared the provider. Declarations are rejected if they claim a name or path
 segment that Codex, Claude, or a built-in provider already routes on, since that
@@ -1002,7 +865,7 @@ server is serving.
 
 ## Multi-tenant mode
 
-One hosted Subrouter can serve many isolated users, each with their own account pool under `<state-dir>/tenants/<id>/` (same layout as the single-tenant state dir). `sr tenant create <name>` registers a tenant against a named server's admin API (or the local state dir on the server host) and prints an `srt_<32 hex>` key once; only its SHA-256 hash is stored in `tenants.json`.
+One self-hosted Subrouter can serve several isolated tenant pools under `<state-dir>/tenants/<id>/` (same layout as the single-tenant state dir). `sr tenant create <name>` registers a tenant against a named server's admin API (or the local state dir on the server host) and prints an `srt_<32 hex>` key once; only its SHA-256 hash is stored in `tenants.json`.
 
 Clients authenticate by base URL prefix, because agent CLIs can only override base URLs: point Codex at `https://host/t/<key>/v1` and Claude Code at `ANTHROPIC_BASE_URL=https://host/t/<key>`. The key is also accepted as a Bearer token or `x-api-key` header (Claude Code's `ANTHROPIC_AUTH_TOKEN` lands there). Account selection, sticky sessions, usage scoring, and transcripts are all scoped to the tenant's pool; an unknown or revoked key gets a 401. Requests without a tenant key keep the legacy single-tenant behavior.
 
@@ -1033,8 +896,7 @@ until actual exhaustion, which triggers normal account failover. A fresh
 short-window reset can make that account eligible again.
 
 Moves reserve real admission capacity and commit their routing assignment
-only after a successful response. Explicit account pins, credential-broker
-leases, and Fable retain their existing policies. Consumption is best effort:
+only after a successful response. Explicit account pins and Fable retain their existing policies. Consumption is best effort:
 low traffic or short-window limits can leave weekly quota unused. Status rows
 show account state, not consumption order; `active` identifies the saved
 profile.
@@ -1060,7 +922,7 @@ The cap is a local concurrency budget, not a provider entitlement: real 429
 responses still pause requests and reopen capacity gradually. Check queue
 length, latency, throttles, and process memory when increasing it.
 
-During supervised upgrades, worker generations can overlap while existing
+During container upgrades, worker generations can overlap while existing
 streams finish. Set `SUBROUTER_ADMISSION_DIR` to the same private directory on
 host-local storage for every generation to share the physical concurrency cap.
 For example, set it to `/var/lib/subrouter/admission` in the worker config's
@@ -1074,12 +936,6 @@ and process exit release their permits. A candidate with different limits or
 an incompatible shared-store format remains unready while an older generation
 is alive. After all workers have exited, a new policy can be installed normally.
 Do not remove an admission directory while workers are using it.
-
-Use `supervise --max-generations 2` to bound retained workers without cutting
-their streams. Another upgrade is refused until an older generation drains; a dead
-worker does not prevent recovery. The default `0` retains the existing unlimited
-generation behavior. The supervisor's control status reports `live_generations`
-and `max_generations`.
 
 `/_subrouter/traffic` reports default and configured admission limits, plus
 each bucket's configured limit, effective limit, active requests, and queued
@@ -1151,61 +1007,6 @@ configured dates and distinguish expired accounts from disabled accounts.
 The internal dashboard displays each account's enabled state and priority. It
 is read-only. Use the CLI for policy changes.
 
-## Azure fallback for Codex
-
-When the Codex pool cannot serve a Responses request, Subrouter can finish it on Azure OpenAI instead of returning the error. The pool stays primary: Azure runs only after the request has spent five pool retries (account failover and transport retries draw on one shared budget), or when account selection fails outright. Quota (429), broken credentials (401/403), upstream faults (408/5xx), and transport failures qualify; a 400 does not, because Azure would reject it the same way for money.
-
-After Azure answers, the session is pinned to that endpoint for 30 minutes of activity, and the following turns skip the pool entirely. The pin is written to `azure-codex-pins.json` beside the session store, so a restart does not strand a thread whose history only Azure can read. Session identity is the Codex thread id, not its window index: `X-Codex-Window-ID` arrives as `<thread>:<window>`, the window number changes while the conversation does not, and treating each window as a new session reset both the pin and the account stickiness. Prompt caching is per-deployment and keyed on an identical prefix, so alternating between ChatGPT and Azure turn by turn would re-upload the whole conversation as a cache miss on both sides. Subrouter forwards the `prompt_cache_key` Codex sends, and derives a stable one from the session when it is absent. With several endpoints configured, a session hashes to one of them and stays there.
-
-One Azure resource:
-
-```bash
-export SUBROUTER_AZURE_CODEX_ENDPOINT="https://YOUR_RESOURCE.openai.azure.com/openai/v1"
-export SUBROUTER_AZURE_CODEX_API_KEY="<azure-key>"          # or SUBROUTER_AZURE_CODEX_API_KEY_FILE
-export SUBROUTER_AZURE_CODEX_DEPLOYMENTS="gpt-5.6-codex=my-codex-deployment"   # only if the deployment name differs from the model
-export SUBROUTER_AZURE_CODEX_MODELS="gpt-5.6*"   # optional allow list; empty serves every model
-```
-
-Several resources go in a file named by `SUBROUTER_AZURE_CODEX_CONFIG_FILE`:
-
-```json
-{"models":["gpt-5.6*"],
- "endpoints":[
-  {"name":"eastus2","base_url":"https://east.openai.azure.com/openai/v1","api_key":"..."},
-  {"name":"openai","base_url":"https://api.openai.com/v1","api_key_file":"/var/lib/subrouter/openai-api-key"}
-]}
-```
-
-An endpoint may be `https://api.openai.com/v1` with an OpenAI API key: it speaks the same Responses surface with real model names, so it backs the pool when Azure itself is out. `api_key_file` reads the key from a file instead of carrying it inline. `models` limits which requested models the fallback serves; an entry matches exactly or as a prefix when it ends with `*`. A model outside the list keeps the pool's own failure, because paying a metered provider to answer with a different model than the one requested is worse.
-
-`SUBROUTER_AZURE_CODEX_DISABLED=1` switches the whole route off while leaving the endpoint and its key in place, so turning it back on is one environment variable rather than a credential to find again. The switch wins over every other Azure setting, and the daemon says so at startup, because a route that is off looks identical to one that was never set up right up until the pool runs out of quota. Sessions already pinned to Azure fall back to the pool, which drops the reasoning Azure sealed and retries, so they keep working rather than stranding.
-
-Set `SUBROUTER_AZURE_CODEX_DEFAULT_DEPLOYMENT` to catch models Azure has not shipped yet. Azure trails the ChatGPT model list, and the request that needs the fallback is the one the pool refused, so an unmapped model lands on that deployment instead of 404ing. Prefer the `models` allow list plus same-named deployments when Azure does host the requested models, so the fallback never answers with a silently different model.
-
-The fallback also catches turn failures that arrive inside an otherwise-200 stream rather than as a status code, on both transports. Failures classify by who can fix them. Client-caused ones (context length, invalid prompt, policy, unsupported parameters) pass through untouched, because every provider refuses them the same way. Quota failures (`usage_limit_reached`, `insufficient_quota`, `usage_not_included`) mark the account exhausted like a 429 would; on SSE the turn is then served from Azure, and on WebSocket the connection closes with 1012 so the reconnect lands on another pool account, falling to Azure only when nothing in the pool can start it. Everything else, including any failure code this proxy has never seen, is provider-side by default and is absorbed: Codex treats an unrecognized `response.failed` as the end of the turn (`server_is_overloaded` renders as "Selected model is at capacity. Please try a different model."), so an unknown code forwarded is a turn lost, while an unknown code absorbed costs one Azure attempt and falls back to the original error if Azure refuses it. On SSE the stream is sniffed before any byte reaches the client; on WebSocket the event pins the session to Azure, closes with 1012, and the reconnect is refused with 426, the one status Codex answers by switching to the HTTP transport, where the pin serves the turn.
-
-Prove the route without waiting for an outage:
-
-```bash
-sr az status          # which endpoints the daemon armed
-sr az test            # one forced request; run twice, the second reports cached tokens
-sr az cost            # what the fallback has spent
-sr az codex exec "…"  # Azure only, also: sr azure codex
-sr oai codex exec "…" # OpenAI API keys only, also: sr openai codex
-```
-
-`sr az codex` and `sr oai codex` use the daemon’s configured API keys and require a daemon that advertises `codex_provider_selection` in its health response. Azure selects `/openai/v1` endpoints; OpenAI selects `/v1` endpoints from the same configuration. Failures never cross providers or reach the subscription pool. Unsupported paths (including remote compaction and the subscription model catalog) return an error. Both launchers disable WebSockets and use HTTP Responses.
-
-`sr az test` sends a fixed prompt long enough to be cacheable, so the second run's `cached=` count is real evidence that the prompt cache is being reused. Forced requests skip the pool and never pin the session; a broken endpoint surfaces as an error instead of a silent ChatGPT answer.
-
-Codex bodies carry fields the Responses API does not take (`session_id` on every turn), and a Codex release can send a value an older Azure model version refuses (`reasoning.context="all_turns"`). Known ChatGPT-only fields are stripped, and a 400 that names one field is retried once without it, up to three times. That includes a settings key inside a single input item (`input[39].namespace`), but never a whole turn or the keys that carry one (`content`, `role`, `arguments`, and the like): dropping those would quietly send a different conversation. Reasoning moves freely inside OpenAI and not at all across providers. Measured on gpt-5.6-sol: a reasoning blob produced by a ChatGPT subscription account is accepted by any other subscription account and by an OpenAI API key, and the reverse holds; Azure refuses every OpenAI blob and OpenAI refuses every Azure blob. So subscription-to-subscription and subscription-to-API-key moves are lossless, and only the Azure boundary costs the model's private reasoning. Both directions of that boundary are repaired the same way: the sealed items are dropped and the turn is retried, on the Azure route going in and on the pool route coming back.
-
-A conversation that starts on the ChatGPT pool and then falls back carries reasoning blobs sealed by the provider that made them, and Azure answers `invalid_encrypted_content` with no field named. Those blobs are stripped and the turn is retried, keeping the user's messages, tool results, and any readable reasoning summary. The turn loses the model's earlier private reasoning trace, which is the cost of crossing providers mid-conversation, and it is the difference between a served answer and a hard failure. Each rejection is remembered per endpoint and deployment for six hours, so a long session does not re-upload its whole conversation every turn to rediscover the same refusal, and an Azure model upgrade that starts accepting the field is picked up on its own.
-
-Azure is metered, unlike the subscription pool, so every served request is priced into `azure-codex-cost.jsonl` next to the session store and summarized at `/_subrouter/azure-codex-cost`. `sr az cost` prints it, and `sr` status grows a spend line once the fallback has run. Cached input is billed at the cached rate rather than the full one, and a model with no price entry contributes zero rather than a guess.
-
-`curl -s http://127.0.0.1:31415/_subrouter/health` lists the armed endpoints by name under `azure_codex`. Only `/responses` falls back; `/responses/compact`, the model catalog, and `/alpha/search` are ChatGPT-backend endpoints with no Azure equivalent. Team credential storage (`sr storage team`) refuses this fallback, like the other personal-credential routes.
-
 ## Token usage
 
 The server counts the tokens every successful model turn spent, per UTC hour, provider, serving account (the final one after any failover), model, and client. It reads only the usage block the provider reports at the end of a response: OpenAI Responses (`response.completed` over SSE or WebSocket, or a plain JSON reply), chat completions (`usage.prompt_tokens`/`completion_tokens`), and Anthropic messages (`message_start` plus `message_delta`, or a plain JSON reply). A turn whose usage could not be read still counts in `requests` and in `requests_without_usage`, never as a zero-token turn.
@@ -1240,10 +1041,13 @@ Rows also carry these fields, each left out when zero, so older logs and older r
 
 `sr status` against a server prints one line per provider for the last 24 hours: turns, input tokens and the cached share, account switches with the input tokens they sent cold, the estimated p95 time to first byte, and upstream errors. Rate-limit headroom per account is not repeated here; it is the quota windows `sr status` already shows from `/_subrouter/usage-status`.
 
-Rows are written to `token-usage.jsonl` next to the session store every few minutes and at shutdown, and kept for 30 days. No prompt or completion text, email address, or credential is stored; only the counts above. A turn the Azure or Fable fallback answers after the pool gave up is counted under `account_id` `fallback`. Requests the Bedrock gateway or a pinned Azure session serve directly are not in this view yet; their spend stays in `bedrock-cost.jsonl` and `azure-codex-cost.jsonl`.
+Subrouter writes usage counters and attribution fields to `token-usage.jsonl`
+next to the session store every few minutes and at shutdown. It keeps 30 days of
+records. It counts a turn served by the configured Fable fallback under
+`account_id` `fallback`.
 
 ## Security defaults
 
 - Bind to `127.0.0.1` unless explicitly exposed.
 - Do not log tokens, refresh tokens, API keys, request bodies, or full Authorization headers.
-- Keep Subrouter-managed credentials under `~/.subrouter/codex` locally and `/var/lib/subrouter/codex` on systemd servers.
+- Keep Subrouter-managed credentials under `~/.subrouter/codex` locally and in the persistent state directory on shared servers.

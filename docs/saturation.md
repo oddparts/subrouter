@@ -37,11 +37,10 @@ provider-side prompt cache is retained. A request is replayed against another
 account only after an account-specific quota, credential, or model-
 compatibility failure. Provider overload (Claude 529/5xx, Codex "model at
 capacity") is not account-specific and should be rare and brief, so by default
-the request waits it out on the same account (Claude up to 8m, Codex up to 4m,
-or 10s when an egress or Azure fallback is configured; see
-`SUBROUTER_CLAUDE_OVERLOAD_MAX_WAIT` and
-`SUBROUTER_CODEX_CAPACITY_RETRY_MAX_WAIT`) instead of moving the session and
-losing its prompt cache. To move a conversation, start or fork a new session;
+the request waits on the same account to preserve its prompt cache. The default
+wait is up to eight minutes for Claude and four minutes for Codex. Configure
+the limits with `SUBROUTER_CLAUDE_OVERLOAD_MAX_WAIT` and
+`SUBROUTER_CODEX_CAPACITY_RETRY_MAX_WAIT`. To move a conversation, start or fork a new session;
 switching on overload is an operator opt-in
 (`SUBROUTER_CLAUDE_OVERLOAD_REROUTE=1`, `SUBROUTER_CODEX_OVERLOAD_FAILOVER=1`),
 and even then a Codex conversation past about 32k input tokens
@@ -55,7 +54,7 @@ itself.
 
 Round-robin wastes capacity when one account is near a 5h or 7d cap. Pure bottleneck-headroom routing also leaves value unused when multiple accounts are healthy but one 5h bucket resets much sooner. Expiry-aware bottleneck routing spends soon-expiring healthy quota first, then falls back to the fullest safe account.
 
-Synthetic tests in `internal/selectacct/saturation_test.go` cover two cases:
+Synthetic tests in `selectacct/saturation_test.go` cover two cases:
 
 - An account near its 7d cap but with plenty of 5h room.
 - An account near its 5h cap but with plenty of 7d room.

@@ -185,6 +185,7 @@ function runPi(token, args, stopOnQuotaRetry = false) {
     const tree = spawn(process.execPath, [cli, '--no-approve', '--no-skills', '--no-context-files', '--no-prompt-templates', ...args], {
       cwd: work, env: {
         PATH: '/usr/local/bin:/usr/bin:/bin', HOME: home, TMPDIR: `${root}/scratch`, LANG: 'C.UTF-8', TERM: 'dumb',
+        XDG_RUNTIME_DIR: home,
         PI_CODING_AGENT_DIR: agent, PI_HARNESS_STORE: `${root}/fixture.db`, PI_SKIP_VERSION_CHECK: '1', PI_OFFLINE: '1',
         SUBROUTER_URL: origin, SUBROUTER_TOKEN: token,
       }, stdio: ['ignore', 'pipe', 'pipe'],

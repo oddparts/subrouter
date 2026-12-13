@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -149,6 +151,43 @@ func (r srRunner) fetchServerSessionAssignments(ctx context.Context, server srSe
 	return out, nil
 }
 
+func (c *srV2Client) fetchSessionAssignment(ctx context.Context, agent, sessionID string) ([]serverSessionAssignment, error) {
+	var assignment struct {
+		Agent      string    `json:"agent"`
+		AccountID  string    `json:"account_id"`
+		LastUsedAt time.Time `json:"last_used_at"`
+		Active     bool      `json:"active"`
+	}
+	path := srV2Base + "/sessions/" + url.PathEscape(agent) + "/" + url.PathEscape(sessionID)
+	if err := c.do(ctx, http.MethodGet, path, nil, &assignment); err != nil {
+		var responseError *srV2HTTPError
+		if errors.As(err, &responseError) && responseError.StatusCode == http.StatusNotFound && responseError.Type == "session_not_found" {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return []serverSessionAssignment{{
+		AgentType: assignment.Agent, SessionID: sessionID, AccountID: assignment.AccountID,
+		UpdatedAt: assignment.LastUsedAt, Active: assignment.Active,
+	}}, nil
+}
+
+func (r srRunner) lookupSessionAssignment(ctx context.Context, server srServerConfig, pinned bool, agent, sessionID string) ([]serverSessionAssignment, *srV2Client, error) {
+	if !pinned && !serverHasLegacyAdminStatus(server) && sessionID != "" {
+		client, err := r.serverV2Client(ctx, server, sessionLookupTimeout)
+		if err != nil {
+			return nil, nil, err
+		}
+		if selectV2StatusView(client, server) && client.supports(http.MethodGet, "/sessions/{agent}/{session_id}") &&
+			client.supports(http.MethodGet, "/usage") {
+			assignments, err := client.fetchSessionAssignment(ctx, agent, sessionID)
+			return assignments, client, err
+		}
+	}
+	assignments, err := r.fetchServerSessionAssignments(ctx, server, agent, sessionID)
+	return assignments, nil, err
+}
+
 // assignmentForSession finds the server's current assignment for one agent
 // session. Older servers ignore the query filter, so the client filters too.
 func assignmentForSession(assignments []serverSessionAssignment, agent, sessionID string) (serverSessionAssignment, bool) {
@@ -176,6 +215,18 @@ func assignmentForSession(assignments []serverSessionAssignment, agent, sessionI
 // find it without resolving the server.
 func sessionUsageCachePath(ledger sessionLedger, serverName string) string {
 	return filepath.Join(ledger.dir, "cache", "usage-"+strings.TrimSuffix(sessionFileName("server\x00"+strings.TrimSpace(serverName)), ".json")+".json")
+}
+
+func sessionUsageCachePathFor(ledger sessionLedger, serverName, publicScope string) string {
+	if publicScope != "" {
+		serverName = "v2\x00" + publicScope + "\x00" + serverName
+	}
+	return sessionUsageCachePath(ledger, serverName)
+}
+
+func serverSessionPublicScope(server srServerConfig) string {
+	identity := strings.TrimSpace(server.URL) + "\x00" + strings.TrimSpace(server.TenantKey)
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(identity)))
 }
 
 func sessionRefreshLeasePath(ledger sessionLedger, agent, sessionID string) string {
@@ -218,7 +269,15 @@ func leaseHeld(path string, ttl time.Duration) bool {
 // fails, it returns the last good copy and reports it as not fresh. A failed
 // fetch keeps the lease, which spaces out retries against a down server.
 func (r srRunner) cachedServerUsage(ctx context.Context, ledger sessionLedger, server srServerConfig) ([]remoteServerUsageStatus, time.Time, bool) {
-	path := sessionUsageCachePath(ledger, server.Name)
+	return r.cachedSessionServerUsage(ctx, ledger, server, nil)
+}
+
+func (r srRunner) cachedSessionServerUsage(ctx context.Context, ledger sessionLedger, server srServerConfig, client *srV2Client) ([]remoteServerUsageStatus, time.Time, bool) {
+	scope := ""
+	if client != nil {
+		scope = serverSessionPublicScope(server)
+	}
+	path := sessionUsageCachePathFor(ledger, server.Name, scope)
 	var cache sessionUsageCache
 	haveCache, _ := readLedgerJSON(path, &cache)
 	now := ledger.clock()
@@ -229,9 +288,20 @@ func (r srRunner) cachedServerUsage(ctx context.Context, ledger sessionLedger, s
 	if !ok {
 		return cache.Statuses, cache.FetchedAt, false
 	}
-	statuses, supported, err := r.fetchServerUsageStatuses(ctx, server)
-	if err != nil || !supported {
-		return cache.Statuses, cache.FetchedAt, false
+	var statuses []remoteServerUsageStatus
+	if client != nil {
+		var err error
+		statuses, err = client.fetchUsage(ctx)
+		if err != nil {
+			return cache.Statuses, cache.FetchedAt, false
+		}
+	} else {
+		var supported bool
+		var err error
+		statuses, supported, err = r.fetchServerUsageStatuses(ctx, server)
+		if err != nil || !supported {
+			return cache.Statuses, cache.FetchedAt, false
+		}
 	}
 	cache = sessionUsageCache{FetchedAt: now, Statuses: statuses}
 	_ = ledger.writeJSON(path, cache)
@@ -287,6 +357,7 @@ func accountQuotaWindows(windows []accounts.UsageWindow) (short, weekly *account
 // sessionStatusView is everything one status line or session row renders.
 type sessionStatusView struct {
 	AccountID      string
+	PublicScope    string
 	Label          string
 	Plan           string
 	AuthMode       accounts.AuthMode
@@ -439,8 +510,9 @@ func viewFromRecord(record sessionRecord) sessionStatusView {
 	view := sessionStatusView{}
 	if span, ok := record.lastAccount(); ok {
 		view.AccountID = span.AccountID
+		view.PublicScope = span.PublicScope
 		view.Label = span.Label
-		if len(record.Accounts) > 1 {
+		if len(record.Accounts) > 1 && record.Accounts[len(record.Accounts)-2].PublicScope == span.PublicScope {
 			previous := record.Accounts[len(record.Accounts)-2]
 			view.PreviousLabel = previous.Label
 			if view.PreviousLabel == "" {
@@ -483,7 +555,7 @@ func (r srRunner) observeSession(ctx context.Context, ledger sessionLedger, laun
 			// cache this lookup writes, which is keyed by the server's name.
 			observation.Server = server.Name
 		}
-		assignments, fetchErr := r.fetchServerSessionAssignments(ctx, server, session.NormalizeAgentType(agent), sessionID)
+		assignments, client, fetchErr := r.lookupSessionAssignment(ctx, server, launch.Pinned, session.NormalizeAgentType(agent), sessionID)
 		if fetchErr != nil {
 			stale = true
 			denied = strings.Contains(fetchErr.Error(), "401") || strings.Contains(fetchErr.Error(), "403")
@@ -495,10 +567,24 @@ func (r srRunner) observeSession(ctx context.Context, ledger sessionLedger, laun
 			observation.Checked = true
 			if assignment, ok := assignmentForSession(assignments, agent, sessionID); ok {
 				observation.AccountID = assignment.AccountID
+				if client != nil {
+					observation.PublicScope = serverSessionPublicScope(server)
+				}
 			}
 		}
 		var fresh bool
-		statuses, fetchedAt, fresh = r.cachedServerUsage(ctx, ledger, server)
+		if fetchErr == nil {
+			statuses, fetchedAt, fresh = r.cachedSessionServerUsage(ctx, ledger, server, client)
+		} else if record, ok, _ := ledger.loadSession(agent, sessionID); ok {
+			if previous, ok := record.lastAccount(); ok &&
+				(previous.PublicScope == "" || previous.PublicScope == serverSessionPublicScope(server)) {
+				var cache sessionUsageCache
+				path := sessionUsageCachePathFor(ledger, server.Name, previous.PublicScope)
+				if ok, _ := readLedgerJSON(path, &cache); ok {
+					statuses, fetchedAt = cache.Statuses, cache.FetchedAt
+				}
+			}
+		}
 		if !fresh {
 			// A failed or contended refresh may still return a non-empty last
 			// good snapshot. Keep rendering it, but mark the session view stale
@@ -575,7 +661,7 @@ func localSessionView(ledger sessionLedger, launch sessionLaunchRecord, agent, s
 		// resolved, and so the name its usage cache is written under.
 		serverName = record.Server
 	}
-	usagePath := sessionUsageCachePath(ledger, serverName)
+	usagePath := sessionUsageCachePathFor(ledger, serverName, view.PublicScope)
 	var cache sessionUsageCache
 	haveCache, _ := readLedgerJSON(usagePath, &cache)
 	if haveCache && view.AccountID != "" {
@@ -1012,7 +1098,8 @@ func preferredAccountForResume(ledger sessionLedger, agent, sessionID string) (s
 	if err != nil || !ok {
 		return sessionAccountSpan{}, false
 	}
-	return record.lastAccount()
+	span, ok := record.lastAccount()
+	return span, ok && span.PublicScope == ""
 }
 
 // claudeResumeSessionID returns the session named by --resume/-r, if any.
@@ -1087,6 +1174,11 @@ func (r srRunner) sessions(ctx context.Context, args []string) error {
 		}
 	}
 	if *jsonOutput {
+		for i := range rows {
+			for j := range rows[i].Record.Accounts {
+				rows[i].Record.Accounts[j].PublicScope = ""
+			}
+		}
 		encoder := json.NewEncoder(r.out)
 		encoder.SetIndent("", "  ")
 		return encoder.Encode(rows)

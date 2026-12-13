@@ -32,6 +32,10 @@ func resetSweepServer(t *testing.T, withWaits bool) (*httptest.Server, func() []
 	var mu sync.Mutex
 	var redeems []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/_subrouter/rate-limit-reset" {
+			http.NotFound(w, r)
+			return
+		}
 		q := r.URL.Query()
 		if q.Get("dry_run") == "true" {
 			if withWaits {
@@ -134,6 +138,10 @@ func bestIgnoringMinWaitServer(t *testing.T, reportWait bool) (*httptest.Server,
 	var mu sync.Mutex
 	var redeems []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/_subrouter/rate-limit-reset" {
+			http.NotFound(w, r)
+			return
+		}
 		q := r.URL.Query()
 		if q.Get("dry_run") == "true" {
 			wait := ""

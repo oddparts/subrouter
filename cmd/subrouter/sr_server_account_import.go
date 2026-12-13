@@ -64,6 +64,9 @@ func (r srRunner) ensureServerAccountImportAvailable(ctx context.Context, server
 }
 
 func (r srRunner) ensureServerAccountImportProviderAvailable(ctx context.Context, server srServerConfig, provider accounts.Provider) error {
+	if used, err := r.checkServerV2AccountImport(ctx, server, provider); used || err != nil {
+		return err
+	}
 	// Ask the server rather than assuming a stored credential is required. A
 	// self-hosted server can authenticate callers by tailnet identity, in which
 	// case this entry has nothing to carry and the preflight simply succeeds.
@@ -86,16 +89,7 @@ func (r srRunner) ensureServerAccountImportProviderAvailable(ctx context.Context
 			return fmt.Errorf("server %s returned an invalid account-import preflight", server.Name)
 		}
 		if provider != "" {
-			available := false
-			for _, advertised := range response.Providers {
-				if strings.EqualFold(strings.TrimSpace(advertised), string(provider)) {
-					available = true
-					break
-				}
-			}
-			if !available {
-				return fmt.Errorf("server %s does not advertise %s account import; run '%s install %s' first", server.Name, provider, r.serverCommand(), server.Name)
-			}
+			return r.checkServerImportProvider(server, provider, response.Providers)
 		}
 		return nil
 	case res.StatusCode == http.StatusUnauthorized || res.StatusCode == http.StatusForbidden:
@@ -177,6 +171,9 @@ func (r srRunner) removeServerAntigravityAccount(ctx context.Context, server srS
 func (r srRunner) postServerAccountImport(ctx context.Context, server srServerConfig, input serverAccountImportRequest) error {
 	body, err := json.Marshal(input)
 	if err != nil {
+		return err
+	}
+	if used, err := r.postServerV2AccountImport(ctx, server, input, body); used || err != nil {
 		return err
 	}
 	res, err := r.doServerAccountImportRequest(ctx, server, http.MethodPost, body)

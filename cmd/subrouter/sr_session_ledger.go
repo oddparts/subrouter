@@ -68,6 +68,7 @@ type sessionLaunchRecord struct {
 
 type sessionAccountSpan struct {
 	AccountID    string    `json:"account_id"`
+	PublicScope  string    `json:"public_scope,omitempty"`
 	Label        string    `json:"label,omitempty"`
 	From         time.Time `json:"from"`
 	To           time.Time `json:"to"`
@@ -123,12 +124,13 @@ type sessionSwitchEvent struct {
 
 // sessionObservation is one sighting of the account serving a session.
 type sessionObservation struct {
-	Agent     string
-	SessionID string
-	LaunchID  string
-	Server    string
-	AccountID string
-	Label     string
+	Agent       string
+	SessionID   string
+	LaunchID    string
+	Server      string
+	AccountID   string
+	PublicScope string
+	Label       string
 	// Counters is nil when the reporter has no usage numbers (Codex notify).
 	Counters *sessionUsageCounters
 	// Checked means the server answered this lookup; LookupError records a
@@ -344,13 +346,14 @@ func (s sessionLedger) observe(observation sessionObservation) (sessionRecord, *
 	accountID := strings.TrimSpace(observation.AccountID)
 	if accountID != "" {
 		last := len(record.Accounts) - 1
-		if last >= 0 && record.Accounts[last].AccountID == accountID {
+		sameScope := last >= 0 && record.Accounts[last].PublicScope == observation.PublicScope
+		if sameScope && record.Accounts[last].AccountID == accountID {
 			record.Accounts[last].To = now
 			if observation.Label != "" {
 				record.Accounts[last].Label = observation.Label
 			}
 		} else {
-			if last >= 0 {
+			if sameScope {
 				event = &sessionSwitchEvent{
 					Time:      now,
 					Agent:     agent,
@@ -363,10 +366,11 @@ func (s sessionLedger) observe(observation sessionObservation) (sessionRecord, *
 				}
 			}
 			span := sessionAccountSpan{
-				AccountID: accountID,
-				Label:     observation.Label,
-				From:      now,
-				To:        now,
+				AccountID:   accountID,
+				PublicScope: observation.PublicScope,
+				Label:       observation.Label,
+				From:        now,
+				To:          now,
 			}
 			if last < 0 {
 				// Usage reported before the first account sighting belongs

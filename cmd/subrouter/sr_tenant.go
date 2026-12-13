@@ -28,7 +28,7 @@ Usage:
   %[1]s create <name> [--server <name>]
   %[1]s list [--server <name>]
   %[1]s key create <tenant> [--server <name>]
-  %[1]s key revoke <tenant> <key-prefix> [--server <name>]
+  %[1]s key revoke <tenant> <key-id-or-prefix> [--server <name>]
 
 Commands talk to a named server's admin endpoints (or the default server).
 Without a configured server they operate on the local state dir, for use on
@@ -119,6 +119,8 @@ func localTenantRegistry() *tenant.Registry {
 }
 
 type tenantAdminKeyView struct {
+	ID        string    `json:"id"`
+	Revision  string    `json:"revision"`
 	Prefix    string    `json:"prefix"`
 	CreatedAt time.Time `json:"createdAt"`
 }
@@ -137,6 +139,9 @@ func (r srRunner) tenantCreate(ctx context.Context, args []string) error {
 	}
 	name := positional[0]
 	if remote {
+		if used, err := r.tenantCreateV2(ctx, server, name); used || err != nil {
+			return err
+		}
 		var created struct {
 			Tenant tenantAdminView `json:"tenant"`
 			Key    string          `json:"key"`
@@ -171,7 +176,8 @@ func (r srRunner) tenantList(ctx context.Context, args []string) error {
 	where := "local"
 	if remote {
 		where = server.Name
-		if err := r.tenantAdminRequest(ctx, server, http.MethodGet, "/_subrouter/tenants", nil, &views); err != nil {
+		views, err = r.listRemoteTenants(ctx, server)
+		if err != nil {
 			return err
 		}
 	} else {
@@ -194,7 +200,11 @@ func (r srRunner) tenantList(ctx context.Context, args []string) error {
 	for _, view := range views {
 		prefixes := make([]string, 0, len(view.Keys))
 		for _, key := range view.Keys {
-			prefixes = append(prefixes, key.Prefix+"…")
+			if key.ID != "" {
+				prefixes = append(prefixes, key.ID)
+			} else {
+				prefixes = append(prefixes, key.Prefix+"…")
+			}
 		}
 		fmt.Fprintf(r.out, "%s\t%s\tkeys: %s\n", view.ID, view.Name, strings.Join(prefixes, ", "))
 	}
@@ -208,6 +218,9 @@ func (r srRunner) tenantKeyCreate(ctx context.Context, args []string) error {
 	}
 	ref := positional[0]
 	if remote {
+		if used, err := r.tenantKeyCreateV2(ctx, server, ref); used || err != nil {
+			return err
+		}
 		id, name, err := r.resolveRemoteTenant(ctx, server, ref)
 		if err != nil {
 			return err
@@ -247,6 +260,9 @@ func (r srRunner) tenantKeyRevoke(ctx context.Context, args []string) error {
 	}
 	ref, keyRef := positional[0], positional[1]
 	if remote {
+		if isV2TenantKeyID(keyRef) {
+			return r.tenantKeyRevokeV2(ctx, server, ref, keyRef)
+		}
 		id, name, err := r.resolveRemoteTenant(ctx, server, ref)
 		if err != nil {
 			return err
@@ -295,11 +311,7 @@ func (r srRunner) tenantAdminRequest(ctx context.Context, server srServerConfig,
 	if body != nil {
 		reader = bytes.NewReader(body)
 	}
-	protectedServer := server
-	if strings.TrimSpace(protectedServer.TenantKey) == "" {
-		protectedServer.TenantKey = "protected-tenant-admin-request"
-	}
-	baseURL, err := secureTenantServerURL(ctx, codexProxyRootURL(server.URL), protectedServer)
+	baseURL, err := tenantAdminBaseURL(ctx, server)
 	if err != nil {
 		return err
 	}
@@ -329,4 +341,12 @@ func (r srRunner) tenantAdminRequest(ctx context.Context, server srServerConfig,
 		return nil
 	}
 	return json.NewDecoder(res.Body).Decode(out)
+}
+
+func tenantAdminBaseURL(ctx context.Context, server srServerConfig) (string, error) {
+	protectedServer := server
+	if strings.TrimSpace(protectedServer.TenantKey) == "" {
+		protectedServer.TenantKey = "protected-tenant-admin-request"
+	}
+	return secureTenantServerURL(ctx, codexProxyRootURL(server.URL), protectedServer)
 }

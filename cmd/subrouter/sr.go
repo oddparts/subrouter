@@ -67,9 +67,11 @@ Usage:
                         opencode-zen, grok, qwen, qwen-token,
                         qwen-anthropic, claude)
   sr key-credit         List Claude API-key credit grants (remaining, expiry, pace)
+  sr key-credit show id:<account-id>  Read a Claude API-key grant through API v2
   sr key-credit set <label> --amount 200 --expires YYYY-MM-DD [--spent N]
   sr import             Import current ~/.codex/auth.json account
   sr list [--ids]        List accounts; --ids adds exact identifiers
+  sr list --opaque-ids   List API v2 account IDs on the selected server
   sr switch [email]     Switch active Codex account and sync OpenCode/pi
   sr g [email]          Switch active account, sync OpenCode/pi, and restart Codex.app
   sr gui [email]        Switch active account, sync OpenCode/pi, and restart Codex.app
@@ -160,6 +162,7 @@ Advanced setup:
                         Remove one Codex or Claude account from the selected server
   sr account rename claude <account-id> <new-name>
                         Rename a subscription profile without moving its credential
+                        Use id:<account-id> to address an API v2 account
   sr account import --only <label>
                         Copy one local credential for a canary
   sr account import --all
@@ -390,7 +393,7 @@ func normalizeProviderAddArgs(args []string) []string {
 }
 
 func (r srRunner) run(ctx context.Context, args []string) error {
-	return r.explainHostRouteError(r.runCommand(ctx, args))
+	return r.explainHostRouteError(r.runCommand(withSRV2Discovery(ctx), args))
 }
 
 func (r srRunner) runCommand(ctx context.Context, args []string) error {

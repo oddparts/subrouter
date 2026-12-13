@@ -1142,7 +1142,7 @@ func (r srRunner) serverStatus(ctx context.Context, store srServerStore, name st
 }
 
 func (r srRunner) serverStatusFor(ctx context.Context, server srServerConfig) error {
-	ctx, cancel := context.WithCancel(ctx)
+	ctx, cancel := context.WithCancel(withSRV2Discovery(ctx))
 	defer cancel()
 	// The trailing sections are independent server reads. Start them now so
 	// they overlap the usage fetch and the Claude balance enrichment instead
@@ -1154,7 +1154,7 @@ func (r srRunner) serverStatusFor(ctx context.Context, server srServerConfig) er
 		srRunner.printCodexCapacityStatus,
 		srRunner.printTokenUsageStatus,
 	)
-	usage, available, err := r.fetchServerUsageStatuses(ctx, server)
+	usage, available, err := r.fetchServerStatusUsage(ctx, server)
 	if err != nil {
 		return err
 	}
@@ -1219,9 +1219,26 @@ func (r srRunner) startServerStatusSections(ctx context.Context, server srServer
 }
 
 func (r srRunner) listServerAccounts(ctx context.Context, server srServerConfig, args []string) error {
-	showIDs, err := r.accountListIDs(args)
-	if err != nil {
-		return err
+	opaqueIDs := len(args) == 1 && args[0] == "--opaque-ids"
+	var showIDs bool
+	if !opaqueIDs {
+		var err error
+		showIDs, err = r.accountListIDs(args)
+		if err != nil {
+			return err
+		}
+	}
+	if opaqueIDs || !serverHasLegacyAdminStatus(server) {
+		client, err := r.serverV2Client(ctx, server, 15*time.Second)
+		if err != nil {
+			return err
+		}
+		if client.supports(http.MethodGet, "/accounts") && (opaqueIDs || selectV2StatusView(client, server)) {
+			return r.listV2Accounts(ctx, client, server)
+		}
+		if opaqueIDs {
+			return fmt.Errorf("server %s does not advertise API v2 account inventory", server.Name)
+		}
 	}
 	remoteAccounts, err := r.fetchServerAccounts(ctx, server)
 	if err != nil {
@@ -1432,6 +1449,7 @@ type remoteServerAccount struct {
 type remoteAccountPolicy struct {
 	ID       string            `json:"id"`
 	Provider accounts.Provider `json:"provider"`
+	Revision string            `json:"revision,omitempty"`
 	Enabled  bool              `json:"enabled"`
 	Priority int               `json:"priority"`
 	EndsAt   time.Time         `json:"ends_at,omitzero"`
@@ -1603,7 +1621,13 @@ func (r srRunner) deleteServerAccountPolicy(ctx context.Context, server srServer
 	return r.serverAccountPolicyRequest(ctx, server, http.MethodDelete, provider, accountID, "", nil, nil)
 }
 
-func (r srRunner) serverAccountPolicyRequest(ctx context.Context, server srServerConfig, method, provider, accountID, operation string, body any, out any) error {
+func (r srRunner) serverAccountPolicyRequest(ctx context.Context, server srServerConfig, method, provider, accountID, operation string, body any, out *remoteAccountPolicy) error {
+	if id, explicit, err := srV2AccountSelector(accountID); explicit {
+		if err != nil {
+			return err
+		}
+		return r.serverV2AccountPolicyRequest(ctx, server, method, provider, id, operation, body, out)
+	}
 	baseURL, err := serverControlBaseURL(server)
 	if err != nil {
 		return err

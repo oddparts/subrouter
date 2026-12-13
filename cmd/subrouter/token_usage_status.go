@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -132,39 +134,98 @@ func formatTokenUsageLatency(ms int64) string {
 // status. Best effort: an older daemon, a missing endpoint, or no traffic
 // prints nothing.
 func (r srRunner) printTokenUsageStatus(ctx context.Context, server srServerConfig) {
-	baseURL, err := serverControlBaseURL(server)
+	version, err := r.serverV2Client(ctx, server, 10*time.Second)
 	if err != nil {
 		return
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/_subrouter/token-usage?since=24h", nil)
+	var rows []proxy.TokenUsageRow
+	if version.supports(http.MethodGet, "/usage/tokens") {
+		rows, err = version.fetchTokenUsage(ctx, time.Now())
+	} else {
+		rows, err = r.fetchLegacyTokenUsage(ctx, server)
+	}
 	if err != nil {
 		return
 	}
-	addServerAdminAuth(req, server)
-	secured, err := r.securedRequestClientForServer(server, baseURL, 10*time.Second)
-	if err != nil {
-		return
-	}
-	res, err := secured.Do(req)
-	if err != nil {
-		return
-	}
-	defer res.Body.Close()
-	if res.StatusCode != http.StatusOK {
-		return
-	}
-	var usage struct {
-		Rows []proxy.TokenUsageRow `json:"rows"`
-	}
-	if err := json.NewDecoder(io.LimitReader(res.Body, 16<<20)).Decode(&usage); err != nil {
-		return
-	}
-	lines := tokenUsageStatusLines(usage.Rows, "24h")
+	lines := tokenUsageStatusLines(rows, "24h")
 	if len(lines) == 0 {
 		return
 	}
 	fmt.Fprintln(r.out)
 	for _, line := range lines {
 		fmt.Fprintln(r.out, line)
+	}
+}
+
+func (r srRunner) fetchLegacyTokenUsage(ctx context.Context, server srServerConfig) ([]proxy.TokenUsageRow, error) {
+	baseURL, err := serverControlBaseURL(server)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/_subrouter/token-usage?since=24h", nil)
+	if err != nil {
+		return nil, redactServerRequestError(err, server)
+	}
+	addServerAdminAuth(req, server)
+	secured, err := r.securedRequestClientForServer(server, baseURL, 10*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	res, err := secured.Do(req)
+	if err != nil {
+		return nil, redactServerRequestError(err, server)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("server token usage failed: %s", res.Status)
+	}
+	var usage struct {
+		Rows []proxy.TokenUsageRow `json:"rows"`
+	}
+	if err := json.NewDecoder(io.LimitReader(res.Body, 16<<20)).Decode(&usage); err != nil {
+		return nil, err
+	}
+	return usage.Rows, nil
+}
+
+func (c *srV2Client) fetchTokenUsage(ctx context.Context, now time.Time) ([]proxy.TokenUsageRow, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	now = now.UTC()
+	query := url.Values{
+		"from":  {now.Add(-24 * time.Hour).Truncate(time.Hour).Format(time.RFC3339)},
+		"to":    {now.Format(time.RFC3339Nano)},
+		"limit": {"500"},
+	}
+	var rows []proxy.TokenUsageRow
+	cursors := map[string]bool{}
+	for {
+		var page struct {
+			Data []struct {
+				proxy.TokenUsageRow
+				TTFBSecondsMax float64 `json:"ttfb_seconds_max"`
+				TTFBBuckets    []int64 `json:"ttfb_buckets"`
+			} `json:"data"`
+			NextCursor string `json:"next_cursor"`
+		}
+		if err := c.do(ctx, http.MethodGet, srV2Base+"/usage/tokens?"+query.Encode(), nil, &page); err != nil {
+			return nil, err
+		}
+		for _, wire := range page.Data {
+			row := wire.TokenUsageRow
+			if wire.TTFBBuckets != nil {
+				row.TTFBMsMax = int64(math.Round(wire.TTFBSecondsMax * 1000))
+				row.TTFBMsBuckets = wire.TTFBBuckets
+			}
+			rows = append(rows, row)
+		}
+		if page.NextCursor == "" {
+			return rows, nil
+		}
+		if cursors[page.NextCursor] {
+			return nil, fmt.Errorf("server API v2 returned a repeated token usage cursor")
+		}
+		cursors[page.NextCursor] = true
+		query.Set("cursor", page.NextCursor)
 	}
 }

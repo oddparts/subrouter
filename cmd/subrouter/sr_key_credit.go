@@ -18,8 +18,10 @@ import (
 
 const srKeyCreditUsage = `usage:
   sr key-credit                     list Claude API-key credit grants on the server
+  sr key-credit show id:<account-id> read one grant on a v2 server
   sr key-credit set <label> [--amount USD] [--expires YYYY-MM-DD] [--spent USD]
-                                    record a key's free credit grant and its expiry`
+                                    record a key's free credit grant and its expiry
+  sr key-credit set id:<account-id> --amount USD --expires YYYY-MM-DD [--spent USD]`
 
 // keyCredit reads or sets the server's Claude API-key credit grants. The
 // router paces each key so its grant is spent before it expires.
@@ -30,6 +32,16 @@ func (r srRunner) keyCredit(ctx context.Context, args []string) error {
 	}
 	if !ok {
 		return errors.New("sr key-credit needs a server; select one with 'sr remote use <name>'")
+	}
+	if len(args) == 2 && args[0] == "show" {
+		id, explicit, err := srV2AccountSelector(strings.TrimSpace(args[1]))
+		if err != nil {
+			return err
+		}
+		if !explicit {
+			return errors.New(srKeyCreditUsage)
+		}
+		return r.keyCreditV2(ctx, server, http.MethodGet, id, nil)
 	}
 	if len(args) == 0 || args[0] == "list" || args[0] == "ls" {
 		var out map[string]proxy.ClaudeCreditStatus
@@ -54,6 +66,10 @@ func (r srRunner) keyCredit(ctx context.Context, args []string) error {
 		return errors.New(srKeyCreditUsage)
 	}
 	id := strings.TrimSpace(args[1])
+	v2ID, explicit, err := srV2AccountSelector(id)
+	if err != nil {
+		return err
+	}
 	if !strings.HasPrefix(id, "claude:") {
 		id = "claude:" + id
 	}
@@ -67,6 +83,9 @@ func (r srRunner) keyCredit(ctx context.Context, args []string) error {
 	}
 	if flags.NArg() != 0 {
 		return errors.New(srKeyCreditUsage)
+	}
+	if explicit {
+		return r.setKeyCreditV2(ctx, server, flags, v2ID, *amount, *expires, *spent)
 	}
 	payload := map[string]any{"account_id": id}
 	if *amount > 0 {

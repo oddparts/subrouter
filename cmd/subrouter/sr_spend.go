@@ -32,7 +32,7 @@ type bedrockCostSummaryView struct {
 	ByModel          map[string]bedrockModelAggView `json:"by_model"`
 }
 
-// fetchBedrockSummary pulls the server's AWS Bedrock cost/throttle summary.
+// Spend needs the all-time totals from the legacy report.
 func (r srRunner) fetchBedrockSummary(ctx context.Context, server srServerConfig) (bedrockCostSummaryView, error) {
 	var summary bedrockCostSummaryView
 	baseURL, err := serverControlBaseURL(server)
@@ -161,7 +161,7 @@ type azureCodexCostSummaryView struct {
 	ByReason     map[string]int                    `json:"by_reason"`
 }
 
-// fetchAzureCodexSummary pulls the server's Azure Codex spend summary.
+// Status needs the all-time totals and reasons from the legacy report.
 func (r srRunner) fetchAzureCodexSummary(ctx context.Context, server srServerConfig) (azureCodexCostSummaryView, error) {
 	var summary azureCodexCostSummaryView
 	baseURL, err := serverControlBaseURL(server)

@@ -42,6 +42,7 @@ func (r srRunner) resetAgainstServer(ctx context.Context, args []string, fixedSe
 		fmt.Fprintln(r.errOut, "  Redeem a ChatGPT Pro rate-limit reset credit.")
 		fmt.Fprintln(r.errOut, "  No args: reset the best cooked account with a credit available.")
 		fmt.Fprintln(r.errOut, "  <email>: reset a specific account.")
+		fmt.Fprintln(r.errOut, "  id:<account-id>: select an opaque account ID on a v2 server.")
 		fmt.Fprintln(r.errOut, "  --all: reset every cooked account that has a credit. Shows the list and")
 		fmt.Fprintln(r.errOut, "         asks first; --yes skips the question.")
 		fmt.Fprintln(r.errOut, "  --candidates: list cooked accounts with a credit, by weekly wait and")
@@ -130,12 +131,6 @@ func (r srRunner) resetAgainstServer(ctx context.Context, args []string, fixedSe
 		}
 		return r.resetLocalGTO(ctx, *count, *dryRun)
 	}
-	if *listCandidates {
-		if ok {
-			return r.resetRemoteCandidates(ctx, server, minWait)
-		}
-		return r.resetLocal(ctx, "", true, true, minWait, nil)
-	}
 	var confirm func(int) error
 	if *all && !*dryRun {
 		confirm = func(int) error { return nil }
@@ -143,11 +138,36 @@ func (r srRunner) resetAgainstServer(ctx context.Context, args []string, fixedSe
 			confirm = r.confirmResetAll
 		}
 	}
+	id, explicit, err := srV2AccountSelector(email)
+	if err != nil {
+		return err
+	}
+	if explicit && !ok {
+		return fmt.Errorf("an opaque account ID requires a selected server")
+	}
 	if ok {
+		if email == "" || explicit {
+			v2, err := r.serverV2Client(ctx, server, 60*time.Second)
+			if err != nil {
+				return err
+			}
+			if v2 != nil && v2.supports(http.MethodPost, "/admin/quota-resets") {
+				return r.resetRemoteV2(ctx, v2, server, id, *all, *dryRun, *listCandidates, minWait, confirm)
+			}
+			if explicit {
+				return fmt.Errorf("server %s does not advertise quota resets for opaque account IDs", server.Name)
+			}
+		}
+		if *listCandidates {
+			return r.resetRemoteCandidates(ctx, server, minWait)
+		}
 		if *all && !*dryRun {
 			return r.resetRemoteAllConfirmed(ctx, server, minWait, confirm)
 		}
 		return r.resetRemote(ctx, server, email, *all, *dryRun, minWait)
+	}
+	if *listCandidates {
+		return r.resetLocal(ctx, "", true, true, minWait, nil)
 	}
 	return r.resetLocal(ctx, email, *all, *dryRun, minWait, confirm)
 }

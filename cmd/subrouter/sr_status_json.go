@@ -368,7 +368,7 @@ func writeSRStatusJSON(out io.Writer, rows []srUsageRow, server string, now time
 // text-only trailing sections and refuses servers that predate usage-status,
 // whose fallback is an opaque text body.
 func (r srRunner) serverStatusJSONFor(ctx context.Context, server srServerConfig) error {
-	usage, available, err := r.fetchServerUsageStatuses(ctx, server)
+	usage, available, err := r.fetchServerStatusUsage(ctx, server)
 	if err != nil {
 		return err
 	}

@@ -2,10 +2,7 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
 	"regexp"
 	"strings"
 	"time"
@@ -63,34 +60,13 @@ func sameBuildIdentity(client buildversion.Info, serverVersion, serverCommit str
 
 // printDeploymentVisibilityStatus prints server rollout and build identity details.
 func (r srRunner) printDeploymentVisibilityStatus(ctx context.Context, server srServerConfig) {
-	baseURL, err := serverControlBaseURL(server)
-	if err != nil {
-		return
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/_subrouter/health", nil)
-	if err != nil {
-		return
-	}
-	addServerAdminAuth(req, server)
-	client, err := r.securedRequestClientForServer(server, baseURL, 10*time.Second)
-	if err != nil {
-		return
-	}
-	res, err := client.Do(req)
-	if err != nil {
-		return
-	}
-	defer res.Body.Close()
-	if res.StatusCode != http.StatusOK {
-		return
-	}
 	var health struct {
 		Version  string                          `json:"version"`
 		Build    buildVisibilityView             `json:"build"`
 		Release  *releaseStateView               `json:"release"`
 		Recovery map[string]recoveryCountersView `json:"recovery_counters"`
 	}
-	if err := json.NewDecoder(io.LimitReader(res.Body, 256<<10)).Decode(&health); err != nil {
+	if err := r.fetchLegacyServerHealth(ctx, server, &health); err != nil {
 		return
 	}
 	clientInfo := buildversion.Get()

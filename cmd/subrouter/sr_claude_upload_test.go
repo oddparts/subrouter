@@ -21,6 +21,10 @@ import (
 func TestUploadServerClaudeProfileUsesProtectedHTTPOnly(t *testing.T) {
 	var preflightRequests, importRequests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/_subrouter/health" {
+			_, _ = io.WriteString(w, `{"ok":true}`)
+			return
+		}
 		if req.URL.Path != "/_subrouter/account-import" {
 			t.Errorf("path = %q, want account import endpoint", req.URL.Path)
 			http.Error(w, "unexpected path", http.StatusNotFound)

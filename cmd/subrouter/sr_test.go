@@ -237,6 +237,10 @@ func TestRemoteAddCodexWithDeviceAuthReachesIsolatedLogin(t *testing.T) {
 	var uploaded serverAccountImportRequest
 	var uploadCount int
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/_subrouter/health" {
+			_, _ = io.WriteString(w, `{"ok":true}`)
+			return
+		}
 		if req.URL.Path != "/_subrouter/account-import" {
 			t.Errorf("path = %q, want account import endpoint", req.URL.Path)
 			http.NotFound(w, req)
@@ -295,6 +299,10 @@ func TestRemoteAddCodexWithoutDeviceAuthReachesLogin(t *testing.T) {
 	t.Setenv("HOME", home)
 	var uploadCount int
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/_subrouter/health" {
+			_, _ = io.WriteString(w, `{"ok":true}`)
+			return
+		}
 		if req.URL.Path != "/_subrouter/account-import" {
 			t.Errorf("path = %q, want account import endpoint", req.URL.Path)
 			http.NotFound(w, req)

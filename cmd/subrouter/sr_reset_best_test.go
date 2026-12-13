@@ -12,6 +12,10 @@ import (
 func TestResetWithoutTargetAsksServerForBest(t *testing.T) {
 	var query string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/_subrouter/health" {
+			_, _ = io.WriteString(w, `{"ok":true}`)
+			return
+		}
 		if r.URL.Path != "/_subrouter/rate-limit-reset" {
 			t.Errorf("unexpected request %s", r.URL.Path)
 			http.NotFound(w, r)

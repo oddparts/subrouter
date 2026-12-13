@@ -216,7 +216,11 @@ func TestUploadAndRemoveServerKimiAccountUseProtectedImport(t *testing.T) {
 
 func TestRemoteKimiLoginPreflightsProviderBeforeDeviceAuthorization(t *testing.T) {
 	var requests atomic.Int32
-	serverHTTP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	serverHTTP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/_subrouter/health" {
+			_, _ = io.WriteString(w, `{"ok":true}`)
+			return
+		}
 		requests.Add(1)
 		_, _ = io.WriteString(w, `{"ok":true,"providers":["codex"]}`)
 	}))
@@ -261,8 +265,10 @@ func TestPlainHTTPAccountImportBypassesConfiguredProxy(t *testing.T) {
 	}))
 	defer proxy.Close()
 	var targetRequests atomic.Int32
-	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		targetRequests.Add(1)
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == serverAccountImportPath {
+			targetRequests.Add(1)
+		}
 		_, _ = io.WriteString(w, `{"ok":true}`)
 	}))
 	defer target.Close()

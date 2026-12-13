@@ -785,6 +785,10 @@ func TestSRAddUsesDefaultRemoteServer(t *testing.T) {
 	t.Setenv("HOME", home)
 	store := accounts.DefaultCodexStore()
 	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/_subrouter/health" {
+			_, _ = io.WriteString(w, `{"ok":true}`)
+			return
+		}
 		if req.URL.Path != serverAccountImportPath {
 			t.Errorf("unexpected path: %s", req.URL.Path)
 			http.Error(w, "unexpected path", http.StatusNotFound)
@@ -843,6 +847,10 @@ func TestSRAddUsesExplicitRemoteServerWhileTeamStorageIsActive(t *testing.T) {
 	}
 	var methods []string
 	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/_subrouter/health" {
+			_, _ = io.WriteString(w, `{"ok":true}`)
+			return
+		}
 		methods = append(methods, req.Method)
 		if req.URL.Path != serverAccountImportPath {
 			http.NotFound(w, req)
@@ -1251,6 +1259,10 @@ func TestSRServerLoginUploadsFreshAuthAndRestoresLocalChain(t *testing.T) {
 	var imported accounts.StoredCodexAccount
 	var preflightRequests, importRequests int
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/_subrouter/health" {
+			_, _ = io.WriteString(w, `{"ok":true}`)
+			return
+		}
 		if req.URL.Path != "/_subrouter/account-import" {
 			t.Errorf("path = %q, want account import endpoint", req.URL.Path)
 			http.Error(w, "unexpected path", http.StatusNotFound)

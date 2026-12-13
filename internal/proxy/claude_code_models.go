@@ -182,6 +182,10 @@ func (s Server) claudeCodeScope(r *http.Request) *claudeCodeState {
 	}
 	var sessionAuthority [32]byte
 	copy(sessionAuthority[:], h.Sum(nil))
+	if provider := r.PathValue("provider"); provider != "" {
+		api, _ := v2CatalogAPI(r)
+		fmt.Fprint(h, "v2-provider\x00", provider, "\x00", api, "\x00")
+	}
 	snapshot, generation, err := s.accountPolicySnapshotContext(r.Context())
 	fmt.Fprint(h, generation, "\x00", err != nil, "\x00")
 	sort.Slice(snapshot, func(i, j int) bool {

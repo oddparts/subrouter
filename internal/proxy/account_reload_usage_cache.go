@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"maps"
+	"slices"
 	"strings"
 
 	"oddparts.dev/subrouter/internal/accounts"
@@ -59,6 +60,12 @@ func (r *AccountRef) invalidateReplacedAccountUsage(previous, current []accounts
 	for _, account := range replaced {
 		r.clearUsageThrottleState(account.ID + "\x00" + string(account.Provider))
 		r.clearUsageCollectionState(account)
+		history := v2HistoryFor(r.store, account)
+		if !slices.ContainsFunc(current, func(a accounts.Account) bool {
+			return a.CredentialIdentity() == account.CredentialIdentity() && v2HistoryFor(r.store, a) == history
+		}) {
+			_ = history.retire(account)
+		}
 	}
 
 	// A failed status refresh must not resurrect the previous login's

@@ -1,8 +1,9 @@
 {
   "openapi": "3.1.0",
   "info": {
-    "title": "Subrouter native model API",
-    "version": "2.0.0"
+    "title": "Subrouter API",
+    "version": "2.0.0",
+    "description": "Discover the operations available to your credential through /capabilities. Paths are relative to an API base that ends in /api/v2. Provider-specific payloads use the provider's native format. The x-permission field identifies the required scope. Pool operations use the inference credential. Read operations accept the configured read or account management credentials. Manage and import operations require the corresponding tenant or server authorization. Operator operations require server administration access. Stack operations require a verified account in the configured Stack project and the matching control header. Where the server enables header authentication, administration accepts X-Subrouter-Admin-Token and imports accept X-Subrouter-Account-Import-Token. Private local transports can also grant access according to server policy.\n"
   },
   "servers": [
     {
@@ -70,6 +71,145 @@
         }
       }
     },
+    "/requests/{request_id}": {
+      "get": {
+        "summary": "Look up one request's accounting without replaying inference",
+        "x-permission": "pool",
+        "parameters": [
+          {
+            "name": "request_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 80
+            }
+          },
+          {
+            "$ref": "#/components/parameters/ReceiptProof"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Final receipt belonging to this caller",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Receipt"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Pending receipt. Retry using the same proof and credential.",
+            "headers": {
+              "Retry-After": {
+                "required": true,
+                "schema": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "request_id",
+                    "state"
+                  ],
+                  "properties": {
+                    "request_id": {
+                      "type": "string"
+                    },
+                    "state": {
+                      "const": "pending"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/Error",
+            "description": "Receipt is unavailable or does not belong to the supplied credential and proof"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/events": {
+      "get": {
+        "summary": "Subscribe to authorized changes when advertised",
+        "x-permission": "pool",
+        "parameters": [
+          {
+            "name": "Last-Event-ID",
+            "in": "header",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Opaque cursor from a previous connection"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "SSE change notifications with opaque cursor IDs. Event data is an empty JSON object.",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                },
+                "x-event-names": [
+                  "models.changed",
+                  "usage.changed",
+                  "accounts.changed",
+                  "resync"
+                ]
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/RetryError"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/health": {
+      "get": {
+        "summary": "Minimal service readiness and release version",
+        "x-permission": "read",
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Health"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/whoami": {
+      "get": {
+        "summary": "Current scope and permitted actions",
+        "x-permission": "read",
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Identity"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
     "/capabilities": {
       "get": {
         "summary": "Enabled operations and transports in this scope, plus supported compatibility clients",
@@ -84,19 +224,38 @@
         }
       }
     },
+    "/providers": {
+      "get": {
+        "summary": "Enabled provider families and supported protocols. Omit account details and upstream URLs.",
+        "x-permission": "read",
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Providers"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
     "/models": {
       "get": {
         "summary": "All authorized models, quota, observation time and completeness",
         "x-permission": "pool",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IfNoneMatch"
+          }
+        ],
         "responses": {
           "200": {
             "$ref": "#/components/responses/Catalog"
           },
+          "304": {
+            "$ref": "#/components/responses/NotModified"
+          },
           "default": {
             "$ref": "#/components/responses/Error"
-          },
-          "304": {
-            "description": "Unchanged snapshot"
           }
         }
       }
@@ -113,17 +272,20 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "$ref": "#/components/parameters/IfNoneMatch"
           }
         ],
         "responses": {
           "200": {
             "$ref": "#/components/responses/Model"
           },
+          "304": {
+            "$ref": "#/components/responses/NotModified"
+          },
           "default": {
             "$ref": "#/components/responses/Error"
-          },
-          "304": {
-            "description": "Unchanged snapshot"
           }
         }
       }
@@ -135,6 +297,15 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/Session"
+          },
+          {
+            "$ref": "#/components/parameters/AnthropicVersion"
+          },
+          {
+            "$ref": "#/components/parameters/AnthropicBeta"
+          },
+          {
+            "$ref": "#/components/parameters/BetaQuery"
           }
         ],
         "requestBody": {
@@ -143,6 +314,37 @@
         "responses": {
           "200": {
             "$ref": "#/components/responses/Inference"
+          },
+          "default": {
+            "$ref": "#/components/responses/NativeError"
+          }
+        }
+      }
+    },
+    "/c/anthropic/v1/messages/count_tokens": {
+      "post": {
+        "summary": "Native token count where advertised",
+        "x-permission": "pool",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Session"
+          },
+          {
+            "$ref": "#/components/parameters/AnthropicVersion"
+          },
+          {
+            "$ref": "#/components/parameters/AnthropicBeta"
+          },
+          {
+            "$ref": "#/components/parameters/BetaQuery"
+          }
+        ],
+        "requestBody": {
+          "$ref": "#/components/requestBodies/Inference"
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/TokenCount"
           },
           "default": {
             "$ref": "#/components/responses/NativeError"
@@ -172,6 +374,28 @@
         }
       }
     },
+    "/c/openai/responses/compact": {
+      "post": {
+        "summary": "Remote compaction where advertised",
+        "x-permission": "pool",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Session"
+          }
+        ],
+        "requestBody": {
+          "$ref": "#/components/requestBodies/Inference"
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Compaction"
+          },
+          "default": {
+            "$ref": "#/components/responses/NativeError"
+          }
+        }
+      }
+    },
     "/c/openai/chat/completions": {
       "post": {
         "summary": "Native OpenAI Chat Completions, including Kimi and Qwen",
@@ -194,19 +418,1563 @@
         }
       }
     },
+    "/providers/{provider}": {
+      "get": {
+        "summary": "One authorized provider scope",
+        "x-permission": "read",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Provider"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Provider scope",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Provider"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/p/{provider}/models": {
+      "get": {
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Provider"
+          },
+          {
+            "$ref": "#/components/parameters/Api"
+          },
+          {
+            "$ref": "#/components/parameters/IfNoneMatch"
+          }
+        ],
+        "summary": "Within the selected provider scope. All authorized models, quota, observation time and completeness",
+        "x-permission": "pool",
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Catalog"
+          },
+          "304": {
+            "$ref": "#/components/responses/NotModified"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/p/{provider}/models/{id}": {
+      "get": {
+        "summary": "Within the selected provider scope. Same record by canonical ID or alias. Encode a slash in an ID as %2F.",
+        "x-permission": "pool",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Provider"
+          },
+          {
+            "$ref": "#/components/parameters/Api"
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/IfNoneMatch"
+          }
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Model"
+          },
+          "304": {
+            "$ref": "#/components/responses/NotModified"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/p/{provider}/v1/messages": {
+      "post": {
+        "summary": "Within the selected provider scope. Native Anthropic Messages",
+        "x-permission": "pool",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Provider"
+          },
+          {
+            "$ref": "#/components/parameters/Session"
+          },
+          {
+            "$ref": "#/components/parameters/AnthropicVersion"
+          },
+          {
+            "$ref": "#/components/parameters/AnthropicBeta"
+          },
+          {
+            "$ref": "#/components/parameters/BetaQuery"
+          }
+        ],
+        "requestBody": {
+          "$ref": "#/components/requestBodies/Inference"
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Inference"
+          },
+          "default": {
+            "$ref": "#/components/responses/NativeError"
+          }
+        }
+      }
+    },
+    "/p/{provider}/v1/messages/count_tokens": {
+      "post": {
+        "summary": "Within the selected provider scope. Native token count where advertised",
+        "x-permission": "pool",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Provider"
+          },
+          {
+            "$ref": "#/components/parameters/Session"
+          },
+          {
+            "$ref": "#/components/parameters/AnthropicVersion"
+          },
+          {
+            "$ref": "#/components/parameters/AnthropicBeta"
+          },
+          {
+            "$ref": "#/components/parameters/BetaQuery"
+          }
+        ],
+        "requestBody": {
+          "$ref": "#/components/requestBodies/Inference"
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/TokenCount"
+          },
+          "default": {
+            "$ref": "#/components/responses/NativeError"
+          }
+        }
+      }
+    },
+    "/p/{provider}/responses": {
+      "post": {
+        "summary": "Within the selected provider scope. Native OpenAI Responses",
+        "x-permission": "pool",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Provider"
+          },
+          {
+            "$ref": "#/components/parameters/Session"
+          }
+        ],
+        "requestBody": {
+          "$ref": "#/components/requestBodies/Inference"
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Inference"
+          },
+          "default": {
+            "$ref": "#/components/responses/NativeError"
+          }
+        }
+      }
+    },
+    "/p/{provider}/responses/compact": {
+      "post": {
+        "summary": "Within the selected provider scope. Remote compaction where advertised",
+        "x-permission": "pool",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Provider"
+          },
+          {
+            "$ref": "#/components/parameters/Session"
+          }
+        ],
+        "requestBody": {
+          "$ref": "#/components/requestBodies/Inference"
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Compaction"
+          },
+          "default": {
+            "$ref": "#/components/responses/NativeError"
+          }
+        }
+      }
+    },
+    "/p/{provider}/chat/completions": {
+      "post": {
+        "summary": "Within the selected provider scope. Native OpenAI Chat Completions, including Kimi and Qwen",
+        "x-permission": "pool",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Provider"
+          },
+          {
+            "$ref": "#/components/parameters/Session"
+          }
+        ],
+        "requestBody": {
+          "$ref": "#/components/requestBodies/Inference"
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Inference"
+          },
+          "default": {
+            "$ref": "#/components/responses/NativeError"
+          }
+        }
+      }
+    },
+    "/p/bedrock/native/model/{model}/invoke": {
+      "post": {
+        "summary": "Invoke a Bedrock model using native JSON",
+        "description": "When a separate Bedrock gateway credential is configured, supply it in X-Api-Key alongside pool authorization. Subrouter signs the upstream request.",
+        "x-permission": "pool",
+        "x-provider-access-required": true,
+        "parameters": [
+          {
+            "in": "path",
+            "name": "model",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096
+            }
+          }
+        ],
+        "requestBody": {
+          "$ref": "#/components/requestBodies/Object"
+        },
+        "responses": {
+          "200": {
+            "description": "Native provider response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/VendorError"
+          }
+        }
+      }
+    },
+    "/p/bedrock/native/model/{model}/invoke-with-response-stream": {
+      "post": {
+        "summary": "Invoke a Bedrock model using the native AWS event stream",
+        "description": "When a separate Bedrock gateway credential is configured, supply it in X-Api-Key alongside pool authorization. Subrouter signs the upstream request.",
+        "x-permission": "pool",
+        "x-provider-access-required": true,
+        "parameters": [
+          {
+            "in": "path",
+            "name": "model",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096
+            }
+          }
+        ],
+        "requestBody": {
+          "$ref": "#/components/requestBodies/Object"
+        },
+        "responses": {
+          "200": {
+            "description": "Native provider response",
+            "content": {
+              "application/vnd.amazon.eventstream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/VendorError"
+          }
+        }
+      }
+    },
+    "/p/antigravity/native/v1internal:generateContent": {
+      "post": {
+        "summary": "Generate content using the Antigravity Cloud Code protocol",
+        "description": "The request project must match the account's authorized upstream project.",
+        "x-permission": "pool",
+        "x-provider-access-required": true,
+        "requestBody": {
+          "$ref": "#/components/requestBodies/Object"
+        },
+        "responses": {
+          "200": {
+            "description": "Native provider response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/VendorError"
+          }
+        }
+      }
+    },
+    "/p/antigravity/native/v1internal:streamGenerateContent": {
+      "post": {
+        "summary": "Stream content using the Antigravity Cloud Code protocol",
+        "description": "The request project must match the account's authorized upstream project.",
+        "x-permission": "pool",
+        "x-provider-access-required": true,
+        "requestBody": {
+          "$ref": "#/components/requestBodies/Object"
+        },
+        "responses": {
+          "200": {
+            "description": "Native provider response",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "type": "object"
+                    },
+                    {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/VendorError"
+          }
+        }
+      }
+    },
+    "/accounts": {
+      "get": {
+        "summary": "Inventory including current state, plan and supported models",
+        "x-permission": "read",
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Accounts"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/accounts/{id}": {
+      "get": {
+        "summary": "One inventory record",
+        "x-permission": "read",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/AccountID"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Account"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
     "/usage": {
       "get": {
         "summary": "All accounts and windows with the most recent hour of readings in one request",
         "x-permission": "read",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IfNoneMatch"
+          }
+        ],
         "responses": {
           "200": {
             "$ref": "#/components/responses/Usage"
           },
+          "304": {
+            "$ref": "#/components/responses/NotModified"
+          },
           "default": {
             "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/accounts/{id}/usage": {
+      "get": {
+        "summary": "Same account with from and to for up to 30 days of retained readings",
+        "x-permission": "read",
+        "description": "The range is half-open and at most 30 days. By default it covers the latest hour.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/AccountID"
+            }
           },
-          "304": {
-            "description": "Unchanged snapshot"
+          {
+            "$ref": "#/components/parameters/From"
+          },
+          {
+            "$ref": "#/components/parameters/To"
+          }
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/AccountUsage"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/usage/tokens": {
+      "get": {
+        "summary": "Token counts by time, account, model and pool, with missing-usage counts",
+        "x-permission": "operator",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/From"
+          },
+          {
+            "$ref": "#/components/parameters/To"
+          },
+          {
+            "in": "query",
+            "name": "pool",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "model",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "account_id",
+            "schema": {
+              "$ref": "#/components/schemas/AccountID"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/Cursor"
+          },
+          {
+            "$ref": "#/components/parameters/Limit"
+          }
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/TokenPage"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/usage/costs": {
+      "get": {
+        "summary": "Costs grouped by unit, source and kind, including Bedrock and Azure reports",
+        "x-permission": "operator",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/From"
+          },
+          {
+            "$ref": "#/components/parameters/To"
+          },
+          {
+            "in": "query",
+            "name": "pool",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "model",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "account_id",
+            "schema": {
+              "$ref": "#/components/schemas/AccountID"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/Cursor"
+          },
+          {
+            "$ref": "#/components/parameters/Limit"
+          }
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/CostPage"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/usage/devices": {
+      "get": {
+        "summary": "Device aggregates with opaque device references",
+        "x-permission": "operator",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/From"
+          },
+          {
+            "$ref": "#/components/parameters/To"
+          },
+          {
+            "in": "query",
+            "name": "pool",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "model",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "account_id",
+            "schema": {
+              "$ref": "#/components/schemas/AccountID"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/Cursor"
+          },
+          {
+            "$ref": "#/components/parameters/Limit"
+          }
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/DevicePage"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/sessions": {
+      "get": {
+        "summary": "Filterable assignment list, including activity and last use",
+        "x-permission": "manage",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "agent",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "account_id",
+            "schema": {
+              "$ref": "#/components/schemas/AccountID"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/Cursor"
+          },
+          {
+            "$ref": "#/components/parameters/Limit"
+          }
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/AssignmentPage"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/sessions/{agent}/{session_id}": {
+      "get": {
+        "summary": "One authorized assignment. Preserve tenant exact-session restrictions and global admin checks.",
+        "x-permission": "read",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "agent",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Original session ID or opaque session reference"
+          }
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Assignment"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/admin/accounts/{id}/policy": {
+      "get": {
+        "summary": "Enabled flag, priority, scheduled end, renewal and revision",
+        "x-permission": "manage",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/AccountID"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Policy"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "patch": {
+        "summary": "Change only supplied policy fields. Null clears an optional date.",
+        "x-permission": "manage",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/AccountID"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/Revision"
+          }
+        ],
+        "requestBody": {
+          "$ref": "#/components/requestBodies/PolicyPatch"
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Policy"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error",
+            "description": "Invalid policy patch"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error",
+            "description": "Policy revision changed"
+          },
+          "428": {
+            "$ref": "#/components/responses/Error",
+            "description": "If-Match is required"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/admin/accounts/{id}/rename": {
+      "post": {
+        "summary": "Rename a supported stored profile. Preserve its public ID.",
+        "x-permission": "manage",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/AccountID"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/Revision"
+          }
+        ],
+        "requestBody": {
+          "$ref": "#/components/requestBodies/Rename"
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/RenamedAccount"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error",
+            "description": "Account revision changed"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error",
+            "description": "Provider does not support renaming this account"
+          },
+          "428": {
+            "$ref": "#/components/responses/Error",
+            "description": "If-Match is required"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/admin/accounts/{id}": {
+      "delete": {
+        "summary": "Remove credential using existing provider-specific rules",
+        "x-permission": "manage",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/AccountID"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/Revision"
+          }
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/DeletedAccount"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error",
+            "description": "Account revision changed"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error",
+            "description": "Provider does not support removing this account"
+          },
+          "428": {
+            "$ref": "#/components/responses/Error",
+            "description": "If-Match is required"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/admin/accounts/refresh": {
+      "post": {
+        "summary": "Explicit credential check, optionally narrowed to one ID",
+        "x-permission": "manage",
+        "requestBody": {
+          "$ref": "#/components/requestBodies/Refresh"
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/RefreshedAccounts"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/admin/imports": {
+      "get": {
+        "summary": "Supported import methods and current import availability",
+        "x-permission": "import",
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/ImportCapabilities"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "post": {
+        "summary": "Validated provider enrollment or tenant upload through the existing importer",
+        "x-permission": "import",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Idempotency"
+          }
+        ],
+        "requestBody": {
+          "$ref": "#/components/requestBodies/Import"
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/ImportResult"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error",
+            "description": "Mutation key already admitted or bound to another payload"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error",
+            "description": "Content-Type must be application/json"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error",
+            "description": "Import method or provider is unavailable to this caller"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error",
+            "description": "Import service or public result ID is unavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/admin/accounts/{id}/qwen-console": {
+      "post": {
+        "summary": "Renew Qwen telemetry access for the selected account",
+        "x-permission": "import",
+        "description": "Requires a Qwen Token Plan account.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/AccountID"
+            }
+          }
+        ],
+        "requestBody": {
+          "$ref": "#/components/requestBodies/QwenConsole"
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/AccountObservation"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/admin/accounts/{id}/claude-web-balance": {
+      "post": {
+        "summary": "Numeric balance observation only. Browser cookies stay local.",
+        "x-permission": "manage",
+        "description": "Requires a Claude OAuth account. Observation timestamps may be at most five minutes in the future.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/AccountID"
+            }
+          }
+        ],
+        "requestBody": {
+          "$ref": "#/components/requestBodies/Balance"
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/AccountObservation"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error",
+            "description": "A newer or conflicting observation already exists"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/admin/accounts/{id}/credit": {
+      "get": {
+        "summary": "Read grant, spend, expiry and estimate source",
+        "x-permission": "read",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/AccountID"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Credit"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error",
+            "description": "Account is outside the supported Claude API-key pool"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error",
+            "description": "Credit store is unavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "put": {
+        "summary": "Set an absolute Claude API-key grant, expiry and optional spent amount",
+        "x-permission": "manage",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/AccountID"
+            }
+          }
+        ],
+        "requestBody": {
+          "$ref": "#/components/requestBodies/Grant"
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Credit"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error",
+            "description": "Account is outside the supported Claude API-key pool"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error",
+            "description": "Credit store is unavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/admin/reset-credits": {
+      "get": {
+        "summary": "Available provider reset credits",
+        "x-permission": "operator",
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/ResetCredits"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/admin/quota-resets": {
+      "post": {
+        "summary": "Select one opaque account, best or all. Require explicit dry-run choice and preserve minimum wait.",
+        "x-permission": "operator",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Idempotency"
+          }
+        ],
+        "requestBody": {
+          "$ref": "#/components/requestBodies/Reset"
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/QuotaResetResult"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error",
+            "description": "Reset outcome is uncertain or the idempotency key conflicts"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error",
+            "description": "Reset requires a managed Codex OAuth account"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/admin/sessions/{agent}/{session_id}": {
+      "delete": {
+        "summary": "Clear the specified assignment",
+        "x-permission": "operator",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "agent",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Original session ID or opaque session reference"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Assignment cleared",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "deleted"
+                  ],
+                  "properties": {
+                    "deleted": {
+                      "const": true
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/admin/tenants": {
+      "get": {
+        "summary": "Tenant inventory with opaque key references",
+        "x-permission": "operator",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Cursor"
+          },
+          {
+            "$ref": "#/components/parameters/Limit"
+          }
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/TenantPage"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "post": {
+        "summary": "Create a tenant. Return the initial key once.",
+        "x-permission": "operator",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Idempotency"
+          }
+        ],
+        "requestBody": {
+          "$ref": "#/components/requestBodies/Tenant"
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/IssuedTenantKey"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error",
+            "description": "Tenant name exists or the idempotency key conflicts"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/admin/tenants/{tenant}/keys": {
+      "post": {
+        "summary": "Issue a scoped key once",
+        "x-permission": "operator",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "tenant",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/Idempotency"
+          }
+        ],
+        "requestBody": {
+          "$ref": "#/components/requestBodies/Key"
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/IssuedTenantKey"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/admin/tenants/{tenant}/keys/{key}": {
+      "delete": {
+        "summary": "Revoke one exact key reference",
+        "x-permission": "operator",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "tenant",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "key",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/Revision"
+          }
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/OK"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error",
+            "description": "Key revision changed"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error",
+            "description": "Stack manages the requested key"
+          },
+          "428": {
+            "$ref": "#/components/responses/Error",
+            "description": "If-Match is required"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/diagnostics/errors": {
+      "get": {
+        "summary": "Which attempts failed, in which stage, with what safe error code and request ID?",
+        "x-permission": "operator",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/From"
+          },
+          {
+            "$ref": "#/components/parameters/To"
+          },
+          {
+            "$ref": "#/components/parameters/Cursor"
+          },
+          {
+            "$ref": "#/components/parameters/Limit"
+          }
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/DiagnosticErrorPage"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/diagnostics/account-state": {
+      "get": {
+        "summary": "Which accounts and windows contributed to a failure snapshot?",
+        "x-permission": "operator",
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/DiagnosticAccountState"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/diagnostics/credential-failures": {
+      "get": {
+        "summary": "Which credentials need operator attention, and when did failures start?",
+        "x-permission": "operator",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/From"
+          },
+          {
+            "$ref": "#/components/parameters/To"
+          },
+          {
+            "$ref": "#/components/parameters/Cursor"
+          },
+          {
+            "$ref": "#/components/parameters/Limit"
+          }
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/CredentialFailurePage"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/diagnostics/capacity": {
+      "get": {
+        "summary": "Which model and service-tier pools reported overload?",
+        "x-permission": "operator",
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Capacity"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/diagnostics/placements": {
+      "get": {
+        "summary": "How many requests moved between accounts, and why?",
+        "x-permission": "operator",
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Placements"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/diagnostics/traffic": {
+      "get": {
+        "summary": "What are request rates, latency and status counts?",
+        "x-permission": "operator",
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Traffic"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/diagnostics/streams": {
+      "get": {
+        "summary": "How often did streams terminate early?",
+        "x-permission": "operator",
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/StreamDrops"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/diagnostics/metrics": {
+      "get": {
+        "summary": "Prometheus placement counters",
+        "x-permission": "operator",
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Metrics"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/diagnostics/transcript-stats": {
+      "get": {
+        "summary": "How much transcript data is retained?",
+        "x-permission": "operator",
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/TranscriptStats"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/auth/stack": {
+      "post": {
+        "summary": "Exchange verified identity",
+        "x-permission": "stack",
+        "security": [
+          {
+            "bearer": [],
+            "stackControl": []
+          }
+        ],
+        "requestBody": {
+          "$ref": "#/components/requestBodies/StackExchange"
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/StackExchange"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/auth/stack/tenant": {
+      "delete": {
+        "summary": "Delete verified tenant",
+        "x-permission": "stack",
+        "security": [
+          {
+            "bearer": [],
+            "stackDelete": []
+          }
+        ],
+        "requestBody": {
+          "$ref": "#/components/requestBodies/StackDelete"
+        },
+        "responses": {
+          "200": {
+            "description": "Tenant deletion completed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok",
+                    "deleted"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "const": true
+                    },
+                    "deleted": {
+                      "type": "boolean"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Tenant deletion is pending",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok",
+                    "deletion_pending"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "const": false
+                    },
+                    "deletion_pending": {
+                      "const": true
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/c/claude-code/v1/models": {
+      "get": {
+        "summary": "Claude Code models",
+        "x-permission": "pool",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "description": "Native provisioned model page size"
+          }
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/ClaudeCodeModels"
+          },
+          "default": {
+            "$ref": "#/components/responses/NativeError"
+          }
+        }
+      }
+    },
+    "/c/claude-code/v1/messages": {
+      "post": {
+        "summary": "Claude Code messages",
+        "x-permission": "pool",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Session"
+          }
+        ],
+        "requestBody": {
+          "$ref": "#/components/requestBodies/Inference"
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/VendorStream"
+          },
+          "default": {
+            "$ref": "#/components/responses/NativeError"
+          }
+        }
+      }
+    },
+    "/c/claude-code/v1/messages/count_tokens": {
+      "post": {
+        "summary": "Claude Code messages/count_tokens",
+        "x-permission": "pool",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Session"
+          }
+        ],
+        "requestBody": {
+          "$ref": "#/components/requestBodies/Inference"
+        },
+        "responses": {
+          "200": {
+            "description": "Token count in the Claude Code compatibility format",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "input_tokens"
+                  ],
+                  "properties": {
+                    "input_tokens": {
+                      "$ref": "#/components/schemas/Count"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/NativeError"
           }
         }
       }
@@ -217,20 +1985,224 @@
       "bearer": {
         "type": "http",
         "scheme": "bearer"
+      },
+      "stackControl": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-Subrouter-Stack-Control-Token"
+      },
+      "stackDelete": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-Subrouter-Tenant-Delete-Token"
       }
     },
     "parameters": {
+      "Provider": {
+        "name": "provider",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "$ref": "#/components/schemas/ProviderID"
+        }
+      },
+      "Api": {
+        "name": "api",
+        "in": "query",
+        "schema": {
+          "enum": [
+            "openai-completions",
+            "openai-responses",
+            "anthropic-messages"
+          ]
+        }
+      },
       "Session": {
         "name": "X-Subrouter-Session",
         "in": "header",
         "schema": {
           "type": "string"
         }
+      },
+      "AnthropicVersion": {
+        "name": "Anthropic-Version",
+        "in": "header",
+        "schema": {
+          "type": "string",
+          "default": "2023-06-01"
+        }
+      },
+      "AnthropicBeta": {
+        "name": "Anthropic-Beta",
+        "in": "header",
+        "schema": {
+          "type": "string"
+        },
+        "description": "Comma-separated vendor beta feature names"
+      },
+      "BetaQuery": {
+        "name": "beta",
+        "in": "query",
+        "schema": {
+          "type": "boolean"
+        }
+      },
+      "ReceiptProof": {
+        "name": "X-Subrouter-Receipt-Proof",
+        "in": "header",
+        "required": true,
+        "description": "Per-request proof returned by inference when a receipt was reserved. Send with the same bearer credential.",
+        "schema": {
+          "type": "string",
+          "minLength": 20,
+          "maxLength": 80
+        }
+      },
+      "IfNoneMatch": {
+        "name": "If-None-Match",
+        "in": "header",
+        "schema": {
+          "type": "string"
+        },
+        "description": "Validator returned by a previous authorized snapshot read"
+      },
+      "Revision": {
+        "name": "If-Match",
+        "in": "header",
+        "required": true,
+        "schema": {
+          "type": "string"
+        },
+        "description": "Exact revision returned by the corresponding read"
+      },
+      "Idempotency": {
+        "name": "Idempotency-Key",
+        "in": "header",
+        "required": true,
+        "schema": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "description": "One key of at most 256 bytes per mutation. A repeated admission returns 409, so reconcile the original outcome before resubmitting."
+      },
+      "From": {
+        "name": "from",
+        "in": "query",
+        "schema": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "description": "Inclusive lower time bound"
+      },
+      "To": {
+        "name": "to",
+        "in": "query",
+        "schema": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "description": "Exclusive upper time bound"
+      },
+      "Cursor": {
+        "name": "cursor",
+        "in": "query",
+        "schema": {
+          "type": "string"
+        },
+        "description": "Opaque continuation bound to the caller and filters"
+      },
+      "Limit": {
+        "name": "limit",
+        "in": "query",
+        "schema": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 500,
+          "default": 100
+        }
       }
     },
     "requestBodies": {
+      "Rename": {
+        "required": true,
+        "description": "JSON body up to 1 MiB",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Rename"
+            }
+          }
+        }
+      },
+      "Refresh": {
+        "required": true,
+        "description": "JSON body up to 1 MiB. Send an empty object to check all accounts.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Refresh"
+            }
+          }
+        }
+      },
+      "Balance": {
+        "required": true,
+        "description": "JSON body up to 64 KiB",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Balance"
+            }
+          }
+        }
+      },
+      "Grant": {
+        "required": true,
+        "description": "JSON body up to 64 KiB",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Grant"
+            }
+          }
+        }
+      },
+      "Tenant": {
+        "required": true,
+        "description": "JSON body up to 64 KiB",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Tenant"
+            }
+          }
+        }
+      },
+      "Key": {
+        "required": true,
+        "description": "JSON body up to 64 KiB",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Key"
+            }
+          }
+        }
+      },
+      "Object": {
+        "required": true,
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Object"
+            }
+          }
+        }
+      },
       "Inference": {
         "required": true,
+        "description": "Native JSON body up to 64 MiB",
         "content": {
           "application/json": {
             "schema": {
@@ -238,9 +2210,113 @@
             }
           }
         }
+      },
+      "PolicyPatch": {
+        "required": true,
+        "description": "JSON merge fields in a body up to 1 MiB",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/PolicyPatch"
+            }
+          }
+        }
+      },
+      "Reset": {
+        "required": true,
+        "description": "JSON body up to 64 KiB",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Reset"
+            }
+          }
+        }
+      },
+      "Import": {
+        "required": true,
+        "description": "JSON body up to 128 KiB",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Import"
+            }
+          }
+        }
+      },
+      "QwenConsole": {
+        "required": true,
+        "description": "JSON body up to 1 MiB",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/QwenConsole"
+            }
+          }
+        }
+      },
+      "StackExchange": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/StackExchangeRequest"
+            }
+          }
+        }
+      },
+      "StackDelete": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "team_id": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "headers": {
+      "ETag": {
+        "schema": {
+          "type": "string"
+        },
+        "description": "Private snapshot validator"
+      },
+      "ReceiptProof": {
+        "description": "Confidential proof for the corresponding request receipt when one is reserved.",
+        "schema": {
+          "type": "string",
+          "minLength": 20,
+          "maxLength": 80
+        }
       }
     },
     "responses": {
+      "Health": {
+        "description": "Health",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Health"
+            }
+          }
+        }
+      },
+      "Identity": {
+        "description": "Identity",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Identity"
+            }
+          }
+        }
+      },
       "Capabilities": {
         "description": "Capabilities",
         "content": {
@@ -251,12 +2327,440 @@
           }
         }
       },
+      "Providers": {
+        "description": "Providers",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Providers"
+            }
+          }
+        }
+      },
+      "Page": {
+        "description": "Page",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Page"
+            }
+          }
+        }
+      },
+      "TokenPage": {
+        "description": "Token ledger page and coverage",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/TokenPage"
+            }
+          }
+        }
+      },
+      "CostPage": {
+        "description": "Cost report page and coverage",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/CostPage"
+            }
+          }
+        }
+      },
+      "DevicePage": {
+        "description": "Device usage page and coverage",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/DevicePage"
+            }
+          }
+        }
+      },
+      "AssignmentPage": {
+        "description": "Session assignment page",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/AssignmentPage"
+            }
+          }
+        }
+      },
+      "TenantPage": {
+        "description": "Registered tenants and their opaque key references",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/TenantPage"
+            }
+          }
+        }
+      },
+      "IssuedTenantKey": {
+        "description": "Tenant view with a credential returned at issuance only",
+        "headers": {
+          "Cache-Control": {
+            "schema": {
+              "const": "no-store"
+            }
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/IssuedTenantKey"
+            }
+          }
+        }
+      },
+      "StackExchange": {
+        "description": "Verified tenant identity and its API base and credential",
+        "headers": {
+          "Cache-Control": {
+            "schema": {
+              "const": "no-store"
+            }
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/StackExchangeResult"
+            }
+          }
+        }
+      },
+      "OK": {
+        "description": "Operation completed",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "required": [
+                "ok"
+              ],
+              "properties": {
+                "ok": {
+                  "const": true
+                }
+              }
+            }
+          }
+        }
+      },
+      "Assignment": {
+        "description": "Assignment",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Assignment"
+            }
+          }
+        }
+      },
+      "Policy": {
+        "description": "Account policy and the revision required to change it",
+        "headers": {
+          "ETag": {
+            "schema": {
+              "type": "string"
+            }
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Policy"
+            }
+          }
+        }
+      },
+      "RenamedAccount": {
+        "description": "Account renamed with its opaque ID preserved",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "required": [
+                "id",
+                "renamed"
+              ],
+              "properties": {
+                "id": {
+                  "$ref": "#/components/schemas/AccountID"
+                },
+                "renamed": {
+                  "const": true
+                }
+              }
+            }
+          }
+        }
+      },
+      "DeletedAccount": {
+        "description": "Account removed",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "required": [
+                "id",
+                "deleted"
+              ],
+              "properties": {
+                "id": {
+                  "$ref": "#/components/schemas/AccountID"
+                },
+                "deleted": {
+                  "const": true
+                }
+              }
+            }
+          }
+        }
+      },
+      "RefreshedAccounts": {
+        "description": "Account credential check outcomes",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/RefreshedAccounts"
+            }
+          }
+        }
+      },
+      "Credit": {
+        "description": "Credit",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Credit"
+            }
+          }
+        }
+      },
+      "ResetCredits": {
+        "description": "Reset credit counts across managed Codex OAuth accounts",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ResetCredits"
+            }
+          }
+        }
+      },
+      "QuotaResetResult": {
+        "description": "Reset or dry-run result for the selected accounts",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/QuotaResetResult"
+            }
+          }
+        }
+      },
+      "ImportCapabilities": {
+        "description": "Available credential import methods",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ImportCapabilities"
+            }
+          }
+        }
+      },
+      "ImportResult": {
+        "description": "Import outcome without credential material",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ImportResult"
+            }
+          }
+        }
+      },
+      "AccountObservation": {
+        "description": "Account telemetry update accepted",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/AccountObservation"
+            }
+          }
+        }
+      },
+      "Metrics": {
+        "description": "Prometheus exposition",
+        "content": {
+          "text/plain": {
+            "schema": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "DiagnosticErrorPage": {
+        "description": "Page of redacted attempt failures",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/DiagnosticErrorPage"
+            }
+          }
+        }
+      },
+      "DiagnosticAccountState": {
+        "description": "Account pool snapshots with opaque account IDs",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/DiagnosticAccountState"
+            }
+          }
+        }
+      },
+      "CredentialFailurePage": {
+        "description": "Page of credential failure observations",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/CredentialFailurePage"
+            }
+          }
+        }
+      },
+      "Capacity": {
+        "description": "Codex capacity and regional health",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Capacity"
+            }
+          }
+        }
+      },
+      "Placements": {
+        "description": "Account and pool placement counters",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Placements"
+            }
+          }
+        }
+      },
+      "Traffic": {
+        "description": "Aggregate service traffic",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Traffic"
+            }
+          }
+        }
+      },
+      "StreamDrops": {
+        "description": "Aggregate stream interruptions by origin",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/StreamDrops"
+            }
+          }
+        }
+      },
+      "TranscriptStats": {
+        "description": "Aggregate transcript retention and writer counters",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/TranscriptStats"
+            }
+          }
+        }
+      },
+      "Object": {
+        "description": "Operation-specific JSON result",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Object"
+            }
+          }
+        }
+      },
       "Catalog": {
         "description": "Catalog",
+        "headers": {
+          "ETag": {
+            "$ref": "#/components/headers/ETag"
+          }
+        },
         "content": {
           "application/json": {
             "schema": {
               "$ref": "#/components/schemas/Catalog"
+            }
+          }
+        }
+      },
+      "Model": {
+        "description": "Model",
+        "headers": {
+          "ETag": {
+            "$ref": "#/components/headers/ETag"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Model"
+            }
+          }
+        }
+      },
+      "Usage": {
+        "description": "Usage",
+        "headers": {
+          "ETag": {
+            "$ref": "#/components/headers/ETag"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Usage"
+            }
+          }
+        }
+      },
+      "Accounts": {
+        "description": "Accounts",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Accounts"
+            }
+          }
+        }
+      },
+      "Account": {
+        "description": "Account",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Account"
+            }
+          }
+        }
+      },
+      "AccountUsage": {
+        "description": "AccountUsage",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/AccountUsage"
             }
           }
         }
@@ -271,13 +2775,83 @@
           }
         }
       },
-      "Inference": {
-        "description": "Inference",
+      "RetryError": {
+        "description": "Temporarily unavailable",
+        "headers": {
+          "Retry-After": {
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "NotModified": {
+        "description": "Authorized snapshot is unchanged",
+        "headers": {
+          "ETag": {
+            "$ref": "#/components/headers/ETag"
+          }
+        }
+      },
+      "NativeError": {
+        "description": "NativeError",
         "headers": {
           "X-Subrouter-Request-ID": {
             "schema": {
               "type": "string"
             }
+          },
+          "X-Subrouter-Receipt-Proof": {
+            "$ref": "#/components/headers/ReceiptProof"
+          },
+          "X-Subrouter-Account-ID": {
+            "schema": {
+              "$ref": "#/components/schemas/AccountID"
+            }
+          },
+          "X-Subrouter-Cost": {
+            "schema": {
+              "enum": [
+                "pending",
+                "measured",
+                "estimated",
+                "unknown",
+                "no_charge"
+              ]
+            }
+          },
+          "Retry-After": {
+            "schema": {
+              "type": "string"
+            }
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/NativeError"
+            }
+          }
+        }
+      },
+      "Inference": {
+        "description": "Native result or native event stream with accounting on its terminal event",
+        "headers": {
+          "X-Subrouter-Request-ID": {
+            "schema": {
+              "type": "string"
+            }
+          },
+          "X-Subrouter-Receipt-Proof": {
+            "$ref": "#/components/headers/ReceiptProof"
           },
           "X-Subrouter-Account-ID": {
             "schema": {
@@ -313,22 +2887,29 @@
             },
             "x-terminal-subrouter": {
               "$ref": "#/components/schemas/Accounting"
+            },
+            "x-terminal-events": {
+              "anthropic-messages": [
+                "message_stop",
+                "error"
+              ],
+              "openai-responses": [
+                "response.completed",
+                "response.done",
+                "response.incomplete",
+                "response.failed",
+                "error"
+              ],
+              "openai-completions": [
+                "usage chunk before [DONE]",
+                "error"
+              ]
             }
           }
         }
       },
-      "Model": {
-        "description": "Model",
-        "content": {
-          "application/json": {
-            "schema": {
-              "$ref": "#/components/schemas/Model"
-            }
-          }
-        }
-      },
-      "NativeError": {
-        "description": "NativeError",
+      "TokenCount": {
+        "description": "Native Messages token count with Subrouter accounting",
         "headers": {
           "X-Subrouter-Request-ID": {
             "schema": {
@@ -343,204 +2924,197 @@
           "X-Subrouter-Cost": {
             "schema": {
               "enum": [
-                "pending",
                 "measured",
                 "estimated",
                 "unknown",
                 "no_charge"
               ]
             }
-          },
-          "Retry-After": {
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/InferenceResult"
+                },
+                {
+                  "required": [
+                    "input_tokens"
+                  ],
+                  "properties": {
+                    "input_tokens": {
+                      "$ref": "#/components/schemas/Count"
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      },
+      "Compaction": {
+        "description": "Native Responses compaction object with Subrouter accounting",
+        "headers": {
+          "X-Subrouter-Request-ID": {
             "schema": {
               "type": "string"
+            }
+          },
+          "X-Subrouter-Account-ID": {
+            "schema": {
+              "$ref": "#/components/schemas/AccountID"
+            }
+          },
+          "X-Subrouter-Cost": {
+            "schema": {
+              "enum": [
+                "measured",
+                "estimated",
+                "unknown",
+                "no_charge"
+              ]
             }
           }
         },
         "content": {
           "application/json": {
             "schema": {
-              "$ref": "#/components/schemas/NativeError"
+              "$ref": "#/components/schemas/InferenceResult"
             }
           }
         }
       },
-      "Usage": {
-        "description": "Usage",
+      "VendorStream": {
+        "description": "VendorStream",
         "content": {
           "application/json": {
             "schema": {
-              "$ref": "#/components/schemas/Usage"
+              "$ref": "#/components/schemas/Object"
+            }
+          },
+          "text/event-stream": {
+            "schema": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "VendorError": {
+        "description": "Native provider or local gateway error",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object"
+            }
+          },
+          "text/plain": {
+            "schema": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "ClaudeCodeModels": {
+        "description": "Model rows in the Claude Code compatibility format",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "required": [
+                "data"
+              ],
+              "properties": {
+                "data": {
+                  "type": [
+                    "array",
+                    "null"
+                  ],
+                  "items": {
+                    "type": "object"
+                  }
+                },
+                "has_more": {
+                  "type": "boolean"
+                },
+                "first_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "last_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              }
             }
           }
         }
       }
     },
     "schemas": {
-      "Index": {
+      "Object": {
         "type": "object",
-        "required": [
-          "api_version",
-          "server_version",
-          "capabilities",
-          "links"
-        ],
-        "properties": {
-          "api_version": {
-            "const": "v2"
-          },
-          "server_version": {
-            "type": "string"
-          },
-          "capabilities": {
-            "$ref": "#/components/schemas/Capabilities"
-          },
-          "links": {
-            "type": "object",
-            "required": [
-              "openapi",
-              "capabilities"
-            ],
-            "properties": {
-              "openapi": {
-                "const": "openapi.json"
-              },
-              "capabilities": {
-                "const": "capabilities"
-              },
-              "models": {
-                "const": "models"
-              },
-              "providers": {
-                "const": "providers"
-              },
-              "usage": {
-                "const": "usage"
-              },
-              "events": {
-                "const": "events"
-              }
-            }
-          }
-        }
+        "additionalProperties": true
       },
       "AccountID": {
         "type": "string",
         "pattern": "^[0-9abcdefghjkmnpqrstvwxyz]{8}$"
       },
-      "Accounting": {
-        "type": "object",
-        "required": [
-          "request_id",
-          "account_id",
-          "cost"
-        ],
-        "properties": {
-          "request_id": {
-            "type": "string"
+      "OptionalAccountID": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/AccountID"
           },
-          "account_id": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/AccountID"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "cost": {
-            "type": "object",
-            "required": [
-              "kind",
-              "debits"
-            ],
-            "properties": {
-              "kind": {
-                "enum": [
-                  "measured",
-                  "estimated",
-                  "unknown",
-                  "no_charge"
-                ]
-              },
-              "debits": {
-                "type": "array",
-                "items": {
-                  "$ref": "#/components/schemas/Debit"
-                }
-              }
-            },
-            "oneOf": [
-              {
-                "properties": {
-                  "kind": {
-                    "enum": [
-                      "unknown",
-                      "no_charge"
-                    ]
-                  },
-                  "debits": {
-                    "maxItems": 0
-                  }
-                }
-              },
-              {
-                "properties": {
-                  "kind": {
-                    "enum": [
-                      "measured",
-                      "estimated"
-                    ]
-                  },
-                  "debits": {
-                    "minItems": 1
-                  }
-                }
-              }
-            ]
+          {
+            "type": "null"
           }
+        ]
+      },
+      "Count": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "Counts": {
+        "type": "object",
+        "additionalProperties": {
+          "$ref": "#/components/schemas/Count"
         }
       },
-      "Capabilities": {
-        "type": "object",
-        "required": [
-          "operations",
-          "transports",
-          "interfaces"
-        ],
-        "properties": {
-          "operations": {
-            "description": "Authorized method and relative path templates, for example GET /models",
-            "$ref": "#/components/schemas/Strings"
-          },
-          "transports": {
-            "$ref": "#/components/schemas/Strings"
-          },
-          "interfaces": {
-            "type": "array",
-            "items": {
-              "type": "object",
-              "required": [
-                "base_path",
-                "protocols",
-                "translates"
-              ],
-              "properties": {
-                "base_path": {
-                  "type": "string",
-                  "pattern": "^/c/[a-z0-9_.-]+$"
-                },
-                "protocols": {
-                  "$ref": "#/components/schemas/Strings"
-                },
-                "translates": {
-                  "type": "boolean"
-                }
-              }
-            }
-          }
+      "CountBuckets": {
+        "type": "array",
+        "items": {
+          "$ref": "#/components/schemas/Count"
         }
+      },
+      "Date": {
+        "type": "string",
+        "format": "date-time"
+      },
+      "OptionalDate": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "format": "date-time"
+      },
+      "Quantity": {
+        "type": [
+          "number",
+          "null"
+        ],
+        "minimum": 0
+      },
+      "Strings": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "uniqueItems": true
       },
       "Catalog": {
         "type": "object",
@@ -563,49 +3137,6 @@
             "type": "boolean"
           }
         }
-      },
-      "Error": {
-        "type": "object",
-        "required": [
-          "error",
-          "request_id"
-        ],
-        "properties": {
-          "error": {
-            "$ref": "#/components/schemas/Problem"
-          },
-          "request_id": {
-            "type": "string"
-          }
-        }
-      },
-      "Inference": {
-        "type": "object",
-        "required": [
-          "model"
-        ],
-        "properties": {
-          "model": {
-            "type": "string",
-            "minLength": 1
-          },
-          "stream": {
-            "type": "boolean"
-          }
-        },
-        "additionalProperties": true
-      },
-      "InferenceResult": {
-        "type": "object",
-        "required": [
-          "subrouter"
-        ],
-        "properties": {
-          "subrouter": {
-            "$ref": "#/components/schemas/Accounting"
-          }
-        },
-        "additionalProperties": true
       },
       "Model": {
         "type": "object",
@@ -792,20 +3323,97 @@
           }
         ]
       },
-      "NativeError": {
+      "Quota": {
         "type": "object",
         "required": [
-          "error"
+          "account_id",
+          "window_id",
+          "remaining_percent",
+          "reset_at"
         ],
         "properties": {
-          "error": {
-            "type": "object"
+          "account_id": {
+            "$ref": "#/components/schemas/AccountID"
           },
-          "subrouter": {
-            "$ref": "#/components/schemas/Accounting"
+          "window_id": {
+            "type": "string"
+          },
+          "remaining_percent": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 100
+          },
+          "reset_at": {
+            "$ref": "#/components/schemas/OptionalDate"
           }
-        },
-        "additionalProperties": true
+        }
+      },
+      "Accounts": {
+        "type": "object",
+        "required": [
+          "accounts"
+        ],
+        "properties": {
+          "accounts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Account"
+            }
+          }
+        }
+      },
+      "Account": {
+        "type": "object",
+        "required": [
+          "id",
+          "pool",
+          "plan",
+          "state",
+          "models",
+          "models_as_of"
+        ],
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/AccountID"
+          },
+          "pool": {
+            "type": "string"
+          },
+          "auth_mode": {
+            "type": "string",
+            "description": "Authentication method independent of billing mode"
+          },
+          "plan": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "enum": [
+              "serving",
+              "disabled_by_user",
+              "disabled_by_provider",
+              "login_required"
+            ]
+          },
+          "models": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "uniqueItems": true
+          },
+          "models_as_of": {
+            "$ref": "#/components/schemas/OptionalDate"
+          }
+        }
       },
       "Usage": {
         "type": "object",
@@ -849,169 +3457,6 @@
             }
           }
         ]
-      },
-      "Date": {
-        "type": "string",
-        "format": "date-time"
-      },
-      "Debit": {
-        "type": "object",
-        "required": [
-          "window_id",
-          "unit",
-          "amount",
-          "source"
-        ],
-        "properties": {
-          "window_id": {
-            "type": "string"
-          },
-          "unit": {
-            "type": "string"
-          },
-          "amount": {
-            "type": "number",
-            "minimum": 0
-          },
-          "source": {
-            "enum": [
-              "provider",
-              "price_schedule",
-              "calibration"
-            ]
-          },
-          "samples": {
-            "type": "integer",
-            "minimum": 1
-          },
-          "confidence": {
-            "enum": [
-              "low",
-              "medium",
-              "high"
-            ]
-          }
-        },
-        "if": {
-          "properties": {
-            "source": {
-              "const": "calibration"
-            }
-          }
-        },
-        "then": {
-          "required": [
-            "samples",
-            "confidence"
-          ]
-        }
-      },
-      "Object": {
-        "type": "object",
-        "additionalProperties": true
-      },
-      "OptionalDate": {
-        "type": [
-          "string",
-          "null"
-        ],
-        "format": "date-time"
-      },
-      "Problem": {
-        "type": "object",
-        "required": [
-          "code",
-          "message"
-        ],
-        "properties": {
-          "code": {
-            "type": "string"
-          },
-          "message": {
-            "type": "string"
-          }
-        }
-      },
-      "Quota": {
-        "type": "object",
-        "required": [
-          "account_id",
-          "window_id",
-          "remaining_percent",
-          "reset_at"
-        ],
-        "properties": {
-          "account_id": {
-            "$ref": "#/components/schemas/AccountID"
-          },
-          "window_id": {
-            "type": "string"
-          },
-          "remaining_percent": {
-            "type": [
-              "number",
-              "null"
-            ],
-            "minimum": 0,
-            "maximum": 100
-          },
-          "reset_at": {
-            "$ref": "#/components/schemas/OptionalDate"
-          }
-        }
-      },
-      "Strings": {
-        "type": "array",
-        "items": {
-          "type": "string"
-        },
-        "uniqueItems": true
-      },
-      "Account": {
-        "type": "object",
-        "required": [
-          "id",
-          "pool",
-          "plan",
-          "state",
-          "models",
-          "models_as_of"
-        ],
-        "properties": {
-          "id": {
-            "$ref": "#/components/schemas/AccountID"
-          },
-          "pool": {
-            "type": "string"
-          },
-          "plan": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "state": {
-            "enum": [
-              "serving",
-              "disabled_by_user",
-              "disabled_by_provider",
-              "login_required"
-            ]
-          },
-          "models": {
-            "type": [
-              "array",
-              "null"
-            ],
-            "items": {
-              "type": "string"
-            },
-            "uniqueItems": true
-          },
-          "models_as_of": {
-            "$ref": "#/components/schemas/OptionalDate"
-          }
-        }
       },
       "Window": {
         "type": "object",
@@ -1077,18 +3522,2342 @@
                 },
                 "reset_at": {
                   "$ref": "#/components/schemas/OptionalDate"
+                },
+                "discontinuous": {
+                  "const": true,
+                  "description": "Sampling interval crossed a reset or another discontinuity"
                 }
               }
             }
           }
         }
       },
-      "Quantity": {
-        "type": [
-          "number",
-          "null"
+      "Inference": {
+        "type": "object",
+        "required": [
+          "model"
         ],
-        "minimum": 0
+        "properties": {
+          "model": {
+            "type": "string",
+            "minLength": 1
+          },
+          "stream": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": true
+      },
+      "InferenceResult": {
+        "type": "object",
+        "required": [
+          "subrouter"
+        ],
+        "properties": {
+          "subrouter": {
+            "$ref": "#/components/schemas/Accounting"
+          }
+        },
+        "additionalProperties": true
+      },
+      "Accounting": {
+        "type": "object",
+        "required": [
+          "request_id",
+          "account_id",
+          "cost"
+        ],
+        "properties": {
+          "request_id": {
+            "type": "string"
+          },
+          "account_id": {
+            "$ref": "#/components/schemas/OptionalAccountID"
+          },
+          "cost": {
+            "type": "object",
+            "required": [
+              "kind",
+              "debits"
+            ],
+            "properties": {
+              "kind": {
+                "enum": [
+                  "measured",
+                  "estimated",
+                  "unknown",
+                  "no_charge"
+                ]
+              },
+              "debits": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/Debit"
+                }
+              }
+            },
+            "oneOf": [
+              {
+                "properties": {
+                  "kind": {
+                    "enum": [
+                      "unknown",
+                      "no_charge"
+                    ]
+                  },
+                  "debits": {
+                    "maxItems": 0
+                  }
+                }
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": [
+                      "measured",
+                      "estimated"
+                    ]
+                  },
+                  "debits": {
+                    "minItems": 1
+                  }
+                }
+              }
+            ]
+          }
+        }
+      },
+      "Debit": {
+        "type": "object",
+        "required": [
+          "window_id",
+          "unit",
+          "amount",
+          "source"
+        ],
+        "properties": {
+          "window_id": {
+            "type": "string"
+          },
+          "unit": {
+            "type": "string"
+          },
+          "amount": {
+            "type": "number",
+            "minimum": 0
+          },
+          "source": {
+            "enum": [
+              "provider",
+              "price_schedule",
+              "calibration"
+            ]
+          },
+          "samples": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "confidence": {
+            "enum": [
+              "low",
+              "medium",
+              "high"
+            ]
+          },
+          "rate_revision": {
+            "type": "string",
+            "description": "Published calibration rate revision"
+          }
+        },
+        "if": {
+          "properties": {
+            "source": {
+              "const": "calibration"
+            }
+          }
+        },
+        "then": {
+          "required": [
+            "samples",
+            "confidence"
+          ]
+        }
+      },
+      "PolicyPatch": {
+        "type": "object",
+        "minProperties": 1,
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "priority": {
+            "type": "integer"
+          },
+          "ends_at": {
+            "$ref": "#/components/schemas/OptionalDate"
+          },
+          "renews_at": {
+            "$ref": "#/components/schemas/OptionalDate"
+          }
+        }
+      },
+      "Reset": {
+        "type": "object",
+        "required": [
+          "dry_run"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "type": "boolean"
+          },
+          "account_id": {
+            "$ref": "#/components/schemas/AccountID"
+          },
+          "selection": {
+            "enum": [
+              "best",
+              "all"
+            ]
+          },
+          "min_wait_seconds": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "oneOf": [
+          {
+            "required": [
+              "account_id"
+            ]
+          },
+          {
+            "required": [
+              "selection"
+            ]
+          }
+        ]
+      },
+      "Problem": {
+        "type": "object",
+        "required": [
+          "code",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        }
+      },
+      "Error": {
+        "type": "object",
+        "required": [
+          "error",
+          "request_id"
+        ],
+        "properties": {
+          "error": {
+            "$ref": "#/components/schemas/Problem"
+          },
+          "request_id": {
+            "type": "string"
+          }
+        }
+      },
+      "NativeError": {
+        "type": "object",
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "type": "object"
+          },
+          "subrouter": {
+            "$ref": "#/components/schemas/Accounting"
+          }
+        },
+        "additionalProperties": true
+      },
+      "Health": {
+        "type": "object",
+        "required": [
+          "ready",
+          "version"
+        ],
+        "properties": {
+          "ready": {
+            "type": "boolean"
+          },
+          "version": {
+            "type": "string"
+          }
+        }
+      },
+      "Identity": {
+        "type": "object",
+        "required": [
+          "scope",
+          "permissions"
+        ],
+        "properties": {
+          "scope": {
+            "type": "string"
+          },
+          "permissions": {
+            "type": "array",
+            "uniqueItems": true,
+            "items": {
+              "enum": [
+                "pool",
+                "read",
+                "manage",
+                "import",
+                "operator",
+                "stack"
+              ]
+            }
+          }
+        }
+      },
+      "Capabilities": {
+        "type": "object",
+        "required": [
+          "operations",
+          "transports",
+          "interfaces",
+          "receipt_proof_header"
+        ],
+        "properties": {
+          "operations": {
+            "description": "Authorized method and relative path templates, for example GET /models",
+            "$ref": "#/components/schemas/Strings"
+          },
+          "transports": {
+            "$ref": "#/components/schemas/Strings"
+          },
+          "receipt_proof_header": {
+            "const": "X-Subrouter-Receipt-Proof"
+          },
+          "interfaces": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "base_path",
+                "protocols",
+                "translates"
+              ],
+              "properties": {
+                "base_path": {
+                  "type": "string",
+                  "pattern": "^/c/[a-z0-9_.-]+$"
+                },
+                "protocols": {
+                  "$ref": "#/components/schemas/Strings"
+                },
+                "translates": {
+                  "type": "boolean"
+                }
+              }
+            }
+          }
+        }
+      },
+      "ProviderID": {
+        "type": "string",
+        "pattern": "^[a-z0-9][a-z0-9_.-]{0,62}$"
+      },
+      "Provider": {
+        "type": "object",
+        "required": [
+          "id",
+          "kind",
+          "family",
+          "base_path",
+          "protocols",
+          "native_coverage"
+        ],
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/ProviderID"
+          },
+          "kind": {
+            "enum": [
+              "family",
+              "backend",
+              "standalone"
+            ]
+          },
+          "family": {
+            "$ref": "#/components/schemas/ProviderID"
+          },
+          "base_path": {
+            "type": "string",
+            "pattern": "^/p/[a-z0-9][a-z0-9_.-]{0,62}$"
+          },
+          "protocols": {
+            "$ref": "#/components/schemas/Strings"
+          },
+          "native_coverage": {
+            "enum": [
+              "complete",
+              "partial",
+              "unavailable"
+            ]
+          }
+        }
+      },
+      "Providers": {
+        "type": "object",
+        "required": [
+          "data"
+        ],
+        "properties": {
+          "data": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Provider"
+            }
+          }
+        }
+      },
+      "Page": {
+        "type": "object",
+        "required": [
+          "data",
+          "next_cursor"
+        ],
+        "properties": {
+          "data": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "as_of": {
+            "$ref": "#/components/schemas/Date"
+          },
+          "partial": {
+            "type": "boolean"
+          }
+        }
+      },
+      "ReportPage": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Page"
+          },
+          {
+            "type": "object",
+            "required": [
+              "from",
+              "to",
+              "partial",
+              "coverage"
+            ],
+            "properties": {
+              "from": {
+                "$ref": "#/components/schemas/Date"
+              },
+              "to": {
+                "$ref": "#/components/schemas/Date"
+              },
+              "partial": {
+                "type": "boolean"
+              },
+              "coverage": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/ReportCoverage"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "ReportCoverage": {
+        "type": "object",
+        "required": [
+          "source",
+          "unit",
+          "resolution",
+          "available",
+          "omitted_dimensions"
+        ],
+        "properties": {
+          "provider": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "unit": {
+            "type": "string"
+          },
+          "resolution": {
+            "enum": [
+              "hour",
+              "request"
+            ]
+          },
+          "available": {
+            "type": "boolean"
+          },
+          "omitted_dimensions": {
+            "$ref": "#/components/schemas/Strings"
+          },
+          "unreadable_records": {
+            "$ref": "#/components/schemas/Count"
+          }
+        }
+      },
+      "TokenPage": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/ReportPage"
+          },
+          {
+            "required": [
+              "latency_bucket_bounds_seconds"
+            ],
+            "properties": {
+              "data": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/TokenUsageRow"
+                }
+              },
+              "latency_bucket_bounds_seconds": {
+                "type": "array",
+                "items": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "description": "Inclusive bucket bounds. A final bucket may count observations above the last bound. Trailing empty buckets are omitted."
+              }
+            }
+          }
+        ]
+      },
+      "DevicePage": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/ReportPage"
+          },
+          {
+            "properties": {
+              "data": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/DeviceUsageRow"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "CostPage": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/ReportPage"
+          },
+          {
+            "properties": {
+              "data": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/CostUsageRow"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "LedgerUsageRow": {
+        "type": "object",
+        "required": [
+          "provider",
+          "account_id",
+          "pool",
+          "model",
+          "source",
+          "unit",
+          "requests",
+          "requests_without_usage",
+          "input_tokens",
+          "cached_input_tokens",
+          "cache_write_input_tokens",
+          "output_tokens",
+          "reasoning_output_tokens"
+        ],
+        "properties": {
+          "provider": {
+            "type": "string"
+          },
+          "account_id": {
+            "$ref": "#/components/schemas/OptionalAccountID"
+          },
+          "pool": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "model": {
+            "type": "string"
+          },
+          "source": {
+            "const": "token_ledger"
+          },
+          "unit": {
+            "const": "token"
+          },
+          "requests": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "requests_without_usage": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "input_tokens": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "cached_input_tokens": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "cache_write_input_tokens": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "output_tokens": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "reasoning_output_tokens": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "account_switches": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "account_switch_input_tokens": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "account_switches_in_request": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "upstream_errors": {
+            "$ref": "#/components/schemas/Counts"
+          }
+        }
+      },
+      "TokenUsageRow": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/LedgerUsageRow"
+          },
+          {
+            "required": [
+              "hour"
+            ],
+            "properties": {
+              "hour": {
+                "$ref": "#/components/schemas/Date"
+              },
+              "ttfb_count": {
+                "$ref": "#/components/schemas/Count"
+              },
+              "ttfb_seconds_sum": {
+                "type": "number",
+                "minimum": 0
+              },
+              "ttfb_seconds_max": {
+                "type": "number",
+                "minimum": 0
+              },
+              "ttfb_buckets": {
+                "$ref": "#/components/schemas/CountBuckets"
+              },
+              "duration_count": {
+                "$ref": "#/components/schemas/Count"
+              },
+              "duration_seconds_sum": {
+                "type": "number",
+                "minimum": 0
+              },
+              "duration_seconds_max": {
+                "type": "number",
+                "minimum": 0
+              },
+              "duration_buckets": {
+                "$ref": "#/components/schemas/CountBuckets"
+              },
+              "stop_reasons": {
+                "$ref": "#/components/schemas/Counts"
+              }
+            }
+          }
+        ]
+      },
+      "DeviceUsageRow": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/LedgerUsageRow"
+          },
+          {
+            "required": [
+              "device_id",
+              "first_hour",
+              "last_hour"
+            ],
+            "properties": {
+              "device_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "first_hour": {
+                "$ref": "#/components/schemas/Date"
+              },
+              "last_hour": {
+                "$ref": "#/components/schemas/Date"
+              }
+            }
+          }
+        ]
+      },
+      "CostUsageRow": {
+        "type": "object",
+        "required": [
+          "provider",
+          "pool",
+          "model",
+          "source",
+          "unit",
+          "kind",
+          "amount",
+          "requests",
+          "input_tokens",
+          "cached_input_tokens",
+          "cache_write_input_tokens",
+          "output_tokens",
+          "throttled",
+          "last_throttle_at",
+          "by_reason"
+        ],
+        "properties": {
+          "provider": {
+            "enum": [
+              "bedrock",
+              "azure-codex"
+            ]
+          },
+          "pool": {
+            "enum": [
+              "bedrock",
+              "azure-codex"
+            ]
+          },
+          "model": {
+            "type": "string"
+          },
+          "source": {
+            "const": "price_schedule"
+          },
+          "unit": {
+            "const": "usd"
+          },
+          "kind": {
+            "enum": [
+              "estimated",
+              "unknown"
+            ]
+          },
+          "amount": {
+            "$ref": "#/components/schemas/Quantity"
+          },
+          "requests": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "input_tokens": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "cached_input_tokens": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "cache_write_input_tokens": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "output_tokens": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "throttled": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "last_throttle_at": {
+            "$ref": "#/components/schemas/OptionalDate"
+          },
+          "by_reason": {
+            "$ref": "#/components/schemas/Counts"
+          }
+        }
+      },
+      "AssignmentPage": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Page"
+          },
+          {
+            "properties": {
+              "data": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/Assignment"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "DiagnosticErrorPage": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Page"
+          },
+          {
+            "properties": {
+              "data": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "id",
+                    "at",
+                    "provider",
+                    "stage",
+                    "code"
+                  ],
+                  "properties": {
+                    "id": {
+                      "$ref": "#/components/schemas/Count"
+                    },
+                    "at": {
+                      "$ref": "#/components/schemas/Date"
+                    },
+                    "provider": {
+                      "type": "string"
+                    },
+                    "stage": {
+                      "type": "string"
+                    },
+                    "code": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "integer",
+                      "minimum": 100,
+                      "maximum": 599
+                    },
+                    "request_id": {
+                      "type": "string"
+                    },
+                    "account_id": {
+                      "$ref": "#/components/schemas/AccountID"
+                    },
+                    "snapshot": {
+                      "$ref": "#/components/schemas/DiagnosticPool"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        ]
+      },
+      "DiagnosticAccountState": {
+        "type": "object",
+        "required": [
+          "pools"
+        ],
+        "properties": {
+          "pools": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DiagnosticPool"
+            }
+          }
+        }
+      },
+      "DiagnosticPool": {
+        "type": "object",
+        "required": [
+          "at",
+          "provider",
+          "total",
+          "usable_new",
+          "usable",
+          "accounts"
+        ],
+        "properties": {
+          "at": {
+            "$ref": "#/components/schemas/Date"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "pool_model": {
+            "type": "string"
+          },
+          "total": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "usable_new": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "usable": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "accounts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DiagnosticAccount"
+            }
+          }
+        }
+      },
+      "DiagnosticAccount": {
+        "type": "object",
+        "required": [
+          "account_id",
+          "tier",
+          "known",
+          "headroom",
+          "short_headroom",
+          "weekly_headroom",
+          "usable_new",
+          "exhausted"
+        ],
+        "properties": {
+          "account_id": {
+            "$ref": "#/components/schemas/AccountID"
+          },
+          "tier": {
+            "type": "string"
+          },
+          "known": {
+            "type": "boolean"
+          },
+          "fresh": {
+            "type": "boolean"
+          },
+          "usable_new": {
+            "type": "boolean"
+          },
+          "exhausted": {
+            "type": "boolean"
+          },
+          "blocked": {
+            "type": "boolean"
+          },
+          "headroom": {
+            "type": "number"
+          },
+          "short_headroom": {
+            "type": "number"
+          },
+          "weekly_headroom": {
+            "type": "number"
+          },
+          "model_headroom": {
+            "type": "number"
+          },
+          "reset_at": {
+            "$ref": "#/components/schemas/Date"
+          },
+          "blocked_until": {
+            "$ref": "#/components/schemas/Date"
+          },
+          "inflight": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "sessions": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "active_sessions": {
+            "$ref": "#/components/schemas/Count"
+          }
+        }
+      },
+      "CredentialFailurePage": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Page"
+          },
+          {
+            "properties": {
+              "data": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "account_id",
+                    "kind",
+                    "first_seen"
+                  ],
+                  "properties": {
+                    "account_id": {
+                      "$ref": "#/components/schemas/AccountID"
+                    },
+                    "kind": {
+                      "type": "string"
+                    },
+                    "first_seen": {
+                      "$ref": "#/components/schemas/Date"
+                    },
+                    "last_ok_at": {
+                      "$ref": "#/components/schemas/Date"
+                    },
+                    "status": {
+                      "type": "integer",
+                      "minimum": 100,
+                      "maximum": 599
+                    },
+                    "request_id": {
+                      "type": "string"
+                    },
+                    "source": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        ]
+      },
+      "Capacity": {
+        "type": "object",
+        "required": [
+          "generated_at",
+          "retry_window",
+          "persistent_rule",
+          "taint_rule",
+          "accounts",
+          "regions",
+          "events"
+        ],
+        "properties": {
+          "generated_at": {
+            "$ref": "#/components/schemas/Date"
+          },
+          "retry_window": {
+            "type": "string"
+          },
+          "persistent_rule": {
+            "type": "string"
+          },
+          "taint_rule": {
+            "type": "string"
+          },
+          "accounts": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "id",
+                "last_15m",
+                "last_1h",
+                "last_24h",
+                "streak",
+                "streak_episodes",
+                "persistent",
+                "total_failures",
+                "total_episodes",
+                "total_successes"
+              ],
+              "properties": {
+                "id": {
+                  "$ref": "#/components/schemas/AccountID"
+                },
+                "last_15m": {
+                  "$ref": "#/components/schemas/CapacityWindow"
+                },
+                "last_1h": {
+                  "$ref": "#/components/schemas/CapacityWindow"
+                },
+                "last_24h": {
+                  "$ref": "#/components/schemas/CapacityWindow"
+                },
+                "streak": {
+                  "$ref": "#/components/schemas/Count"
+                },
+                "streak_episodes": {
+                  "$ref": "#/components/schemas/Count"
+                },
+                "streak_since": {
+                  "$ref": "#/components/schemas/Date"
+                },
+                "persistent": {
+                  "type": "boolean"
+                },
+                "marked_until": {
+                  "$ref": "#/components/schemas/Date"
+                },
+                "mark_ttl": {
+                  "type": "string"
+                },
+                "tainted_until": {
+                  "$ref": "#/components/schemas/Date"
+                },
+                "taint_count": {
+                  "$ref": "#/components/schemas/Count"
+                },
+                "last_failure": {
+                  "$ref": "#/components/schemas/Date"
+                },
+                "last_success": {
+                  "$ref": "#/components/schemas/Date"
+                },
+                "total_failures": {
+                  "$ref": "#/components/schemas/Count"
+                },
+                "total_episodes": {
+                  "$ref": "#/components/schemas/Count"
+                },
+                "total_successes": {
+                  "$ref": "#/components/schemas/Count"
+                }
+              }
+            }
+          },
+          "regions": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/CapacityRegion"
+            }
+          },
+          "events": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CapacityEvents"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "CapacityWindow": {
+        "type": "object",
+        "required": [
+          "failures",
+          "episodes",
+          "sessions",
+          "successes",
+          "rate"
+        ],
+        "properties": {
+          "failures": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "episodes": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "sessions": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "successes": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "rate": {
+            "type": "number",
+            "minimum": -1,
+            "maximum": 1,
+            "description": "A value of -1 means the window contained no turns"
+          }
+        }
+      },
+      "CapacityRegion": {
+        "type": "object",
+        "required": [
+          "model",
+          "region",
+          "cooling",
+          "failures_15m",
+          "successes_15m",
+          "failures_1h",
+          "successes_1h",
+          "total_failures",
+          "total_successes"
+        ],
+        "properties": {
+          "model": {
+            "type": "string"
+          },
+          "region": {
+            "type": "string"
+          },
+          "cooling": {
+            "type": "boolean"
+          },
+          "failures_15m": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "successes_15m": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "failures_1h": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "successes_1h": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "total_failures": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "total_successes": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "last_failure": {
+            "$ref": "#/components/schemas/Date"
+          },
+          "last_success": {
+            "$ref": "#/components/schemas/Date"
+          }
+        }
+      },
+      "CapacityEvents": {
+        "type": "object",
+        "required": [
+          "counts",
+          "recent_client_visible"
+        ],
+        "properties": {
+          "counts": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "object",
+              "required": [
+                "outcome",
+                "last_15m",
+                "last_1h",
+                "last_24h"
+              ],
+              "properties": {
+                "outcome": {
+                  "type": "string"
+                },
+                "region": {
+                  "type": "string"
+                },
+                "last_15m": {
+                  "$ref": "#/components/schemas/Count"
+                },
+                "last_1h": {
+                  "$ref": "#/components/schemas/Count"
+                },
+                "last_24h": {
+                  "$ref": "#/components/schemas/Count"
+                }
+              }
+            }
+          },
+          "recent_client_visible": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "time",
+                "transport",
+                "outcome"
+              ],
+              "properties": {
+                "time": {
+                  "$ref": "#/components/schemas/Date"
+                },
+                "transport": {
+                  "type": "string"
+                },
+                "outcome": {
+                  "type": "string"
+                },
+                "account_id": {
+                  "$ref": "#/components/schemas/AccountID"
+                },
+                "model": {
+                  "type": "string"
+                },
+                "region": {
+                  "type": "string"
+                },
+                "tier": {
+                  "type": "string"
+                },
+                "client_retry_advised": {
+                  "type": "boolean"
+                },
+                "attempts": {
+                  "$ref": "#/components/schemas/Count"
+                }
+              }
+            }
+          }
+        }
+      },
+      "Placements": {
+        "type": "object",
+        "required": [
+          "since",
+          "accounts",
+          "pools"
+        ],
+        "properties": {
+          "since": {
+            "$ref": "#/components/schemas/Date"
+          },
+          "accounts": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "provider",
+                "account_id",
+                "placements",
+                "routed_requests",
+                "sticky_evictions",
+                "capacity_marks",
+                "sticky_assignments"
+              ],
+              "properties": {
+                "provider": {
+                  "type": "string"
+                },
+                "account_id": {
+                  "$ref": "#/components/schemas/AccountID"
+                },
+                "placements": {
+                  "$ref": "#/components/schemas/Count"
+                },
+                "routed_requests": {
+                  "$ref": "#/components/schemas/Count"
+                },
+                "sticky_evictions": {
+                  "$ref": "#/components/schemas/Count"
+                },
+                "capacity_marks": {
+                  "$ref": "#/components/schemas/Count"
+                },
+                "sticky_assignments": {
+                  "$ref": "#/components/schemas/Count"
+                },
+                "failovers": {
+                  "$ref": "#/components/schemas/Counts"
+                },
+                "failovers_last_hour": {
+                  "$ref": "#/components/schemas/Count"
+                },
+                "failover_peak_per_minute": {
+                  "$ref": "#/components/schemas/Count"
+                }
+              }
+            }
+          },
+          "pools": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "provider",
+                "pool",
+                "window_seconds",
+                "placements",
+                "busiest_share",
+                "accounts"
+              ],
+              "properties": {
+                "provider": {
+                  "type": "string"
+                },
+                "pool": {
+                  "type": "string"
+                },
+                "window_seconds": {
+                  "$ref": "#/components/schemas/Count"
+                },
+                "placements": {
+                  "$ref": "#/components/schemas/Count"
+                },
+                "busiest_account_id": {
+                  "$ref": "#/components/schemas/AccountID"
+                },
+                "busiest_share": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "accounts": {
+                  "$ref": "#/components/schemas/Count"
+                }
+              }
+            }
+          }
+        }
+      },
+      "Traffic": {
+        "type": "object",
+        "required": [
+          "started_at",
+          "uptime_seconds",
+          "version",
+          "requests",
+          "responses",
+          "proxy_5xx",
+          "upstream_5xx",
+          "client_aborts"
+        ],
+        "properties": {
+          "started_at": {
+            "type": "string"
+          },
+          "uptime_seconds": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "version": {
+            "type": "string"
+          },
+          "requests": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "responses": {
+            "type": "object",
+            "required": [
+              "2xx",
+              "4xx",
+              "5xx",
+              "other"
+            ],
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Count"
+            }
+          },
+          "proxy_5xx": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "upstream_5xx": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "client_aborts": {
+            "$ref": "#/components/schemas/Count"
+          }
+        }
+      },
+      "StreamDrops": {
+        "type": "object",
+        "required": [
+          "client",
+          "proxy",
+          "upstream",
+          "unknown",
+          "total"
+        ],
+        "properties": {
+          "client": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "proxy": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "upstream": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "unknown": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "total": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "since": {
+            "$ref": "#/components/schemas/Date"
+          },
+          "last_proxy_drop": {
+            "$ref": "#/components/schemas/Date"
+          }
+        }
+      },
+      "TranscriptStats": {
+        "type": "object",
+        "required": [
+          "segment_mode",
+          "stats",
+          "dropped_events"
+        ],
+        "properties": {
+          "segment_mode": {
+            "type": "boolean"
+          },
+          "stats": {
+            "$ref": "#/components/schemas/Counts"
+          },
+          "dropped_events": {
+            "$ref": "#/components/schemas/Count"
+          }
+        }
+      },
+      "Assignment": {
+        "type": "object",
+        "required": [
+          "agent",
+          "session_id",
+          "account_id",
+          "active",
+          "last_used_at"
+        ],
+        "properties": {
+          "agent": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "account_id": {
+            "$ref": "#/components/schemas/OptionalAccountID"
+          },
+          "active": {
+            "type": "boolean"
+          },
+          "last_used_at": {
+            "$ref": "#/components/schemas/OptionalDate"
+          }
+        }
+      },
+      "Policy": {
+        "type": "object",
+        "required": [
+          "revision",
+          "enabled",
+          "priority",
+          "ends_at",
+          "renews_at"
+        ],
+        "properties": {
+          "revision": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "priority": {
+            "type": "integer"
+          },
+          "ends_at": {
+            "$ref": "#/components/schemas/OptionalDate"
+          },
+          "renews_at": {
+            "$ref": "#/components/schemas/OptionalDate"
+          }
+        }
+      },
+      "Rename": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "writeOnly": true
+          }
+        }
+      },
+      "Refresh": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "account_id": {
+            "$ref": "#/components/schemas/AccountID"
+          }
+        }
+      },
+      "RefreshedAccounts": {
+        "type": "object",
+        "required": [
+          "accounts"
+        ],
+        "properties": {
+          "accounts": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "id",
+                "checked",
+                "valid",
+                "refreshed",
+                "state"
+              ],
+              "properties": {
+                "id": {
+                  "$ref": "#/components/schemas/AccountID"
+                },
+                "checked": {
+                  "type": "boolean"
+                },
+                "valid": {
+                  "type": "boolean"
+                },
+                "refreshed": {
+                  "type": "boolean"
+                },
+                "state": {
+                  "enum": [
+                    "not_checked",
+                    "invalid",
+                    "valid"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      },
+      "Balance": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "balance_cents",
+          "observed_at"
+        ],
+        "properties": {
+          "balance_cents": {
+            "type": "number",
+            "minimum": 0
+          },
+          "observed_at": {
+            "$ref": "#/components/schemas/Date"
+          }
+        }
+      },
+      "Grant": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "grant_usd",
+          "expires_at"
+        ],
+        "properties": {
+          "grant_usd": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1000000
+          },
+          "spent_usd": {
+            "type": "number",
+            "minimum": 0
+          },
+          "expires_at": {
+            "$ref": "#/components/schemas/Date"
+          }
+        }
+      },
+      "Credit": {
+        "type": "object",
+        "required": [
+          "grant_usd",
+          "spent_usd",
+          "remaining_usd",
+          "expires_at",
+          "period_start",
+          "spent_source",
+          "pace",
+          "burn_usd_per_hour"
+        ],
+        "properties": {
+          "grant_usd": {
+            "$ref": "#/components/schemas/Quantity"
+          },
+          "spent_usd": {
+            "$ref": "#/components/schemas/Quantity"
+          },
+          "remaining_usd": {
+            "$ref": "#/components/schemas/Quantity"
+          },
+          "expires_at": {
+            "$ref": "#/components/schemas/OptionalDate"
+          },
+          "period_start": {
+            "$ref": "#/components/schemas/Date"
+          },
+          "spent_source": {
+            "type": "string"
+          },
+          "budget_source": {
+            "type": "string"
+          },
+          "pace": {
+            "type": "string"
+          },
+          "burn_usd_per_hour": {
+            "$ref": "#/components/schemas/Quantity"
+          },
+          "defaulted": {
+            "type": "boolean"
+          },
+          "promoted": {
+            "type": "boolean"
+          }
+        }
+      },
+      "ResetCredits": {
+        "type": "object",
+        "required": [
+          "ok",
+          "accounts"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "accounts": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "account_id",
+                "count"
+              ],
+              "properties": {
+                "account_id": {
+                  "$ref": "#/components/schemas/AccountID"
+                },
+                "count": {
+                  "$ref": "#/components/schemas/Count"
+                },
+                "credits": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ResetCredit"
+                  }
+                },
+                "error": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "ResetCredit": {
+        "type": "object",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "status": {
+            "type": "string"
+          },
+          "granted_at": {
+            "$ref": "#/components/schemas/Date"
+          },
+          "expires_at": {
+            "$ref": "#/components/schemas/Date"
+          },
+          "redeemed_at": {
+            "$ref": "#/components/schemas/Date"
+          }
+        }
+      },
+      "QuotaResetResult": {
+        "type": "object",
+        "required": [
+          "ok",
+          "reset",
+          "dry_run",
+          "results"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "reset": {
+            "type": "boolean"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "results": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "account_id",
+                "eligible",
+                "reset",
+                "dry_run"
+              ],
+              "properties": {
+                "account_id": {
+                  "$ref": "#/components/schemas/AccountID"
+                },
+                "eligible": {
+                  "type": "boolean"
+                },
+                "reset": {
+                  "type": "boolean"
+                },
+                "dry_run": {
+                  "type": "boolean"
+                },
+                "credit": {
+                  "$ref": "#/components/schemas/ResetCredit"
+                },
+                "weekly_wait_seconds": {
+                  "$ref": "#/components/schemas/Count"
+                },
+                "credit_expires_at": {
+                  "$ref": "#/components/schemas/Date"
+                },
+                "windows_before": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ResetWindow"
+                  }
+                },
+                "windows_after": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ResetWindow"
+                  }
+                },
+                "error": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "ResetWindow": {
+        "type": "object",
+        "required": [
+          "Name",
+          "UsedPercent",
+          "LimitWindowSeconds",
+          "ResetAfterSeconds",
+          "Feature"
+        ],
+        "properties": {
+          "Name": {
+            "enum": [
+              "primary",
+              "secondary",
+              "reached"
+            ]
+          },
+          "UsedPercent": {
+            "type": "number"
+          },
+          "LimitWindowSeconds": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "ResetAfterSeconds": {
+            "$ref": "#/components/schemas/Count"
+          },
+          "Feature": {
+            "const": ""
+          },
+          "reset_at": {
+            "$ref": "#/components/schemas/Date"
+          }
+        }
+      },
+      "Import": {
+        "type": "object",
+        "oneOf": [
+          {
+            "required": [
+              "provider"
+            ],
+            "properties": {
+              "provider": {
+                "type": "string",
+                "minLength": 1
+              },
+              "codex": {
+                "type": "object",
+                "writeOnly": true
+              },
+              "claude": {
+                "type": "object",
+                "writeOnly": true
+              },
+              "kimi": {
+                "type": "object",
+                "writeOnly": true
+              },
+              "qwen_subscription": {
+                "type": "object",
+                "writeOnly": true
+              },
+              "antigravity": {
+                "type": "object",
+                "writeOnly": true
+              }
+            },
+            "additionalProperties": false
+          },
+          {
+            "required": [
+              "upload"
+            ],
+            "properties": {
+              "target_account_id": {
+                "$ref": "#/components/schemas/AccountID"
+              },
+              "upload": {
+                "type": "object",
+                "writeOnly": true,
+                "description": "Upload payload for an authorized tenant",
+                "required": [
+                  "provider"
+                ],
+                "properties": {
+                  "provider": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "accountId": {
+                    "type": "string"
+                  },
+                  "label": {
+                    "type": "string"
+                  },
+                  "apiKey": {
+                    "type": "string"
+                  },
+                  "oauthCredentialOrigin": {
+                    "type": "string"
+                  },
+                  "tokens": {
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
+                  "claudeAiOauth": {
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  }
+                },
+                "additionalProperties": false
+              }
+            },
+            "additionalProperties": false
+          }
+        ]
+      },
+      "ImportCapabilities": {
+        "type": "object",
+        "required": [
+          "ok",
+          "providers",
+          "tenant_upload_providers",
+          "qwen_subscription_quota",
+          "qwen_subscription_quota_version"
+        ],
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "providers": {
+            "$ref": "#/components/schemas/Strings"
+          },
+          "tenant_upload_providers": {
+            "$ref": "#/components/schemas/Strings"
+          },
+          "qwen_subscription_quota": {
+            "type": "boolean"
+          },
+          "qwen_subscription_quota_version": {
+            "$ref": "#/components/schemas/Count"
+          }
+        }
+      },
+      "ImportResult": {
+        "type": "object",
+        "required": [
+          "ok",
+          "provider",
+          "account_id"
+        ],
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "provider": {
+            "type": "string"
+          },
+          "account_id": {
+            "$ref": "#/components/schemas/AccountID"
+          }
+        }
+      },
+      "QwenConsole": {
+        "type": "object",
+        "required": [
+          "credential"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "credential": {
+            "type": "object",
+            "writeOnly": true,
+            "required": [
+              "access_token"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "access_token": {
+                "type": "string"
+              },
+              "access_key_id": {
+                "type": "string"
+              },
+              "access_key_secret": {
+                "type": "string"
+              },
+              "security_token": {
+                "type": "string"
+              },
+              "console_region": {
+                "type": "string"
+              },
+              "console_site": {
+                "type": "string"
+              },
+              "console_switch_agent": {
+                "type": "integer"
+              },
+              "account": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      },
+      "AccountObservation": {
+        "type": "object",
+        "required": [
+          "ok",
+          "account_id"
+        ],
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "account_id": {
+            "$ref": "#/components/schemas/AccountID"
+          }
+        }
+      },
+      "Tenant": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      },
+      "Key": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "capabilities"
+        ],
+        "properties": {
+          "capabilities": {
+            "$ref": "#/components/schemas/KeyCapabilities"
+          }
+        }
+      },
+      "KeyCapabilities": {
+        "type": "array",
+        "minItems": 1,
+        "uniqueItems": true,
+        "items": {
+          "enum": [
+            "use",
+            "manage_accounts"
+          ]
+        }
+      },
+      "TenantPage": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Page"
+          },
+          {
+            "properties": {
+              "data": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/TenantView"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "TenantView": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "created_at",
+          "keys"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "created_at": {
+            "$ref": "#/components/schemas/Date"
+          },
+          "keys": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "id",
+                "revision",
+                "created_at",
+                "capabilities"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "description": "Opaque key reference"
+                },
+                "revision": {
+                  "type": "string"
+                },
+                "created_at": {
+                  "$ref": "#/components/schemas/Date"
+                },
+                "capabilities": {
+                  "$ref": "#/components/schemas/KeyCapabilities"
+                }
+              }
+            }
+          }
+        }
+      },
+      "IssuedTenantKey": {
+        "type": "object",
+        "required": [
+          "tenant",
+          "key"
+        ],
+        "properties": {
+          "tenant": {
+            "$ref": "#/components/schemas/TenantView"
+          },
+          "key": {
+            "type": "string",
+            "description": "Tenant bearer credential returned at issuance only"
+          }
+        }
+      },
+      "StackExchangeRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "team_id": {
+            "type": "string"
+          },
+          "team_name": {
+            "type": "string"
+          },
+          "capabilities": {
+            "$ref": "#/components/schemas/KeyCapabilities"
+          }
+        }
+      },
+      "StackExchangeResult": {
+        "type": "object",
+        "required": [
+          "tenant_id",
+          "tenant_name",
+          "tenant_key",
+          "proxy_url",
+          "capabilities"
+        ],
+        "properties": {
+          "tenant_id": {
+            "type": "string"
+          },
+          "tenant_name": {
+            "type": "string"
+          },
+          "tenant_key": {
+            "type": "string",
+            "description": "Tenant bearer credential"
+          },
+          "proxy_url": {
+            "type": "string",
+            "format": "uri",
+            "description": "Public API base ending in /api/v2"
+          },
+          "capabilities": {
+            "$ref": "#/components/schemas/KeyCapabilities"
+          }
+        }
+      },
+      "Index": {
+        "type": "object",
+        "required": [
+          "api_version",
+          "server_version",
+          "capabilities",
+          "links"
+        ],
+        "properties": {
+          "api_version": {
+            "const": "v2"
+          },
+          "server_version": {
+            "type": "string"
+          },
+          "capabilities": {
+            "$ref": "#/components/schemas/Capabilities"
+          },
+          "links": {
+            "type": "object",
+            "required": [
+              "openapi",
+              "capabilities"
+            ],
+            "properties": {
+              "openapi": {
+                "const": "openapi.json"
+              },
+              "capabilities": {
+                "const": "capabilities"
+              },
+              "models": {
+                "const": "models"
+              },
+              "providers": {
+                "const": "providers"
+              },
+              "usage": {
+                "const": "usage"
+              },
+              "events": {
+                "const": "events"
+              }
+            }
+          }
+        }
+      },
+      "Receipt": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Accounting"
+          },
+          {
+            "type": "object",
+            "required": [
+              "model",
+              "state",
+              "started_at",
+              "finished_at",
+              "tokens"
+            ],
+            "properties": {
+              "model": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256
+              },
+              "state": {
+                "enum": [
+                  "completed",
+                  "failed",
+                  "interrupted",
+                  "cancelled"
+                ]
+              },
+              "started_at": {
+                "$ref": "#/components/schemas/Date"
+              },
+              "finished_at": {
+                "$ref": "#/components/schemas/Date"
+              },
+              "tokens": {
+                "type": [
+                  "object",
+                  "null"
+                ],
+                "required": [
+                  "input",
+                  "output",
+                  "cached_input"
+                ],
+                "properties": {
+                  "input": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "minimum": 0
+                  },
+                  "output": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "minimum": 0
+                  },
+                  "cached_input": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "minimum": 0
+                  }
+                }
+              }
+            }
+          }
+        ]
       }
     }
   }

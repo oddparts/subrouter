@@ -58,6 +58,7 @@ func (r *AccountRef) migrateUsageCredentialState(previous, current accounts.Acco
 		r.claudeUsageScopeDenied[claudeSupplementalCacheKey(current)] = struct{}{}
 	}
 	r.usageWindowsMu.Unlock()
+	_ = v2HistoryFor(r.store, current).migrate(previous, current)
 	for _, resource := range []string{"usage", "messages_probe"} {
 		_ = withUsageCollectionRecord(usageCollectionPath(r.store, current, resource), func(record *usageCollectionRecord) error {
 			if record.CredentialKey == oldCredentialKey {

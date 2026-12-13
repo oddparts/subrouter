@@ -2,7 +2,10 @@ package proxy
 
 import (
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
+	"slices"
 	"testing"
 	"time"
 
@@ -47,7 +50,8 @@ func TestV2PiCatalogPublishesNativeOperationAndModelFacts(t *testing.T) {
 			if m.API != tt.wantAPI || m.BasePath != tt.wantBase || m.Path != tt.wantPath {
 				t.Fatalf("operation = %q %q %q", m.API, m.BasePath, m.Path)
 			}
-			if len(m.Operations) != 1 || m.Operations[0] != "generate" {
+			wantOperations := piOperations(tt.route)
+			if !slices.Equal(m.Operations, wantOperations) {
 				t.Fatalf("operations = %#v", m.Operations)
 			}
 			if m.Context == 0 || m.Output == 0 {
@@ -81,6 +85,9 @@ func TestV2PiCatalogPublishesNativeOperationAndModelFacts(t *testing.T) {
 	qwen := piMetadata(tests[0].row, tests[0].route, "qwen4-max-preview")
 	if len(qwen.Aliases) != 1 || qwen.Aliases[0] != "qwen4.0-max-preview" {
 		t.Fatalf("Qwen aliases = %#v", qwen.Aliases)
+	}
+	if qwen.Family != "qwen-max-preview" || !slices.Equal(qwen.Version, []int{4, 0}) {
+		t.Fatalf("Qwen family/version = %q %#v", qwen.Family, qwen.Version)
 	}
 	if qwen.Settings["supportsDeveloperRole"] != false || qwen.Settings["supportsReasoningEffort"] != false || qwen.Settings["thinkingFormat"] != "qwen" {
 		t.Fatalf("Qwen compatibility settings = %#v", qwen.Settings)
@@ -155,5 +162,91 @@ func TestV2PiNextPagePreservesCodexVersion(t *testing.T) {
 	apiKeyPath := piCatalogListPath(claudeCodeRoute{Codex: true, AuthMode: accounts.AuthModeAPIKey, ListPaths: []string{"/v1/models"}})
 	if parsed, err := url.Parse(apiKeyPath); err != nil || parsed.Query().Has("client_version") {
 		t.Fatalf("Codex API-key discovery added a client version: %s", apiKeyPath)
+	}
+}
+
+func TestV2ProviderScopesSeparateFamilyAndFundingBackends(t *testing.T) {
+	accountsIn := []accounts.Account{
+		{ID: "oauth", Provider: accounts.ProviderQwenOAuth, AuthMode: accounts.AuthModeOAuth},
+		{ID: "token", Provider: accounts.ProviderQwenToken, AuthMode: accounts.AuthModeAPIKey},
+		{ID: "coding", Provider: accounts.ProviderQwen, AuthMode: accounts.AuthModeAPIKey},
+		{ID: "codex", Provider: accounts.ProviderCodex, AuthMode: accounts.AuthModeOAuth},
+		{ID: "openai", Provider: accounts.ProviderCodex, AuthMode: accounts.AuthModeAPIKey},
+	}
+	scopes := v2ProviderScopes(accountsIn)
+	byID := map[string]v2ProviderScope{}
+	for _, scope := range scopes {
+		byID[scope.ID] = scope
+	}
+	if got := len(byID["qwen"].accounts); got != 3 {
+		t.Fatalf("Qwen family membership = %d, want all three backends", got)
+	}
+	if byID["qwen"].Kind != "family" || byID["qwen-token"].Kind != "backend" || byID["qwen-coding"].Kind != "backend" {
+		t.Fatalf("Qwen scope kinds: family=%q token=%q coding=%q", byID["qwen"].Kind, byID["qwen-token"].Kind, byID["qwen-coding"].Kind)
+	}
+	if len(byID["codex"].accounts) != 1 || byID["codex"].accounts[0].AuthMode != accounts.AuthModeOAuth {
+		t.Fatalf("Codex OAuth scope leaked another funding mode: %#v", byID["codex"].accounts)
+	}
+	if len(byID["openai"].accounts) != 1 || byID["openai"].accounts[0].AuthMode != accounts.AuthModeAPIKey {
+		t.Fatalf("OpenAI key scope leaked Codex subscriptions: %#v", byID["openai"].accounts)
+	}
+	if got := byID["qwen-token"].Protocols; !slices.Equal(got, []string{claudeCodeAPIChat, claudeCodeAPIMessages}) {
+		t.Fatalf("Token Plan protocols = %#v", got)
+	}
+}
+
+func TestV2ProviderRoutesEnforceFormatAndNativeWirePaths(t *testing.T) {
+	qwenToken := v2ProviderScope{ID: "qwen-token", Kind: "backend", Family: "qwen", Protocols: []string{claudeCodeAPIChat, claudeCodeAPIMessages}}
+	qwen := claudeCodeRoute{Name: "qwen-token", API: claudeCodeAPIChat, MessagesPath: "/qwen-token/v1/chat/completions", ListPaths: []string{"/qwen-token/v1/models"}, AccountProvider: accounts.ProviderQwenToken}
+	chat, ok := v2ProviderRoute(qwenToken, qwen, claudeCodeAPIChat)
+	if !ok || chat.API != claudeCodeAPIChat || chat.MessagesPath != "/qwen-token/v1/chat/completions" {
+		t.Fatalf("Chat route = %#v, ok=%v", chat, ok)
+	}
+	messages, ok := v2ProviderRoute(qwenToken, qwen, claudeCodeAPIMessages)
+	if !ok || messages.API != claudeCodeAPIMessages || messages.MessagesPath != "/qwen-anthropic/v1/messages" || messages.ListPaths[0] != "/qwen-anthropic/v1/models" {
+		t.Fatalf("Messages route = %#v, ok=%v", messages, ok)
+	}
+	if _, ok := v2ProviderRoute(qwenToken, qwen, claudeCodeAPIResponses); ok {
+		t.Fatal("Token Plan must not advertise Responses without a native adapter")
+	}
+	if _, ok := v2ProviderRoute(v2ProviderScope{ID: "qwen-coding", Kind: "backend", Family: "qwen", Protocols: []string{claudeCodeAPIChat}}, qwen, claudeCodeAPIChat); ok {
+		t.Fatal("Coding Plan backend accepted Token Plan route")
+	}
+}
+
+func TestV2ProviderScopedCatalogPaths(t *testing.T) {
+	for _, tc := range []struct{ provider, api, wantBase, wantPath string }{
+		{"qwen-token", claudeCodeAPIChat, "/p/qwen-token", "/p/qwen-token/chat/completions"},
+		{"qwen-token", claudeCodeAPIMessages, "/p/qwen-token", "/p/qwen-token/v1/messages"},
+		{"codex", claudeCodeAPIResponses, "/p/codex", "/p/codex/responses"},
+	} {
+		base, path, ok := v2ProviderOperationPaths(tc.provider, tc.api)
+		if !ok || base != tc.wantBase || path != tc.wantPath {
+			t.Errorf("%s %s => %q %q %v", tc.provider, tc.api, base, path, ok)
+		}
+	}
+}
+
+func TestV2ProviderCatalogAPIRequiresExactProviderOperation(t *testing.T) {
+	for _, tc := range []struct {
+		path, want string
+		ok         bool
+	}{
+		{"/api/v2/p/qwen-token/chat/completions", claudeCodeAPIChat, true},
+		{"/api/v2/p/qwen-token/v1/messages/count_tokens", claudeCodeAPIMessages, true},
+		{"/api/v2/p/qwen-token/responses/compact", claudeCodeAPIResponses, true},
+		{"/api/v2/p/qwen-token/unknown/responses", "", false},
+	} {
+		r := httptest.NewRequest(http.MethodPost, tc.path, nil)
+		r.SetPathValue("provider", "qwen-token")
+		got, ok := v2CatalogAPI(r)
+		if got != tc.want || ok != tc.ok {
+			t.Errorf("%s => %s %v", tc.path, got, ok)
+		}
+	}
+	r := httptest.NewRequest(http.MethodGet, "/api/v2/p/qwen-token/models?api=anthropic-messages", nil)
+	r.SetPathValue("provider", "qwen-token")
+	if got, ok := v2CatalogAPI(r); !ok || got != claudeCodeAPIMessages {
+		t.Fatalf("GET alternate API = %s %v", got, ok)
 	}
 }

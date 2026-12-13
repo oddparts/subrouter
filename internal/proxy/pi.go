@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"oddparts.dev/subrouter/internal/accounts"
-	"oddparts.dev/subrouter/internal/buildversion"
 	"oddparts.dev/subrouter/session"
 )
 
@@ -25,29 +24,19 @@ const v2Base = "/api/v2"
 var v2Spec []byte
 
 var v2APIs = map[string]string{
-	"/c/anthropic/v1/messages":   claudeCodeAPIMessages,
-	"/c/openai/responses":        claudeCodeAPIResponses,
-	"/c/openai/chat/completions": claudeCodeAPIChat,
+	"/c/anthropic/v1/messages/count_tokens":  claudeCodeAPIMessages,
+	"/c/openai/responses/compact":            claudeCodeAPIResponses,
+	"/p/{provider}/v1/messages":              claudeCodeAPIMessages,
+	"/p/{provider}/v1/messages/count_tokens": claudeCodeAPIMessages,
+	"/p/{provider}/responses":                claudeCodeAPIResponses,
+	"/p/{provider}/responses/compact":        claudeCodeAPIResponses,
+	"/p/{provider}/chat/completions":         claudeCodeAPIChat,
+	"/c/anthropic/v1/messages":               claudeCodeAPIMessages,
+	"/c/openai/responses":                    claudeCodeAPIResponses,
+	"/c/openai/chat/completions":             claudeCodeAPIChat,
 }
 
 func v2Path(path string) bool { return path == v2Base || strings.HasPrefix(path, v2Base+"/") }
-
-func v2Operation(path, method string) (read, ok bool) {
-	path = strings.TrimPrefix(path, v2Base)
-	switch method {
-	case http.MethodGet:
-		switch path {
-		case "", "/", "/capabilities", "/openapi.json", "/usage":
-			return true, true
-		case "/models":
-			return false, true
-		}
-		return false, strings.HasPrefix(path, "/models/") && len(path) > len("/models/")
-	case http.MethodPost:
-		return false, v2APIs[path] != ""
-	}
-	return false, false
-}
 
 func v2Selector(r *http.Request) bool {
 	if _, present, _ := session.ExtractAccountIDWithPresence(r); present {
@@ -63,24 +52,97 @@ func v2Selector(r *http.Request) bool {
 }
 
 func (s Server) serveV2(w http.ResponseWriter, r *http.Request) {
-	path := strings.TrimPrefix(r.URL.Path, v2Base)
+	op := v2Match(r)
+	path := op.path
 	api := v2APIs[path]
 	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("X-Subrouter-Request-ID", rand.Text())
-	if !s.localProxyAuthorized(r) {
-		piError(w, api, 401, "authentication_error", "Unauthorized")
-		return
-	}
-	if _, ok := v2Operation(r.URL.Path, r.Method); !ok {
+	if path == "" {
 		piError(w, api, 404, "not_found_error", "Unknown endpoint")
 		return
 	}
-	if v2Selector(r) {
-		piError(w, api, 400, "unsupported_selector", "Select the model in the request body")
+	if !s.v2Allowed(r, op) {
+		status := 401
+		if s.localProxyAuthorized(r) {
+			status = 403
+		}
+		piError(w, api, status, "permission_error", "Not authorized for this operation")
 		return
 	}
-	if _, presented := presentedSessionLeaseToken(r); presented || s.RequireSessionLease || s.CredentialBroker != nil {
+	if op.global() {
+		piError(w, api, 404, "not_found_error", "Tenant registry not configured")
+		return
+	}
+	if strings.HasPrefix(path, "/c/claude-code/") || strings.Contains(path, "/native/") {
+		s.v2Compat(w, r)
+		return
+	}
+	if _, presented := presentedSessionLeaseToken(r); presented || s.RequireSessionLease {
+		s.v2Lease(w, r)
+		return
+	}
+	if op.discovery() {
+		s.v2Index(w, r, path)
+		return
+	}
+	if op.idempotent() {
+		r = s.v2MutationCaller(r)
+		if !s.v2Mutations.admit(w, r) {
+			return
+		}
+	}
+	r = r.WithContext(context.WithValue(r.Context(), v2CursorStore{}, s.v2IDs))
+	switch {
+	case strings.HasPrefix(path, "/diagnostics/"):
+		s.v2Diagnostics(w, r)
+		return
+	case strings.HasPrefix(path, "/requests/"):
+		s.v2Receipt(w, r)
+		return
+	case path == "/events":
+		s.v2EventsHandler(w, r)
+		return
+	case strings.HasPrefix(path, "/accounts"):
+		s.v2Accounts(w, r)
+		return
+	case strings.HasPrefix(path, "/providers"):
+		s.v2Providers(w, r)
+		return
+	case strings.HasPrefix(path, "/usage/") || strings.HasPrefix(path, "/sessions") || strings.HasPrefix(path, "/admin/sessions/"):
+		s.v2Reports(w, r)
+		return
+	case path == "/admin/imports" || strings.HasSuffix(path, "/qwen-console") || strings.HasSuffix(path, "/claude-web-balance"):
+		s.v2Imports(w, r)
+		return
+	case path == "/admin/reset-credits" || path == "/admin/quota-resets" || strings.HasSuffix(path, "/credit"):
+		s.v2Billing(w, r)
+		return
+	case strings.HasPrefix(path, "/admin/accounts/"):
+		s.v2Policy(w, r)
+		return
+	}
+	if s.CredentialBroker != nil {
 		piError(w, api, 403, "permission_error", "This endpoint requires pool access")
+		return
+	}
+	if r.PathValue("provider") != "" {
+		scope, found, err := s.v2ProviderForRequest(r)
+		if err != nil {
+			piError(w, api, 503, "catalog_unavailable", "Provider unavailable")
+			return
+		}
+		if !found {
+			piError(w, api, 404, "provider_not_found", "Unknown provider")
+			return
+		}
+		selected, valid := v2CatalogAPI(r)
+		if !valid || selected != "" && !slices.Contains(scope.Protocols, selected) {
+			piError(w, api, 400, "unsupported_protocol", "Unsupported provider protocol")
+			return
+		}
+	}
+	if v2Selector(r) {
+		piError(w, api, 400, "unsupported_selector", "Select the model in the request body")
 		return
 	}
 	r, finish, ok := s.beginClaudeCodeRequest(w, r)
@@ -88,33 +150,28 @@ func (s Server) serveV2(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer finish()
-	switch path {
-	case "/openapi.json":
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write(v2Spec)
-		return
-	case "", "/", "/capabilities":
-		w.Header().Set("Link", `</api/v2/openapi.json>; rel="service-desc"; type="application/json"`)
-		ops := []string{"GET /", "GET /openapi.json", "GET /capabilities", "GET /models", "GET /models/{id}", "GET /usage"}
-		for p := range v2APIs {
-			ops = append(ops, "POST "+p)
-		}
-		slices.Sort(ops)
-		caps := map[string]any{"operations": ops, "transports": []string{"http", "sse"}, "interfaces": []any{
-			map[string]any{"base_path": "/c/openai", "protocols": []string{claudeCodeAPIChat, claudeCodeAPIResponses}, "translates": false},
-			map[string]any{"base_path": "/c/anthropic", "protocols": []string{claudeCodeAPIMessages}, "translates": false},
-		}}
-		if path == "/capabilities" {
-			writeJSON(w, caps)
-			return
-		}
-		writeJSON(w, map[string]any{"api_version": "v2", "server_version": buildversion.Version(), "capabilities": caps, "links": map[string]string{"openapi": "openapi.json", "capabilities": "capabilities", "models": "models", "usage": "usage"}})
+	if r.PathValue("provider") == "azure" {
+		s.v2Azure(w, r)
 		return
 	}
-	if r.Method == http.MethodGet {
+	if r.Method == "GET" {
+		if path != "/usage" {
+			path = "/models"
+			if id := r.PathValue("id"); id != "" {
+				path += "/" + id
+			}
+		}
 		s.v2Discovery(w, r, path)
 		return
 	}
+	if api == "" {
+		piError(w, "", 404, "not_found_error", "Unknown operation")
+		return
+	}
+	s.v2Inference(w, r, api)
+}
+
+func (s Server) v2Inference(w http.ResponseWriter, r *http.Request, api string) {
 	raw, err := io.ReadAll(io.LimitReader(r.Body, claudeCodeMaxBody+1))
 	var payload map[string]json.RawMessage
 	var id string
@@ -127,13 +184,31 @@ func (s Server) serveV2(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	models, partial := s.piCatalogForModel(r, id)
+	id = s.v2Names.resolve(id)
 	for _, m := range models {
-		if m.ID != piCanonical(id) {
+		if m.ID != id {
 			continue
 		}
 		if m.API != api {
 			piError(w, api, 400, "unsupported_protocol", "Use "+m.API+" for this model")
 			return
+		}
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/count_tokens"):
+			if !slices.Contains(m.Operations, "count_tokens") {
+				piError(w, api, 400, "unsupported_operation", "Token counting unavailable")
+				return
+			}
+			m.route.MessagesPath += "/count_tokens"
+		case strings.HasSuffix(r.URL.Path, "/compact"):
+			if !slices.Contains(m.Operations, "compact") {
+				piError(w, api, 400, "unsupported_operation", "Compaction unavailable")
+				return
+			}
+			m.route.MessagesPath += "/compact"
+		default:
+			w = s.beginV2Receipt(w, r, m.ID)
+			defer finishV2Receipt(w)
 		}
 		maxAttempts := replayablePostMaxAttempts
 		if subrouterNoRetryRequest(r) {
@@ -157,6 +232,9 @@ func (s Server) serveV2(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s Server) piAttempt(r *http.Request, t piModel, payload map[string]json.RawMessage) *ccInnerResponse {
+	if provider := r.PathValue("provider"); provider != "" {
+		r = r.WithContext(context.WithValue(r.Context(), v2PlacementScope{}, provider))
+	}
 	r = claudeCodeBackendRequest(r.WithContext(context.WithValue(r.Context(), piEligibilityKey{}, t.allowed)), t.route)
 	h := claudeCodeInnerHeader(r, t.route)
 	h.Set("Content-Type", "application/json")
@@ -177,20 +255,21 @@ func (s Server) piAttempt(r *http.Request, t piModel, payload map[string]json.Ra
 	if t.route.Codex {
 		h.Set("User-Agent", "codex_cli_rs/"+piCodexVersion)
 	}
-	if len(t.Aliases) > 0 {
-		alternatives := map[string][]byte{}
-		for _, binding := range t.allowed {
-			if binding.model != t.wireModel && alternatives[binding.model] == nil {
-				payload["model"], _ = json.Marshal(binding.model)
-				alternatives[binding.model], _ = json.Marshal(payload)
-			}
-		}
-		payload["model"], _ = json.Marshal(t.wireModel)
-		r = r.WithContext(context.WithValue(r.Context(), v2AlternateBodies{}, alternatives))
-	}
 	send := func() *ccInnerResponse {
+		attempt := r
+		if len(t.Aliases) > 0 {
+			alternatives := map[string][]byte{}
+			for _, binding := range t.allowed {
+				if binding.model != t.wireModel && alternatives[binding.model] == nil {
+					payload["model"], _ = json.Marshal(binding.model)
+					alternatives[binding.model], _ = json.Marshal(payload)
+				}
+			}
+			payload["model"], _ = json.Marshal(t.wireModel)
+			attempt = r.WithContext(context.WithValue(r.Context(), v2AlternateBodies{}, alternatives))
+		}
 		body, _ := json.Marshal(payload)
-		return s.claudeCodeInner(r, "POST", path, h.Clone(), body)
+		return s.claudeCodeInner(attempt, "POST", path, h.Clone(), body)
 	}
 	resp := send()
 	if resp.status != 400 || subrouterNoRetryRequest(r) || !recoveryBudgetAvailable(r.Context()) {
@@ -256,10 +335,16 @@ func (s Server) v2Discovery(w http.ResponseWriter, r *http.Request, path string)
 		return
 	}
 	if path == "/usage" {
+		azure, err := s.v2AzureAccounts()
+		if err != nil {
+			piError(w, "", 503, "accounts_unavailable", "Cannot read Azure accounts")
+			return
+		}
+		usage = append(usage, azure...)
 		v2Snapshot(w, r, map[string]any{"partial": partial || piUsagePartial(usage), "accounts": usage}, now)
 		return
 	}
-	id := piCanonical(strings.TrimPrefix(path, "/models/"))
+	id := s.v2Names.resolve(strings.TrimPrefix(path, "/models/"))
 	rows := make([]piModel, 0, len(models))
 	for _, m := range models {
 		if path != "/models" && id != m.ID {
@@ -332,6 +417,7 @@ func piStripEncryptedReasoning(payload map[string]json.RawMessage) bool {
 	return true
 }
 
+type v2PlacementScope struct{}
 type v2AlternateBodies struct{}
 
 // A retry can reach a different account that advertises another spelling.

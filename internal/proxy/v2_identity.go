@@ -28,10 +28,11 @@ const (
 // v2Identities maps private account identity digests to stable public IDs.
 // Its directory is the tenant account store, so each tenant has an isolated map.
 type v2Identities struct {
-	dir    string
-	mu     sync.Mutex
-	ids    map[string]string
-	random io.Reader
+	dir       string
+	mu        sync.Mutex
+	ids       map[string]string
+	random    io.Reader
+	reportKey []byte
 }
 
 type v2IdentityFileData struct {

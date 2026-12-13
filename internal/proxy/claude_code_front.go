@@ -484,11 +484,13 @@ func claudeCodeInnerHeader(r *http.Request, route claudeCodeRoute) http.Header {
 
 // ccInnerResponse streams the inner handler's response back as it is written.
 type ccInnerResponse struct {
-	status int
-	header http.Header
-	body   io.ReadCloser
-	cancel context.CancelFunc
-	done   <-chan struct{}
+	status          int
+	header          http.Header
+	body            io.ReadCloser
+	cancel          context.CancelFunc
+	done            <-chan struct{}
+	estimateV2Cost  func(string, tokenUsage) []v2CalibrationDebit
+	v2PriceSchedule bool
 }
 
 func (c *ccInnerResponse) readAll() []byte {
@@ -541,6 +543,10 @@ func (p *ccPipeWriter) Flush() {}
 // claudeCodeInner runs a request through this server's handler. It carries no mount, so the front door lets it pass.
 func (s Server) claudeCodeInner(r *http.Request, method, target string, header http.Header, body []byte) *ccInnerResponse {
 	ctx, cancel := context.WithCancel(r.Context())
+	var estimate func(string, tokenUsage) []v2CalibrationDebit
+	if _, native := ctx.Value(piEligibilityKey{}).(piEligibility); native && s.v2Calibration != nil && len(s.v2Calibration.exclusive) != 0 {
+		ctx = context.WithValue(ctx, v2CalibrationEstimateKey{}, &estimate)
+	}
 	inner, err := http.NewRequestWithContext(ctx, method, target, bytes.NewReader(body))
 	if err != nil {
 		cancel()
@@ -582,7 +588,7 @@ func (s Server) claudeCodeInner(r *http.Request, method, target string, header h
 	}()
 	select {
 	case <-pw.ready:
-		return &ccInnerResponse{status: pw.status, header: pw.sent, body: reader, cancel: cancel, done: done}
+		return &ccInnerResponse{status: pw.status, header: pw.sent, body: reader, cancel: cancel, done: done, estimateV2Cost: estimate}
 	case <-ctx.Done():
 		cancel()
 		return &ccInnerResponse{status: http.StatusRequestTimeout, header: http.Header{}, body: reader, done: done}

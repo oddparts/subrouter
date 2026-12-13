@@ -78,6 +78,7 @@ type Registry struct {
 }
 
 var ErrTenantRetired = errors.New("tenant is retired")
+var ErrTenantExists = errors.New("already exists")
 
 func NewRegistry(stateDir string) *Registry {
 	return &Registry{
@@ -398,7 +399,7 @@ func (r *Registry) Create(name string) (Tenant, string, error) {
 	}
 	for _, existing := range file.Tenants {
 		if strings.EqualFold(existing.Name, name) {
-			return Tenant{}, "", fmt.Errorf("tenant %q already exists", name)
+			return Tenant{}, "", fmt.Errorf("tenant %q %w", name, ErrTenantExists)
 		}
 	}
 	id, err := newTenantID()
@@ -767,6 +768,10 @@ func (r *Registry) PendingDeletionIDs() ([]string, error) {
 // CreateKey mints an additional key for an existing tenant and returns it in
 // plaintext.
 func (r *Registry) CreateKey(tenantID string) (Tenant, string, error) {
+	return r.createKey(tenantID, nil)
+}
+
+func (r *Registry) createKey(tenantID string, capabilities []Capability) (Tenant, string, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	lock, err := r.lockRegistry()
@@ -789,13 +794,17 @@ func (r *Registry) CreateKey(tenantID string) (Tenant, string, error) {
 		if err != nil {
 			return Tenant{}, "", err
 		}
+		if len(capabilities) != 0 {
+			key.Restricted = true
+			key.Capabilities = capabilities
+		}
 		file.Tenants[i].Keys = append(file.Tenants[i].Keys, key)
 		if err := r.save(file); err != nil {
 			return Tenant{}, "", err
 		}
 		return file.Tenants[i], plaintext, nil
 	}
-	return Tenant{}, "", fmt.Errorf("tenant %q not found", tenantID)
+	return Tenant{}, "", fmt.Errorf("tenant %q %w", tenantID, ErrTenantNotFound)
 }
 
 // RevokeKey removes the key whose display prefix exactly matches keyRef, or

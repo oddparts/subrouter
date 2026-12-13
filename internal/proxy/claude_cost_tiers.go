@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"math"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -231,7 +232,12 @@ type ClaudeCreditStatus struct {
 }
 
 func claudeCreditStatusFromView(view claudeCreditView) *ClaudeCreditStatus {
-	round := func(v float64) float64 { return float64(int64(v*100+0.5)) / 100 }
+	round := func(v float64) float64 {
+		if v >= math.MaxFloat64/100 {
+			return v
+		}
+		return math.Round(v*100) / 100
+	}
 	return &ClaudeCreditStatus{
 		BudgetSource: "configured_budget", SpentSource: "gateway_estimate",
 		GrantUSD:     round(view.AmountUSD),

@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
@@ -224,13 +225,20 @@ func (r *AccountRef) persistUsageStatusSnapshot(statuses []AccountUsageStatus) {
 		accountByKey[key] = account
 	}
 	rows := make([]durableUsageStatusSnapshotRow, 0, len(statuses))
-	history := r.piUsageHistorySnapshot()
+	history, calibration := r.piUsageHistorySnapshot()
+	now := time.Now().UTC()
 	for _, status := range statuses {
 		provider := accountProviderOrCodex(accounts.Account{Provider: status.Provider})
 		key := string(provider) + "\x00" + status.ID
 		account, ok := accountByKey[key]
 		if !ok {
 			continue
+		}
+		if status.UsageFresh || status.AccountWideUsageFresh {
+			if err := v2HistoryFor(r.store, account).observe(account, status, now); err != nil {
+				slog.Warn("cannot retain usage history", "error", err)
+			}
+			calibration.observe(account, status, now)
 		}
 		status.UsageFresh = false
 		status.Error = ""
@@ -256,7 +264,7 @@ func (r *AccountRef) persistUsageStatusSnapshot(statuses []AccountUsageStatus) {
 	r.mu.RUnlock()
 	snapshot := durableUsageStatusSnapshot{
 		SchemaVersion:  usageStatusSnapshotSchemaVersion,
-		SavedAt:        time.Now().UTC(),
+		SavedAt:        now,
 		DiskGeneration: diskGeneration,
 		AccountKey:     accountKey,
 		Rows:           rows,

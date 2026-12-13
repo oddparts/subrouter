@@ -2,21 +2,24 @@ package proxy
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 
 	"oddparts.dev/subrouter/internal/accounts"
+	"oddparts.dev/subrouter/internal/fsutil"
 )
 
 // claudeWebBalanceTTL bounds how long a pushed prepaid balance is served.
 // This is display-only data, so staleness is tolerated generously: hours, not
 // minutes.
 const claudeWebBalanceTTL = 24 * time.Hour
+
+var errClaudeWebBalanceConflict = errors.New("a newer or conflicting balance was already recorded")
 
 // claudeWebBalanceRecord is one pushed prepaid-balance reading.
 type claudeWebBalanceRecord struct {
@@ -35,7 +38,6 @@ type claudeWebBalanceFile struct {
 // balance is display-only metadata; it never feeds routing decisions.
 type claudeWebBalanceStore struct {
 	path string
-	mu   sync.Mutex
 	now  func() time.Time
 }
 
@@ -58,8 +60,6 @@ func (s *claudeWebBalanceStore) load() claudeWebBalanceFile {
 // record returns the stored balance when it exists and is fresher than the
 // TTL; stale entries are treated as absent.
 func (s *claudeWebBalanceStore) record(email string) (claudeWebBalanceRecord, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	record, ok := s.load().Balances[email]
 	if !ok || s.now().Sub(record.FetchedAt) >= claudeWebBalanceTTL {
 		return claudeWebBalanceRecord{}, false
@@ -68,30 +68,41 @@ func (s *claudeWebBalanceStore) record(email string) (claudeWebBalanceRecord, bo
 }
 
 func (s *claudeWebBalanceStore) set(email string, balanceCents float64, source string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	return s.save(email, balanceCents, source, time.Time{})
+}
+
+func (s *claudeWebBalanceStore) save(email string, balanceCents float64, source string, observedAt time.Time) error {
+	if err := os.MkdirAll(filepath.Dir(s.path), 0700); err != nil {
+		return err
+	}
+	lock, err := os.OpenFile(s.path+".lock", os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if acquired, err := lockAdmissionFile(lock, true, false); err != nil || !acquired {
+		return errors.New("could not lock balance store")
+	}
+
 	file := s.load()
+	if observedAt.IsZero() {
+		observedAt = s.now()
+	} else if previous, found := file.Balances[email]; found && !previous.FetchedAt.Before(observedAt) {
+		if previous.FetchedAt.Equal(observedAt) && previous.BalanceCents == balanceCents {
+			return nil
+		}
+		return errClaudeWebBalanceConflict
+	}
 	file.Balances[email] = claudeWebBalanceRecord{
 		BalanceCents: balanceCents,
-		FetchedAt:    s.now(),
+		FetchedAt:    observedAt,
 		Source:       source,
 	}
 	data, err := json.Marshal(file)
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(s.path), 0700); err != nil {
-		return err
-	}
-	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0600); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, s.path); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
+	return fsutil.WriteFileAtomic(s.path, data, 0600)
 }
 
 // handleClaudeWebBalance accepts a pushed prepaid balance reading. It is an

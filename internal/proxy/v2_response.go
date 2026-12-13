@@ -27,10 +27,13 @@ type piCost struct {
 }
 
 type piDebit struct {
-	WindowID string  `json:"window_id"`
-	Unit     string  `json:"unit"`
-	Amount   float64 `json:"amount"`
-	Source   string  `json:"source"`
+	WindowID     string  `json:"window_id"`
+	Unit         string  `json:"unit"`
+	Amount       float64 `json:"amount"`
+	Source       string  `json:"source"`
+	Samples      int     `json:"samples,omitempty"`
+	Confidence   string  `json:"confidence,omitempty"`
+	RateRevision string  `json:"rate_revision,omitempty"`
 }
 
 func piResponseAccounting(w http.ResponseWriter, account, kind string) piAccounting {
@@ -50,6 +53,38 @@ func (a *piAccounting) estimateClaude(usage *tokenUsageAccumulator) {
 	a.Cost = piCost{Kind: "estimated", Debits: []piDebit{{
 		WindowID: "api_credit", Unit: "usd", Amount: claudeAPIListCostUSD(model, tokens), Source: "price_schedule",
 	}}}
+}
+
+type piCostEstimator struct {
+	meterClaude   bool
+	priceSchedule bool
+	estimate      func(string, tokenUsage) []v2CalibrationDebit
+}
+
+func (e piCostEstimator) needsUsage() bool {
+	return e.meterClaude || e.estimate != nil
+}
+
+func (a *piAccounting) estimateCost(usage *v2ResponseUsage, estimator piCostEstimator) {
+	if a.AccountID == nil || !usage.input || !usage.output {
+		return
+	}
+	if estimator.meterClaude {
+		a.estimateClaude(&usage.tokenUsageAccumulator)
+	}
+	if estimator.estimate != nil && (estimator.priceSchedule || usage.calibrationComplete()) {
+		tokens, model, _ := usage.result()
+		if estimator.priceSchedule && usage.reportedModel != "" {
+			model = usage.reportedModel
+		}
+		if model == "" && !estimator.priceSchedule {
+			return
+		}
+		for _, debit := range estimator.estimate(model, tokens) {
+			a.Cost.Kind = "estimated"
+			a.Cost.Debits = append(a.Cost.Debits, piDebit(debit))
+		}
+	}
 }
 
 type piAPIError struct {
@@ -80,10 +115,11 @@ func piErrorType(status int) string {
 }
 
 func piError(w http.ResponseWriter, api string, status int, code, message string) {
-	piWriteError(w, api, status, code, message, piResponseAccounting(w, "", "no_charge"))
+	piWriteError(w, api, status, code, message, piResponseAccounting(w, "", "no_charge"), nil)
 }
 
-func piWriteError(w http.ResponseWriter, api string, status int, code, message string, accounting piAccounting) {
+func piWriteError(w http.ResponseWriter, api string, status int, code, message string, accounting piAccounting, usage *v2ResponseUsage) {
+	observeV2Receipt(w, "failed", accounting, usage)
 	body := make(map[string]any)
 	if api == "" {
 		body["error"] = map[string]string{"code": code, "message": message}
@@ -148,7 +184,11 @@ func piReply(w http.ResponseWriter, api string, resp *ccInnerResponse) {
 	defer resp.close()
 	account := resp.header.Get("X-Subrouter-Account-ID")
 	meter := account != "" && resp.header.Get("X-Subrouter-Meter-Claude") == "1"
+	estimator := piCostEstimator{meterClaude: meter, priceSchedule: resp.v2PriceSchedule, estimate: resp.estimateV2Cost}
 	accounting := piResponseAccounting(w, account, "unknown")
+	var usage v2ResponseUsage
+	usage.trackCompletion = estimator.estimate != nil && !estimator.priceSchedule
+	_, tracked := w.(*v2ReceiptWriter)
 	if account == "" && resp.header.Get("X-Subrouter-No-Dispatch") == "1" {
 		accounting.Cost.Kind = "no_charge"
 	}
@@ -161,11 +201,14 @@ func piReply(w http.ResponseWriter, api string, resp *ccInnerResponse) {
 	}
 	if resp.status >= 400 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.body, claudeErrorBodyMax))
+		if tracked {
+			usage.observe(raw, "")
+		}
 		status, code, message := piUpstreamError(resp.status, resp.header, raw)
 		if code == "insufficient_quota" {
 			w.Header().Set("Retry-After", piQuotaRetryAfter(resp.header, raw))
 		}
-		piWriteError(w, api, status, code, message, accounting)
+		piWriteError(w, api, status, code, message, accounting, &usage)
 		return
 	}
 	contentType, _, _ := mime.ParseMediaType(resp.header.Get("Content-Type"))
@@ -174,28 +217,36 @@ func piReply(w http.ResponseWriter, api string, resp *ccInnerResponse) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("X-Subrouter-Cost", "pending")
 		w.WriteHeader(resp.status)
-		piStream(w, api, body, accounting, meter)
+		piStream(w, api, body, accounting, estimator)
 		return
 	}
 	raw, err := io.ReadAll(io.LimitReader(body, claudeCodeMaxBody+1))
+	if err != nil {
+		observeV2Receipt(w, "interrupted", accounting, nil)
+	}
 	var result map[string]json.RawMessage
 	if err != nil || len(raw) > claudeCodeMaxBody || json.Unmarshal(raw, &result) != nil || result == nil {
-		piWriteError(w, api, http.StatusBadGateway, "api_error", "Invalid upstream response", accounting)
+		piWriteError(w, api, http.StatusBadGateway, "api_error", "Invalid upstream response", accounting, nil)
 		return
+	}
+	if tracked || estimator.needsUsage() {
+		usage.observe(raw, "")
 	}
 	if piHasJSONValue(result["error"]) {
 		status, code, message := piUpstreamError(http.StatusBadGateway, resp.header, raw)
 		if code == "insufficient_quota" {
 			w.Header().Set("Retry-After", piQuotaRetryAfter(resp.header, raw))
 		}
-		piWriteError(w, api, status, code, message, accounting)
+		piWriteError(w, api, status, code, message, accounting, &usage)
 		return
 	}
-	if meter {
-		var usage tokenUsageAccumulator
-		usage.observeJSON(raw)
-		accounting.estimateClaude(&usage)
+	state := "completed"
+	if string(result["status"]) == `"failed"` {
+		state = "failed"
+	} else {
+		accounting.estimateCost(&usage, estimator)
 	}
+	observeV2Receipt(w, state, accounting, &usage)
 	result["subrouter"], _ = json.Marshal(accounting)
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("X-Subrouter-Cost", accounting.Cost.Kind)
@@ -257,7 +308,13 @@ func piSSELine(data []byte, atEOF bool) (int, []byte, error) {
 	return end, data[:i], nil
 }
 
-func piStream(w http.ResponseWriter, api string, body io.Reader, accounting piAccounting, meter bool) {
+func piStream(w http.ResponseWriter, api string, body io.Reader, accounting piAccounting, estimator piCostEstimator) {
+	var usage v2ResponseUsage
+	usage.trackCompletion = estimator.estimate != nil && !estimator.priceSchedule
+	_, tracked := w.(*v2ReceiptWriter)
+	if tracked {
+		defer func() { observeV2Receipt(w, "interrupted", accounting, &usage) }()
+	}
 	scanner := bufio.NewScanner(body)
 	scanner.Buffer(make([]byte, 64<<10), claudeCodeMaxBody)
 	scanner.Split(piSSELine)
@@ -277,13 +334,11 @@ func piStream(w http.ResponseWriter, api string, body io.Reader, accounting piAc
 	}
 
 	var frame, data, fields bytes.Buffer
-	var usage tokenUsageAccumulator
 	var chatMeta piSSEEvent
 	// Hold the usage chunk until the next frame says whether the stream completed.
 	var pendingUsage, pendingFields, pendingData []byte
 	var pendingComments bytes.Buffer
 	var eventName string
-	var completeUsage bool
 	firstLine := true
 	for scanner.Scan() {
 		line := scanner.Bytes()
@@ -314,6 +369,8 @@ func piStream(w http.ResponseWriter, api string, body io.Reader, accounting piAc
 		frame.WriteByte('\n')
 		payload := bytes.TrimSpace(data.Bytes())
 		if api == claudeCodeAPIChat && bytes.Equal(payload, []byte("[DONE]")) {
+			accounting.estimateCost(&usage, estimator)
+			observeV2Receipt(w, "completed", accounting, &usage)
 			if pendingUsage == nil {
 				pendingData, _ = json.Marshal(map[string]any{
 					"id": chatMeta.ID, "model": chatMeta.Model, "created": chatMeta.Created,
@@ -341,17 +398,17 @@ func piStream(w http.ResponseWriter, api string, body io.Reader, accounting piAc
 			if event.Type == "" || eventName == "error" {
 				event.Type = eventName
 			}
-			if meter {
-				usage.observeJSON(payload)
-				if event.Type == "message_delta" {
-					var reported tokenUsageWire
-					completeUsage = completeUsage || json.Unmarshal(event.Usage, &reported) == nil && reported.OutputTokens != nil
-				}
+			if tracked || estimator.needsUsage() {
+				usage.observe(payload, event.Type)
 			}
 			if event.terminal(api) {
-				if meter && completeUsage && event.Type == "message_stop" {
-					accounting.estimateClaude(&usage)
+				state := "completed"
+				if event.Type == "error" || event.Type == "response.failed" || piHasJSONValue(event.Error) {
+					state = "failed"
+				} else {
+					accounting.estimateCost(&usage, estimator)
 				}
+				observeV2Receipt(w, state, accounting, &usage)
 				if api == claudeCodeAPIMessages {
 					name := event.Type
 					if piHasJSONValue(event.Error) {

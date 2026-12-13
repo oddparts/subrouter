@@ -3,11 +3,23 @@ package transcript
 import (
 	"encoding/base64"
 	"encoding/json"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func TestRedactedHeadersHidesReceiptProof(t *testing.T) {
+	headers := http.Header{"X-Subrouter-Receipt-Proof": {"fixture-proof"}, "X-Subrouter-Request-Id": {"fixture-request"}}
+	redacted := RedactedHeaders(headers)
+	if values := redacted["X-Subrouter-Receipt-Proof"]; len(values) != 1 || values[0] != "<redacted>" {
+		t.Fatal("receipt proof remained visible")
+	}
+	if values := redacted["X-Subrouter-Request-Id"]; len(values) != 1 || values[0] != "fixture-request" {
+		t.Fatal("request ID was removed")
+	}
+}
 
 func TestRecorderScopesFilesAndFieldsByAgentType(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "transcripts")

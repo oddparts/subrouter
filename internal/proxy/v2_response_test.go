@@ -156,3 +156,35 @@ func TestPiV2StreamClaudeEstimate(t *testing.T) {
 		})
 	}
 }
+
+func TestPiV2CalibrationUsesObservedUsageOnCompletion(t *testing.T) {
+	const delta = "data: {\"id\":\"fixture\",\"model\":\"sample-model\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n"
+	const usage = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3,\"prompt_tokens_details\":{\"cached_tokens\":2,\"cache_write_tokens\":0}}}\n\n"
+	const done = "data: [DONE]\n\n"
+	for _, tc := range []struct {
+		body string
+		want bool
+	}{
+		{delta + usage + done, true},
+		{delta + usage, false},
+		{delta + strings.Replace(usage, `,"cache_write_tokens":0`, "", 1) + done, false},
+	} {
+		var estimates int
+		w := httptest.NewRecorder()
+		piReply(w, claudeCodeAPIChat, &ccInnerResponse{
+			status: 200,
+			header: http.Header{"Content-Type": {"text/event-stream"}, "X-Subrouter-Account-Id": {"k7m4xp2n"}},
+			body:   io.NopCloser(strings.NewReader(tc.body)),
+			estimateV2Cost: func(model string, tokens tokenUsage) []v2CalibrationDebit {
+				estimates++
+				if model != "sample-model" || tokens.InputTokens != 7 || tokens.CachedInputTokens != 2 || tokens.OutputTokens != 3 {
+					t.Fatalf("model %q, usage %+v", model, tokens)
+				}
+				return []v2CalibrationDebit{{WindowID: "weekly", Unit: "percentage_point", Amount: 0.01, Source: "calibration", Samples: 84, Confidence: "medium", RateRevision: "fixture-revision"}}
+			},
+		})
+		if (estimates == 1) != tc.want || estimates > 1 || strings.Contains(w.Body.String(), `"rate_revision":"fixture-revision"`) != tc.want {
+			t.Fatalf("want estimate %v, got %d, body %s", tc.want, estimates, w.Body.String())
+		}
+	}
+}

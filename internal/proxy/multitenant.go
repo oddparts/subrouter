@@ -79,7 +79,35 @@ type MultiTenant struct {
 // admin tenant CRUD endpoints.
 func (m *MultiTenant) Handler(fallback http.Handler) http.Handler {
 	m.resumeDelete.Do(m.resumeTenantDeletions)
+	var mutations *v2MutationStore
+	var cursorIDs *v2Identities
+	if m.Registry != nil {
+		mutations = newV2MutationStore(filepath.Dir(m.Registry.Path()))
+		cursorIDs = newV2Identities(filepath.Dir(m.Registry.Path()))
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if v2Path(r.URL.Path) {
+			op := v2Match(r)
+			if op.global() {
+				if op.permission == "operator" && (!m.Base.v2Admin(r) || tenantKeyFromHeaders(r) != "") {
+					piError(w, "", 403, "permission_error", "Server administrator required")
+					return
+				}
+				if mutations == nil {
+					piError(w, "", 503, "tenant_registry_unavailable", "Tenant registry unavailable")
+					return
+				}
+				if op.idempotent() {
+					r = m.Base.v2MutationCaller(r)
+				}
+				if op.idempotent() && !mutations.admit(w, r) {
+					return
+				}
+				m.v2Tenants(w, r.WithContext(context.WithValue(r.Context(), v2CursorStore{}, cursorIDs)))
+				return
+			}
+			r = r.WithContext(context.WithValue(r.Context(), v2GlobalKey{}, true))
+		}
 		if r.URL.Path == "/_subrouter/auth/stack/tenant" {
 			m.handleStackTenantDelete(w, r)
 			return
@@ -99,7 +127,7 @@ func (m *MultiTenant) Handler(fallback http.Handler) http.Handler {
 		if key := tenantKeyFromHeaders(r); key != "" {
 			resolved, credential, ok, err := m.Registry.ResolveCredential(key)
 			if err != nil {
-				http.Error(w, "tenant registry error", http.StatusInternalServerError)
+				tenantRequestError(w, r, "tenant registry error", http.StatusInternalServerError)
 				return
 			}
 			if ok {
@@ -109,7 +137,7 @@ func (m *MultiTenant) Handler(fallback http.Handler) http.Handler {
 			// srt_ credentials belong exclusively to tenant routing. Always fail
 			// closed, including after the last tenant has been deleted, so a
 			// retired key can never fall through to the legacy global pool.
-			http.Error(w, "unknown tenant key", http.StatusUnauthorized)
+			tenantRequestError(w, r, "unknown tenant key", http.StatusUnauthorized)
 			return
 		}
 		if r.Method == http.MethodPost && r.URL.Path == "/_subrouter/reload-accounts" && m.Base.trustedLoopbackAdminRequest(r) {
@@ -154,11 +182,11 @@ func tenantKeyFromHeaders(r *http.Request) string {
 func (m *MultiTenant) serveTenant(w http.ResponseWriter, r *http.Request, key, rest string) {
 	resolved, credential, ok, err := m.Registry.ResolveCredential(key)
 	if err != nil {
-		http.Error(w, "tenant registry error", http.StatusInternalServerError)
+		tenantRequestError(w, r, "tenant registry error", http.StatusInternalServerError)
 		return
 	}
 	if !ok {
-		http.Error(w, "unknown tenant key", http.StatusUnauthorized)
+		tenantRequestError(w, r, "unknown tenant key", http.StatusUnauthorized)
 		return
 	}
 	m.serveResolvedTenant(w, r, resolved, credential, rest, key)
@@ -174,26 +202,26 @@ func (m *MultiTenant) serveResolvedTenant(
 ) {
 	useLock, err := m.Registry.AcquireUse(t.ID)
 	if err != nil {
-		http.Error(w, "tenant unavailable", http.StatusServiceUnavailable)
+		tenantRequestError(w, r, "tenant unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	defer useLock.Close()
 	fresh, freshCredential, ok, err := m.Registry.ResolveFreshCredential(key)
 	if err != nil {
-		http.Error(w, "tenant registry error", http.StatusInternalServerError)
+		tenantRequestError(w, r, "tenant registry error", http.StatusInternalServerError)
 		return
 	}
 	if !ok || subtle.ConstantTimeCompare([]byte(fresh.ID), []byte(t.ID)) != 1 {
-		http.Error(w, "unknown tenant key", http.StatusUnauthorized)
+		tenantRequestError(w, r, "unknown tenant key", http.StatusUnauthorized)
 		return
 	}
 	if m.legacyStackCredentialExpired(fresh.ID, key) {
-		http.Error(w, "unknown tenant key", http.StatusUnauthorized)
+		tenantRequestError(w, r, "unknown tenant key", http.StatusUnauthorized)
 		return
 	}
 	if freshCredential.Hash != credential.Hash ||
 		!tenantCredentialAllowsRequest(freshCredential, path, r) {
-		http.Error(w, "tenant key lacks required capability", http.StatusForbidden)
+		tenantRequestError(w, r, "tenant key lacks required capability", http.StatusForbidden)
 		return
 	}
 	handler, err := m.handlerFor(r.Context(), t)
@@ -201,12 +229,21 @@ func (m *MultiTenant) serveResolvedTenant(
 		if m.Base.Logger != nil {
 			m.Base.Logger.Error("tenant handler init failed", "tenant", t.ID, "error", err)
 		}
-		http.Error(w, "tenant unavailable", http.StatusInternalServerError)
+		tenantRequestError(w, r, "tenant unavailable", http.StatusInternalServerError)
 		return
 	}
 	ctx := r.Context()
 	if v2Path(path) || path == claudeCodeMount || strings.HasPrefix(path, claudeCodeMount+"/") {
 		ctx = context.WithValue(ctx, claudeCodeTenantKey{}, freshCredential.Hash)
+	}
+	if v2Path(path) {
+		ctx = context.WithValue(ctx, v2TenantContext{}, v2Access{fresh.ID, freshCredential})
+		if path == v2Base+"/events" {
+			ctx = withV2EventAuthorization(ctx, func() bool {
+				current, cred, ok, err := m.Registry.ResolveFreshCredential(key)
+				return err == nil && ok && current.ID == t.ID && cred.Hash == freshCredential.Hash && !m.legacyStackCredentialExpired(current.ID, key) && tenantCredentialAllows(cred, path, http.MethodGet)
+			})
+		}
 	}
 	scoped := r.Clone(ctx)
 	scoped.URL = cloneURL(r.URL)
@@ -258,8 +295,7 @@ func tenantCredentialAllowsRequest(key tenant.Key, path string, r *http.Request)
 
 func tenantCredentialAllows(key tenant.Key, path, method string) bool {
 	if v2Path(path) {
-		read, ok := v2Operation(path, method)
-		return ok && (!key.Restricted || key.Allows(tenant.CapabilityUse) || read && key.Allows(tenant.CapabilityManageAccounts))
+		return v2Match(&http.Request{Method: method, URL: &url.URL{Path: path}}).tenantAllowed(key)
 	}
 	if !key.Restricted {
 		return true
@@ -538,25 +574,37 @@ func tenantScopedHandler(server Server, t tenant.Tenant) http.Handler {
 }
 
 func (m *MultiTenant) handleStackAuth(w http.ResponseWriter, r *http.Request) {
+	m.stackAuth(w, r, false)
+}
+
+func (m *MultiTenant) stackAuth(w http.ResponseWriter, r *http.Request, v2 bool) {
+	fail := func(status int, message string) { stackTenantError(w, v2, status, message) }
 	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		fail(http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	if m.StackVerifier == nil || len(m.StackTenantKeySecret) < 32 {
-		http.NotFound(w, r)
+	if m.StackVerifier == nil || len(m.StackTenantKeySecret) < 32 || v2 && m.StackProjectID == "" {
+		fail(http.StatusNotFound, "404 page not found")
+		return
+	}
+	controlToken := strings.TrimSpace(r.Header.Get("X-Subrouter-Stack-Control-Token"))
+	trusted := len(m.StackTenantDeleteToken) >= 32 &&
+		subtle.ConstantTimeCompare([]byte(controlToken), m.StackTenantDeleteToken) == 1
+	if v2 && !trusted {
+		fail(http.StatusUnauthorized, "trusted service credential required")
 		return
 	}
 	token := bearerToken(r.Header.Get("Authorization"))
 	if token == "" {
-		http.Error(w, "Stack access token required", http.StatusUnauthorized)
+		fail(http.StatusUnauthorized, "Stack access token required")
 		return
 	}
 	claims, err := m.StackVerifier.Verify(r.Context(), token)
-	if err != nil {
-		if m.Base.Logger != nil {
+	if err != nil || v2 && claims.ProjectID != m.StackProjectID {
+		if !v2 && m.Base.Logger != nil {
 			m.Base.Logger.Warn("Stack tenant exchange rejected", "error", err)
 		}
-		http.Error(w, "invalid Stack access token", http.StatusUnauthorized)
+		fail(http.StatusUnauthorized, "invalid Stack access token")
 		return
 	}
 	var input struct {
@@ -564,31 +612,45 @@ func (m *MultiTenant) handleStackAuth(w http.ResponseWriter, r *http.Request) {
 		TeamName     string   `json:"teamName"`
 		Capabilities []string `json:"capabilities"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, tenantAdminMaxBodyBytes)).Decode(&input); err != nil && !errors.Is(err, io.EOF) {
-		http.Error(w, "invalid JSON body", http.StatusBadRequest)
+	if v2 {
+		var body struct {
+			TeamID       string   `json:"team_id"`
+			TeamName     string   `json:"team_name"`
+			Capabilities []string `json:"capabilities"`
+		}
+		if !v2DecodeTenantBody(w, r, &body, true) {
+			return
+		}
+		input.TeamID, input.TeamName, input.Capabilities = body.TeamID, body.TeamName, body.Capabilities
+	} else if err := json.NewDecoder(io.LimitReader(r.Body, tenantAdminMaxBodyBytes)).Decode(&input); err != nil && !errors.Is(err, io.EOF) {
+		fail(http.StatusBadRequest, "invalid JSON body")
 		return
 	}
 	teamID := strings.TrimSpace(input.TeamID)
 	teamName := strings.TrimSpace(input.TeamName)
 	if !validStackTeamName(teamName) {
-		http.Error(w, "team name is invalid", http.StatusBadRequest)
+		fail(http.StatusBadRequest, "team name is invalid")
 		return
 	}
 	if teamID == "" {
 		teamID = claims.SelectedTeamID
 	}
+	if v2 && !tenant.ValidExternalID(teamID) {
+		fail(http.StatusBadRequest, "team ID is invalid")
+		return
+	}
 	if subtle.ConstantTimeCompare([]byte(teamID), []byte(claims.SelectedTeamID)) != 1 &&
 		subtle.ConstantTimeCompare([]byte(teamID), []byte(claims.Subject)) != 1 {
 		if m.StackTeams == nil {
-			http.Error(w, "Stack team membership cannot be verified", http.StatusServiceUnavailable)
+			fail(http.StatusServiceUnavailable, "Stack team membership cannot be verified")
 			return
 		}
 		teams, err := m.StackTeams.ListTeams(r.Context(), token)
 		if err != nil {
-			if m.Base.Logger != nil {
+			if !v2 && m.Base.Logger != nil {
 				m.Base.Logger.Warn("Stack team membership lookup failed", "error", err)
 			}
-			http.Error(w, "Stack team membership unavailable", http.StatusServiceUnavailable)
+			fail(http.StatusServiceUnavailable, "Stack team membership unavailable")
 			return
 		}
 		matched := false
@@ -603,24 +665,22 @@ func (m *MultiTenant) handleStackAuth(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		if !matched {
-			http.Error(w, "Stack access token does not belong to that team", http.StatusForbidden)
+			fail(http.StatusForbidden, "Stack access token does not belong to that team")
 			return
 		}
 	}
-	controlToken := strings.TrimSpace(r.Header.Get("X-Subrouter-Stack-Control-Token"))
-	if len(m.StackTenantDeleteToken) < 32 ||
-		subtle.ConstantTimeCompare([]byte(controlToken), m.StackTenantDeleteToken) != 1 {
-		http.Error(w, "trusted service credential required", http.StatusUnauthorized)
+	if !trusted {
+		fail(http.StatusUnauthorized, "trusted service credential required")
 		return
 	}
 	capabilities, err := stackTenantCapabilities(input.Capabilities)
 	if err != nil {
-		http.Error(w, "tenant capabilities are invalid", http.StatusBadRequest)
+		fail(http.StatusBadRequest, "tenant capabilities are invalid")
 		return
 	}
 	base := strings.TrimRight(strings.TrimSpace(m.PublicURL), "/")
 	if base == "" {
-		http.Error(w, "hosted proxy URL is not configured", http.StatusInternalServerError)
+		fail(http.StatusInternalServerError, "hosted proxy URL is not configured")
 		return
 	}
 	key, err := tenant.DeriveKey(
@@ -629,14 +689,14 @@ func (m *MultiTenant) handleStackAuth(w http.ResponseWriter, r *http.Request) {
 		teamID,
 	)
 	if err != nil {
-		http.Error(w, "tenant key unavailable", http.StatusInternalServerError)
+		fail(http.StatusInternalServerError, "tenant key unavailable")
 		return
 	}
 	if teamName == "" {
 		teamName = teamID
 	}
 	if !validStackTeamName(teamName) {
-		http.Error(w, "team name is invalid", http.StatusBadRequest)
+		fail(http.StatusBadRequest, "team name is invalid")
 		return
 	}
 	created, err := m.Registry.EnsureExternalRestricted(
@@ -647,17 +707,24 @@ func (m *MultiTenant) handleStackAuth(w http.ResponseWriter, r *http.Request) {
 	)
 	if err != nil {
 		if errors.Is(err, tenant.ErrTenantRetired) {
-			http.Error(w, "tenant is retired", http.StatusGone)
+			fail(http.StatusGone, "tenant is retired")
 			return
 		}
-		http.Error(w, "tenant unavailable", http.StatusInternalServerError)
+		fail(http.StatusInternalServerError, "tenant unavailable")
 		return
 	}
-	proxyURL := base + "/t/" + key
 	w.Header().Set("Cache-Control", "no-store")
+	if v2 {
+		writeJSON(w, map[string]any{
+			"tenant_id": created.ID, "tenant_name": created.Name,
+			"tenant_key": key, "proxy_url": base + v2Base,
+			"capabilities": capabilities,
+		})
+		return
+	}
 	writeJSON(w, map[string]any{
 		"tenantId": created.ID, "tenantName": created.Name,
-		"tenantKey": key, "proxyUrl": proxyURL,
+		"tenantKey": key, "proxyUrl": base + "/t/" + key,
 		"capabilities": capabilities,
 	})
 }
@@ -704,37 +771,50 @@ func stackTenantKeyNamespace(
 }
 
 func (m *MultiTenant) handleStackTenantDelete(w http.ResponseWriter, r *http.Request) {
+	m.stackTenantDelete(w, r, false)
+}
+
+func (m *MultiTenant) stackTenantDelete(w http.ResponseWriter, r *http.Request, v2 bool) {
+	fail := func(status int, message string) { stackTenantError(w, v2, status, message) }
 	if r.Method != http.MethodDelete {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		fail(http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	if m.StackVerifier == nil || len(m.StackTenantKeySecret) < 32 || len(m.StackTenantDeleteToken) < 32 {
-		http.NotFound(w, r)
+	if m.StackVerifier == nil || len(m.StackTenantKeySecret) < 32 || len(m.StackTenantDeleteToken) < 32 || v2 && m.StackProjectID == "" {
+		fail(http.StatusNotFound, "404 page not found")
 		return
 	}
 	deleteToken := strings.TrimSpace(r.Header.Get("X-Subrouter-Tenant-Delete-Token"))
 	if subtle.ConstantTimeCompare([]byte(deleteToken), m.StackTenantDeleteToken) != 1 {
-		http.Error(w, "trusted tenant deletion credential required", http.StatusUnauthorized)
+		fail(http.StatusUnauthorized, "trusted tenant deletion credential required")
 		return
 	}
 	token := bearerToken(r.Header.Get("Authorization"))
 	if token == "" {
-		http.Error(w, "Stack access token required", http.StatusUnauthorized)
+		fail(http.StatusUnauthorized, "Stack access token required")
 		return
 	}
 	claims, err := m.StackVerifier.Verify(r.Context(), token)
-	if err != nil {
-		if m.Base.Logger != nil {
+	if err != nil || v2 && claims.ProjectID != m.StackProjectID {
+		if !v2 && m.Base.Logger != nil {
 			m.Base.Logger.Warn("Stack tenant deletion rejected", "error", err)
 		}
-		http.Error(w, "invalid Stack access token", http.StatusUnauthorized)
+		fail(http.StatusUnauthorized, "invalid Stack access token")
 		return
 	}
 	var input struct {
 		TeamID string `json:"teamId"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, tenantAdminMaxBodyBytes)).Decode(&input); err != nil && !errors.Is(err, io.EOF) {
-		http.Error(w, "invalid JSON body", http.StatusBadRequest)
+	if v2 {
+		var body struct {
+			TeamID string `json:"team_id"`
+		}
+		if !v2DecodeTenantBody(w, r, &body, true) {
+			return
+		}
+		input.TeamID = body.TeamID
+	} else if err := json.NewDecoder(io.LimitReader(r.Body, tenantAdminMaxBodyBytes)).Decode(&input); err != nil && !errors.Is(err, io.EOF) {
+		fail(http.StatusBadRequest, "invalid JSON body")
 		return
 	}
 	teamID := strings.TrimSpace(input.TeamID)
@@ -742,22 +822,22 @@ func (m *MultiTenant) handleStackTenantDelete(w http.ResponseWriter, r *http.Req
 		teamID = claims.SelectedTeamID
 	}
 	if !tenant.ValidExternalID(teamID) {
-		http.Error(w, "team ID is invalid", http.StatusBadRequest)
+		fail(http.StatusBadRequest, "team ID is invalid")
 		return
 	}
 	authorized := subtle.ConstantTimeCompare([]byte(teamID), []byte(claims.SelectedTeamID)) == 1 ||
 		subtle.ConstantTimeCompare([]byte(teamID), []byte(claims.Subject)) == 1
 	if !authorized {
 		if m.StackTeams == nil {
-			http.Error(w, "Stack team membership cannot be verified", http.StatusServiceUnavailable)
+			fail(http.StatusServiceUnavailable, "Stack team membership cannot be verified")
 			return
 		}
 		teams, err := m.StackTeams.ListTeams(r.Context(), token)
 		if err != nil {
-			if m.Base.Logger != nil {
+			if !v2 && m.Base.Logger != nil {
 				m.Base.Logger.Warn("Stack tenant deletion membership lookup failed", "error", err)
 			}
-			http.Error(w, "Stack team membership unavailable", http.StatusServiceUnavailable)
+			fail(http.StatusServiceUnavailable, "Stack team membership unavailable")
 			return
 		}
 		for _, candidate := range teams {
@@ -768,19 +848,19 @@ func (m *MultiTenant) handleStackTenantDelete(w http.ResponseWriter, r *http.Req
 		}
 	}
 	if !authorized {
-		http.Error(w, "Stack access token does not belong to that team", http.StatusForbidden)
+		fail(http.StatusForbidden, "Stack access token does not belong to that team")
 		return
 	}
 	retired, err := m.Registry.RetireExternal(teamID)
 	if err != nil {
 		m.scheduleTenantDeletion(teamID)
-		http.Error(w, "tenant retirement failed", http.StatusInternalServerError)
+		fail(http.StatusInternalServerError, "tenant retirement failed")
 		return
 	}
 	useLock, acquired, err := m.Registry.TryAcquireExclusiveUse(teamID)
 	if err != nil {
 		m.scheduleTenantDeletion(teamID)
-		http.Error(w, "tenant retirement failed", http.StatusInternalServerError)
+		fail(http.StatusInternalServerError, "tenant retirement failed")
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
@@ -788,14 +868,18 @@ func (m *MultiTenant) handleStackTenantDelete(w http.ResponseWriter, r *http.Req
 		m.scheduleTenantDeletion(teamID)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusAccepted)
-		writeJSON(w, map[string]any{"ok": false, "deletionPending": true})
+		pendingField := "deletionPending"
+		if v2 {
+			pendingField = "deletion_pending"
+		}
+		writeJSON(w, map[string]any{"ok": false, pendingField: true})
 		return
 	}
 	defer useLock.Close()
 	deleted, err := m.deleteRetiredTenant(teamID)
 	if err != nil {
 		m.scheduleTenantDeletion(teamID)
-		http.Error(w, "tenant deletion failed", http.StatusInternalServerError)
+		fail(http.StatusInternalServerError, "tenant deletion failed")
 		return
 	}
 	m.forgetTenant(teamID)
@@ -1122,18 +1206,51 @@ func handleTenantAccountUpload(server *Server, w http.ResponseWriter, r *http.Re
 		http.Error(w, "invalid JSON body", http.StatusBadRequest)
 		return
 	}
+	result, err := server.uploadTenantAccount(r.Context(), input)
+	if err != nil {
+		var uploadErr *tenantAccountUploadError
+		if errors.As(err, &uploadErr) {
+			http.Error(w, uploadErr.message, uploadErr.status)
+			return
+		}
+		var capacityErr *accountImportCapacityError
+		if errors.As(err, &capacityErr) {
+			http.Error(w, capacityErr.Error(), http.StatusInsufficientStorage)
+			return
+		}
+		var inventoryErr *accountImportInventoryUnavailableError
+		if errors.As(err, &inventoryErr) {
+			if server.Logger != nil {
+				server.Logger.Error("tenant account inventory unavailable", "source", inventoryErr.source, "error", inventoryErr.err)
+			}
+			http.Error(w, inventoryErr.Error(), http.StatusServiceUnavailable)
+			return
+		}
+		http.Error(w, "save account", http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, map[string]any{"account": map[string]any{
+		"id": result.ID, "kind": result.Kind, "label": result.Label,
+	}})
+}
+
+type tenantAccountUploadResult struct {
+	ID    string
+	Kind  string
+	Label string
+}
+
+func (server *Server) uploadTenantAccount(ctx context.Context, input tenantAccountUpload) (tenantAccountUploadResult, error) {
 	input.Provider = strings.ToLower(strings.TrimSpace(input.Provider))
 	input.AccountID = strings.TrimSpace(input.AccountID)
 	input.Label = strings.TrimSpace(input.Label)
 	input.TargetAccountID = strings.TrimSpace(input.TargetAccountID)
 	if !validTenantAccountText(input.Label) {
-		http.Error(w, "account label is invalid", http.StatusBadRequest)
-		return
+		return tenantAccountUploadResult{}, tenantUploadError(http.StatusBadRequest, "account label is invalid")
 	}
 	if input.AccountID != "" &&
 		!validTenantAccountText(input.AccountID) {
-		http.Error(w, "account id is invalid", http.StatusBadRequest)
-		return
+		return tenantAccountUploadResult{}, tenantUploadError(http.StatusBadRequest, "account id is invalid")
 	}
 	var id string
 	var kind string
@@ -1146,16 +1263,14 @@ func handleTenantAccountUpload(server *Server, w http.ResponseWriter, r *http.Re
 	switch input.Provider {
 	case "codex":
 		if input.Tokens == nil || input.Tokens.AccessToken == "" || input.Tokens.RefreshToken == "" || input.Tokens.IDToken == "" {
-			http.Error(w, "complete Codex OAuth tokens are required", http.StatusBadRequest)
-			return
+			return tenantAccountUploadResult{}, tenantUploadError(http.StatusBadRequest, "complete Codex OAuth tokens are required")
 		}
 		id, kind = input.AccountID, "codex"
 		if id == "" {
 			id = input.Label
 		}
 		if !validateRepairTarget(id) {
-			http.Error(w, "repair target does not match uploaded account", http.StatusConflict)
-			return
+			return tenantAccountUploadResult{}, tenantUploadError(http.StatusConflict, "repair target does not match uploaded account")
 		}
 		account := accounts.StoredCodexAccount{
 			Email: id, Label: input.Label, Provider: accounts.ProviderCodex,
@@ -1203,14 +1318,14 @@ func handleTenantAccountUpload(server *Server, w http.ResponseWriter, r *http.Re
 			} else if found {
 				return "", nil, tenantUploadError(http.StatusConflict, "Codex account already exists; use repair")
 			}
-			canonicalID, err := server.ensureAccountImportCapacity(r.Context(), account.Email, false)
+			canonicalID, err := server.ensureAccountImportCapacity(ctx, account.Email, false)
 			if err != nil {
 				return "", nil, err
 			}
 			account.Email = canonicalID
 			return canonicalID, func() error {
 				err := attestAndSaveTenantCodexOAuth(
-					r.Context(), server.AccountRef.client, server.AccountRef.store, account,
+					ctx, server.AccountRef.client, server.AccountRef.store, account,
 					func(attested *accounts.StoredCodexAccount) error {
 						if attested.Auth.Tokens == nil {
 							return tenantUploadError(http.StatusBadRequest, "Codex OAuth credential identity is invalid")
@@ -1242,8 +1357,7 @@ func handleTenantAccountUpload(server *Server, w http.ResponseWriter, r *http.Re
 		}
 	case "openai-apikey", "anthropic-apikey":
 		if strings.TrimSpace(input.APIKey) == "" {
-			http.Error(w, "API key is required", http.StatusBadRequest)
-			return
+			return tenantAccountUploadResult{}, tenantUploadError(http.StatusBadRequest, "API key is required")
 		}
 		provider := accounts.ProviderCodex
 		if input.Provider == "anthropic-apikey" {
@@ -1254,15 +1368,14 @@ func handleTenantAccountUpload(server *Server, w http.ResponseWriter, r *http.Re
 			id = "apikey:" + input.Provider + ":" + input.Label
 		}
 		if !validateRepairTarget(id) {
-			http.Error(w, "repair target does not match uploaded account", http.StatusConflict)
-			return
+			return tenantAccountUploadResult{}, tenantUploadError(http.StatusConflict, "repair target does not match uploaded account")
 		}
 		account := accounts.StoredCodexAccount{
 			Email: id, Label: input.Label, Provider: provider,
 			Auth: accounts.CodexAuthFile{AuthMode: "apikey", OpenAIAPIKey: strings.TrimSpace(input.APIKey)},
 		}
 		prepare = func() (string, func() error, error) {
-			canonicalID, err := server.ensureAccountImportCapacity(r.Context(), account.Email, false)
+			canonicalID, err := server.ensureAccountImportCapacity(ctx, account.Email, false)
 			if err != nil {
 				return "", nil, err
 			}
@@ -1271,16 +1384,14 @@ func handleTenantAccountUpload(server *Server, w http.ResponseWriter, r *http.Re
 		}
 	case "claude":
 		if input.ClaudeAIOAuth == nil || input.ClaudeAIOAuth.Validate() != nil {
-			http.Error(w, "complete Claude OAuth tokens (or a long-lived setup token with an expiry) are required", http.StatusBadRequest)
-			return
+			return tenantAccountUploadResult{}, tenantUploadError(http.StatusBadRequest, "complete Claude OAuth tokens (or a long-lived setup token with an expiry) are required")
 		}
 		id, kind = input.Label, "claude"
 		if !validateRepairTarget(id) {
-			http.Error(w, "repair target does not match uploaded account", http.StatusConflict)
-			return
+			return tenantAccountUploadResult{}, tenantUploadError(http.StatusConflict, "repair target does not match uploaded account")
 		}
 		prepare = func() (string, func() error, error) {
-			canonicalID, err := server.ensureAccountImportCapacity(r.Context(), id, true)
+			canonicalID, err := server.ensureAccountImportCapacity(ctx, id, true)
 			if err != nil {
 				return "", nil, err
 			}
@@ -1290,36 +1401,13 @@ func handleTenantAccountUpload(server *Server, w http.ResponseWriter, r *http.Re
 			}, nil
 		}
 	default:
-		http.Error(w, "unsupported provider", http.StatusBadRequest)
-		return
+		return tenantAccountUploadResult{}, tenantUploadError(http.StatusBadRequest, "unsupported provider")
 	}
-	installedID, err := server.installAccountMutation(r.Context(), prepare)
+	installedID, err := server.installAccountMutation(ctx, prepare)
 	if err != nil {
-		var uploadErr *tenantAccountUploadError
-		if errors.As(err, &uploadErr) {
-			http.Error(w, uploadErr.message, uploadErr.status)
-			return
-		}
-		var capacityErr *accountImportCapacityError
-		if errors.As(err, &capacityErr) {
-			http.Error(w, capacityErr.Error(), http.StatusInsufficientStorage)
-			return
-		}
-		var inventoryErr *accountImportInventoryUnavailableError
-		if errors.As(err, &inventoryErr) {
-			if server.Logger != nil {
-				server.Logger.Error("tenant account inventory unavailable", "source", inventoryErr.source, "error", inventoryErr.err)
-			}
-			http.Error(w, inventoryErr.Error(), http.StatusServiceUnavailable)
-			return
-		}
-		http.Error(w, "save account", http.StatusInternalServerError)
-		return
+		return tenantAccountUploadResult{}, err
 	}
-	id = installedID
-	writeJSON(w, map[string]any{"account": map[string]any{
-		"id": id, "kind": kind, "label": input.Label,
-	}})
+	return tenantAccountUploadResult{ID: installedID, Kind: kind, Label: input.Label}, nil
 }
 
 type tenantAccountUploadError struct {
@@ -1405,6 +1493,10 @@ func removeTenantAccounts(ctx context.Context, ref *AccountRef, id string) (remo
 }
 
 func removeTenantAccountWithCleanup(ctx context.Context, ref *AccountRef, provider accounts.Provider, id string, cleanup *accountPolicyDeletionCleanup) (removed bool, err error) {
+	return removeTenantAccountWithPrecondition(ctx, ref, provider, id, cleanup, nil)
+}
+
+func removeTenantAccountWithPrecondition(ctx context.Context, ref *AccountRef, provider accounts.Provider, id string, cleanup *accountPolicyDeletionCleanup, precondition func() error) (removed bool, err error) {
 	providerQualified := provider != ""
 	provider = accountProviderFor(provider)
 	expectedStored, expectedStoredFound, err := ref.store.FindStored(id)
@@ -1453,7 +1545,7 @@ func removeTenantAccountWithCleanup(ctx context.Context, ref *AccountRef, provid
 		}
 		if !found || stored.Email != expectedStored.Email ||
 			storedAccountMutationVersion(stored) != storedAccountMutationVersion(expectedStored) {
-			return false, errors.New("stored account changed during removal")
+			return false, errTenantStoredRemovalCredentialChanged
 		}
 		if stored.ProviderOrDefault() == accounts.ProviderQwenToken {
 			currentConsole, err := readTenantQwenConsoleVersion(ref, stored.Email)
@@ -1461,7 +1553,7 @@ func removeTenantAccountWithCleanup(ctx context.Context, ref *AccountRef, provid
 				return false, err
 			}
 			if currentConsole != expectedQwenConsole {
-				return false, errors.New("Qwen console credential changed during removal")
+				return false, fmt.Errorf("%w: Qwen console credential changed during removal", errTenantStoredRemovalCredentialChanged)
 			}
 		}
 	}
@@ -1472,6 +1564,11 @@ func removeTenantAccountWithCleanup(ctx context.Context, ref *AccountRef, provid
 		}
 		if !found || current != expectedClaude {
 			return false, errors.New("Claude profile changed during removal")
+		}
+	}
+	if precondition != nil {
+		if err := precondition(); err != nil {
+			return false, err
 		}
 	}
 	published := false
@@ -1488,7 +1585,7 @@ func removeTenantAccountWithCleanup(ctx context.Context, ref *AccountRef, provid
 		}
 		if !found || stored.Email != expectedStored.Email ||
 			storedAccountMutationVersion(stored) != storedAccountMutationVersion(expectedStored) {
-			return false, errors.New("stored account changed during removal")
+			return false, errTenantStoredRemovalCredentialChanged
 		}
 		if stored.ProviderOrDefault() == accounts.ProviderQwenToken {
 			currentConsole, readErr := readTenantQwenConsoleVersion(ref, stored.Email)
@@ -1496,7 +1593,7 @@ func removeTenantAccountWithCleanup(ctx context.Context, ref *AccountRef, provid
 				return false, readErr
 			}
 			if currentConsole != expectedQwenConsole {
-				return false, errors.New("Qwen console credential changed during removal")
+				return false, fmt.Errorf("%w: Qwen console credential changed during removal", errTenantStoredRemovalCredentialChanged)
 			}
 		}
 		if ref.afterTenantStoredRevalidateForTest != nil {

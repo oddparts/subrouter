@@ -270,7 +270,7 @@ func TestV2PublishedOperations(t *testing.T) {
 	}
 	for path, methods := range schema.Paths {
 		for method := range methods {
-			if _, ok := v2Operation(v2Base+path, strings.ToUpper(method)); !ok {
+			if v2Match(httptest.NewRequest(strings.ToUpper(method), v2Base+path, nil)).path == "" {
 				t.Fatalf("unimplemented %s %s", method, path)
 			}
 		}

@@ -26,9 +26,10 @@ type piReading struct {
 }
 
 type piWindowReading struct {
-	At      time.Time  `json:"at"`
-	Used    *float64   `json:"used"`
-	ResetAt *time.Time `json:"reset_at"`
+	At            time.Time  `json:"at"`
+	Used          *float64   `json:"used"`
+	ResetAt       *time.Time `json:"reset_at"`
+	Discontinuous bool       `json:"discontinuous,omitempty"`
 }
 
 type piWindowKey struct {
@@ -54,14 +55,19 @@ type piWindow struct {
 	quota       bool
 }
 
-type piAccount struct {
+type piAccountInfo struct {
+	AuthMode   accounts.AuthMode `json:"auth_mode"`
 	ID         string            `json:"id"`
 	Pool       accounts.Provider `json:"pool"`
 	Plan       *string           `json:"plan"`
 	State      string            `json:"state"`
 	Models     []string          `json:"models"`
 	ModelsAsOf *time.Time        `json:"models_as_of"`
-	Windows    []piWindow        `json:"windows"`
+}
+
+type piAccount struct {
+	piAccountInfo
+	Windows []piWindow `json:"windows"`
 
 	key     string
 	partial bool
@@ -241,8 +247,9 @@ func (s Server) piUsage(items []accounts.AccountWithPolicy, models []piModel, as
 			return nil, err
 		}
 		u := piAccount{
-			ID: id, Pool: pool, State: s.piAccountState(item, row, asOf), key: key,
-			partial: !row.UsageFresh || row.UsageFetchedAt.IsZero() || asOf.Sub(row.UsageFetchedAt) >= usageWindowsTTL,
+			piAccountInfo: piAccountInfo{ID: id, AuthMode: a.AuthMode, Pool: pool, State: s.piAccountState(item, row, asOf)},
+			key:           key,
+			partial:       !row.UsageFresh || row.UsageFetchedAt.IsZero() || asOf.Sub(row.UsageFetchedAt) >= usageWindowsTTL,
 		}
 		if plan := strings.TrimSpace(row.PlanType); plan != "" && !strings.EqualFold(plan, "unknown") &&
 			!strings.HasSuffix(strings.ToLower(plan), "api key") {
@@ -300,14 +307,18 @@ func (w *piWindow) setReadings(history []piReading, asOf time.Time) {
 		if reading.At.Before(cutoff) || w.ObservedAt == nil || reading.At.After(*w.ObservedAt) {
 			continue
 		}
-		used := reading.Used
-		if w.Unit == "percentage_point" {
-			used = reading.UsedPercent
-		} else if reading.Unit != w.Unit {
-			used = nil
-		}
-		w.Readings = append(w.Readings, piWindowReading{reading.At.UTC(), piQuantity(used), piTimestampFromPointer(reading.ResetAt)})
+		w.Readings = append(w.Readings, reading.windowReading(w.Unit))
 	}
+}
+
+func (r piReading) windowReading(unit string) piWindowReading {
+	used := r.Used
+	if unit == "percentage_point" {
+		used = r.UsedPercent
+	} else if r.Unit != unit {
+		used = nil
+	}
+	return piWindowReading{At: r.At.UTC(), Used: piQuantity(used), ResetAt: piTimestampFromPointer(r.ResetAt)}
 }
 
 func (w piWindow) reading() piReading {
@@ -373,8 +384,8 @@ func (m piModel) appliesToWindow(provider accounts.Provider, key, feature string
 	return m.allowed.has(key) && matches(m.allowed[key].model)
 }
 
-func (r *AccountRef) piUsageHistorySnapshot() map[piWindowKey][]piReading {
+func (r *AccountRef) piUsageHistorySnapshot() (map[piWindowKey][]piReading, *v2CalibrationStore) {
 	r.usageStatusMu.Lock()
 	defer r.usageStatusMu.Unlock()
-	return r.piHistory
+	return r.piHistory, r.v2Calibration
 }

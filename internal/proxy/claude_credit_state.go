@@ -170,8 +170,6 @@ func (s *claudeCostStore) readLocked() (claudeCostStateFile, error) {
 }
 
 func (s *claudeCostStore) writeLocked(file claudeCostStateFile) error {
-	s.cache = file.clone()
-	s.loadedAt = s.clock()
 	if s.path == "" {
 		return nil
 	}
@@ -215,7 +213,13 @@ func (s *claudeCostStore) mutate(change func(*claudeCostStateFile, time.Time)) e
 		change(&file, now)
 	}
 	s.lastFlush = now
-	return s.writeLocked(file)
+	if err := s.writeLocked(file); err != nil {
+		return err
+	}
+	s.cache = file.clone()
+	s.loadedAt = now
+	s.pending = nil
+	return nil
 }
 
 func (s *claudeCostStore) applyPendingLocked(file *claudeCostStateFile, now time.Time) {
@@ -229,7 +233,6 @@ func (s *claudeCostStore) applyPendingLocked(file *claudeCostStateFile, now time
 		state.BurnUSDPerHour = decayedClaudeCreditBurn(*state, now) + usd/claudeCreditBurnTau.Hours()
 		state.BurnUpdatedAt = now
 	}
-	s.pending = nil
 }
 
 // snapshot returns the current state, refreshed from disk (and flushing local
@@ -296,17 +299,21 @@ func (s *claudeCostStore) ensureKeys(keys map[string]time.Time) {
 			if file.Keys[id] != nil {
 				continue
 			}
-			start := added
-			if start.IsZero() || start.After(now) {
-				start = now
-			}
-			file.Keys[id] = &claudeCreditKeyState{
-				AmountUSD:   claudeCreditDefaultGrantUSD,
-				PeriodStart: start.UTC(),
-				ExpiresAt:   start.Add(claudeCreditDefaultPeriod).UTC(),
-			}
+			state := defaultClaudeCreditState(added, now)
+			file.Keys[id] = &state
 		}
 	})
+}
+
+func defaultClaudeCreditState(added, now time.Time) claudeCreditKeyState {
+	if added.IsZero() || added.After(now) {
+		added = now
+	}
+	return claudeCreditKeyState{
+		AmountUSD:   claudeCreditDefaultGrantUSD,
+		PeriodStart: added.UTC(),
+		ExpiresAt:   added.Add(claudeCreditDefaultPeriod).UTC(),
+	}
 }
 
 // recordSpend meters one successful response on a key.
@@ -331,14 +338,22 @@ func (s *claudeCostStore) recordSpend(accountID string, usd float64) {
 // set records an operator's grant, expiry, and optionally spend. It starts a
 // fresh period ending at expiresAt.
 func (s *claudeCostStore) set(accountID string, amount float64, expiresAt time.Time, spent *float64) error {
+	var grant *float64
+	if amount > 0 {
+		grant = &amount
+	}
+	return s.setGrant(accountID, grant, expiresAt, spent)
+}
+
+func (s *claudeCostStore) setGrant(accountID string, grant *float64, expiresAt time.Time, spent *float64) error {
 	return s.mutate(func(file *claudeCostStateFile, now time.Time) {
 		state := file.Keys[accountID]
 		if state == nil {
 			state = &claudeCreditKeyState{}
 			file.Keys[accountID] = state
 		}
-		if amount > 0 {
-			state.AmountUSD = amount
+		if grant != nil {
+			state.AmountUSD = *grant
 			state.AmountSet = true
 		}
 		if !expiresAt.IsZero() {

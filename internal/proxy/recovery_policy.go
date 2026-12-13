@@ -306,7 +306,12 @@ func (t recoveryPhysicalTransport) RoundTrip(req *http.Request) (*http.Response,
 	if err := beginRecoverySend(req); err != nil {
 		return nil, err
 	}
+	var calibration *v2CalibrationAttempt
+	if server := t.attempt.server; server != nil && server.v2Calibration != nil && len(server.v2Calibration.exclusive) != 0 {
+		calibration = server.v2Calibration.begin(t.attempt.current(), time.Now())
+	}
 	response, err := t.base.RoundTrip(req)
+	calibration.wrap(req, response, err)
 	if recoveryState(req.Context()) == nil {
 		return response, err
 	}

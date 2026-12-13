@@ -795,7 +795,7 @@ func now() string {
 
 func isSensitiveHeader(key string) bool {
 	switch strings.ToLower(key) {
-	case "authorization", "cookie", "set-cookie", "proxy-authorization", "x-api-key", "openai-api-key":
+	case "authorization", "cookie", "set-cookie", "proxy-authorization", "x-api-key", "openai-api-key", "x-subrouter-receipt-proof":
 		return true
 	default:
 		return false

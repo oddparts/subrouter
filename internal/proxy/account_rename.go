@@ -83,6 +83,10 @@ func (s Server) handleAccountRename(w http.ResponseWriter, r *http.Request, prov
 }
 
 func (s Server) renameClaudeAccount(ctx context.Context, from, to string) (err error) {
+	return s.renameClaudeAccountWithRevision(ctx, from, to, "", "")
+}
+
+func (s Server) renameClaudeAccountWithRevision(ctx context.Context, from, to, publicID, expectedRevision string) (err error) {
 	if s.AccountRef == nil || s.AccountRef.policyStore == nil {
 		return errAccountPolicyNotFound
 	}
@@ -149,6 +153,11 @@ func (s Server) renameClaudeAccount(ctx context.Context, from, to string) (err e
 	policy, err := ref.policyStore.Load(accounts.ProviderClaude, from)
 	if err != nil {
 		return err
+	}
+	if expectedRevision != "" {
+		if err := checkV2PolicyRevision(expectedRevision, v2PolicyRevision(publicID, policy)); err != nil {
+			return err
+		}
 	}
 	journal := accountRollbackJournal{Version: accountRollbackJournalVersion, Target: accountRollbackTargetClaudeRename,
 		TargetID: from, TargetInstanceDir: instanceDir, TargetStoreDir: ref.claudeStore.Dir,

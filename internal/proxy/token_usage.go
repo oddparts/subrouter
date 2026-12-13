@@ -93,25 +93,45 @@ type tokenUsage struct {
 // tokenUsageWire accepts the three usage shapes the proxy sees: OpenAI
 // Responses, OpenAI chat completions, and Anthropic messages.
 type tokenUsageWire struct {
-	InputTokens              *int64 `json:"input_tokens"`
-	OutputTokens             *int64 `json:"output_tokens"`
-	CacheReadInputTokens     *int64 `json:"cache_read_input_tokens"`
-	CacheCreationInputTokens *int64 `json:"cache_creation_input_tokens"`
-	InputTokensDetails       *struct {
-		CachedTokens     int64 `json:"cached_tokens"`
-		CacheWriteTokens int64 `json:"cache_write_tokens"`
-	} `json:"input_tokens_details"`
-	OutputTokensDetails *struct {
+	InputTokens              *int64                  `json:"input_tokens"`
+	OutputTokens             *int64                  `json:"output_tokens"`
+	CacheReadInputTokens     *int64                  `json:"cache_read_input_tokens"`
+	CacheCreationInputTokens *int64                  `json:"cache_creation_input_tokens"`
+	InputTokensDetails       *tokenUsageInputDetails `json:"input_tokens_details"`
+	OutputTokensDetails      *struct {
 		ReasoningTokens int64 `json:"reasoning_tokens"`
 	} `json:"output_tokens_details"`
-	PromptTokens        *int64 `json:"prompt_tokens"`
-	CompletionTokens    *int64 `json:"completion_tokens"`
-	PromptTokensDetails *struct {
-		CachedTokens int64 `json:"cached_tokens"`
-	} `json:"prompt_tokens_details"`
+	PromptTokens            *int64                  `json:"prompt_tokens"`
+	CompletionTokens        *int64                  `json:"completion_tokens"`
+	PromptTokensDetails     *tokenUsageInputDetails `json:"prompt_tokens_details"`
 	CompletionTokensDetails *struct {
 		ReasoningTokens int64 `json:"reasoning_tokens"`
 	} `json:"completion_tokens_details"`
+}
+
+type tokenUsageInputDetails struct {
+	CachedTokens     *int64 `json:"cached_tokens"`
+	CacheWriteTokens *int64 `json:"cache_write_tokens"`
+}
+
+func (d *tokenUsageInputDetails) complete() bool {
+	return d != nil && reportedTokenCount(d.CachedTokens) && reportedTokenCount(d.CacheWriteTokens)
+}
+
+func reportedTokenCount(count *int64) bool {
+	return count != nil && *count >= 0
+}
+
+func (w *tokenUsageWire) calibrationPresence(eventType string) (input, output bool) {
+	switch {
+	case eventType == "message_start", eventType == "message_delta", eventType == "message", w.anthropic():
+		return reportedTokenCount(w.InputTokens) && reportedTokenCount(w.CacheReadInputTokens) &&
+			reportedTokenCount(w.CacheCreationInputTokens), eventType != "message_start" && reportedTokenCount(w.OutputTokens)
+	case w.PromptTokens != nil || w.CompletionTokens != nil:
+		return reportedTokenCount(w.PromptTokens) && w.PromptTokensDetails.complete(), reportedTokenCount(w.CompletionTokens)
+	default:
+		return reportedTokenCount(w.InputTokens) && w.InputTokensDetails.complete(), reportedTokenCount(w.OutputTokens)
+	}
 }
 
 func (w *tokenUsageWire) anthropic() bool {
@@ -137,7 +157,8 @@ func (w *tokenUsageWire) normalize() tokenUsage {
 	if w.PromptTokens != nil || w.CompletionTokens != nil {
 		usage := tokenUsage{InputTokens: int64Value(w.PromptTokens), OutputTokens: int64Value(w.CompletionTokens)}
 		if w.PromptTokensDetails != nil {
-			usage.CachedInputTokens = w.PromptTokensDetails.CachedTokens
+			usage.CachedInputTokens = int64Value(w.PromptTokensDetails.CachedTokens)
+			usage.CacheWriteInputTokens = int64Value(w.PromptTokensDetails.CacheWriteTokens)
 		}
 		if w.CompletionTokensDetails != nil {
 			usage.ReasoningOutputTokens = w.CompletionTokensDetails.ReasoningTokens
@@ -156,8 +177,8 @@ func (w *tokenUsageWire) normalize() tokenUsage {
 	}
 	usage := tokenUsage{InputTokens: int64Value(w.InputTokens), OutputTokens: int64Value(w.OutputTokens)}
 	if w.InputTokensDetails != nil {
-		usage.CachedInputTokens = w.InputTokensDetails.CachedTokens
-		usage.CacheWriteInputTokens = w.InputTokensDetails.CacheWriteTokens
+		usage.CachedInputTokens = int64Value(w.InputTokensDetails.CachedTokens)
+		usage.CacheWriteInputTokens = int64Value(w.InputTokensDetails.CacheWriteTokens)
 	}
 	if w.OutputTokensDetails != nil {
 		usage.ReasoningOutputTokens = w.OutputTokensDetails.ReasoningTokens
@@ -286,6 +307,8 @@ type tokenUsageAccumulator struct {
 	usage tokenUsage
 	model string
 	got   bool
+	// A reported zero can establish a token count for calibration.
+	trackCompletion, inputReported, outputReported bool
 	// modelHint is the first model named by an event that was skipped
 	// without decoding; it labels a response whose usage never arrives.
 	modelHint string
@@ -306,6 +329,11 @@ func (a *tokenUsageAccumulator) observe(eventType string, wire *tokenUsageWire, 
 	if !wire.any() {
 		return
 	}
+	if a.trackCompletion {
+		input, output := wire.calibrationPresence(eventType)
+		a.inputReported = input || eventType == "message_delta" && wire.InputTokens == nil && !wire.anthropic() && a.inputReported
+		a.outputReported = output || eventType == "message_delta" && wire.OutputTokens == nil && a.outputReported
+	}
 	next := wire.normalize()
 	switch eventType {
 	case "message_delta":
@@ -323,6 +351,10 @@ func (a *tokenUsageAccumulator) observe(eventType string, wire *tokenUsageWire, 
 		a.usage = next
 	}
 	a.got = true
+}
+
+func (a *tokenUsageAccumulator) calibrationComplete() bool {
+	return a.inputReported && a.outputReported
 }
 
 // observeJSON decodes one complete JSON payload. A payload that never names
@@ -448,8 +480,9 @@ type tokenUsageScanner struct {
 	pieces    [][]byte
 	piecesLen int
 	// pending is a large terminal event waiting for Finish.
-	pending []byte
-	acc     tokenUsageAccumulator
+	pending                   []byte
+	terminal, pendingTerminal bool
+	acc                       tokenUsageAccumulator
 }
 
 func newTokenUsageScanner(contentType string) *tokenUsageScanner {
@@ -580,6 +613,10 @@ func (s *tokenUsageScanner) tailBytes() []byte {
 
 func (s *tokenUsageScanner) finishLine() {
 	defer s.resetLine()
+	if s.acc.trackCompletion && len(bytes.TrimRight(s.head, "\r")) == 0 {
+		s.terminal = s.terminal || s.pendingTerminal
+		s.pendingTerminal = false
+	}
 	if !bytes.HasPrefix(s.head, []byte("data:")) {
 		return
 	}
@@ -603,6 +640,10 @@ func (s *tokenUsageScanner) finishLine() {
 		return
 	}
 	payload := bytes.TrimSpace(line[len("data:"):])
+	if s.acc.trackCompletion {
+		s.pendingTerminal = bytes.Equal(payload, []byte("[DONE]")) ||
+			bytes.Contains(payload, []byte("message_stop")) && firstJSONStringField(payload, "type") == "message_stop"
+	}
 	if len(payload) == 0 || payload[0] != '{' {
 		return
 	}
@@ -709,6 +750,7 @@ type tokenUsageBody struct {
 	scanner   *tokenUsageScanner
 	record    func(tokenUsageBodyResult)
 	firstByte time.Time
+	eof       bool
 	once      sync.Once
 }
 
@@ -717,12 +759,13 @@ type tokenUsageBodyResult struct {
 	usage     tokenUsage
 	model     string
 	ok        bool
+	complete  bool
 	stop      string
 	firstByte time.Time
 	finished  time.Time
 }
 
-func newTokenUsageBody(inner io.ReadCloser, contentType string, record func(tokenUsageBodyResult)) io.ReadCloser {
+func newTokenUsageBody(inner io.ReadCloser, contentType string, record func(tokenUsageBodyResult)) *tokenUsageBody {
 	return &tokenUsageBody{ReadCloser: inner, scanner: newTokenUsageScanner(contentType), record: record}
 }
 
@@ -735,6 +778,7 @@ func (b *tokenUsageBody) Read(p []byte) (int, error) {
 		b.scanner.Write(p[:n])
 	}
 	if err == io.EOF {
+		b.eof = true
 		b.finish()
 	}
 	return n, err
@@ -749,8 +793,10 @@ func (b *tokenUsageBody) Close() error {
 func (b *tokenUsageBody) finish() {
 	b.once.Do(func() {
 		usage, model, ok := b.scanner.Finish()
+		complete := ok && b.scanner.acc.calibrationComplete() &&
+			b.scanner.StopReason() != "" && (b.scanner.terminal || !b.scanner.sse && b.eof)
 		b.record(tokenUsageBodyResult{
-			usage: usage, model: model, ok: ok, stop: b.scanner.StopReason(),
+			usage: usage, model: model, ok: ok, complete: complete, stop: b.scanner.StopReason(),
 			firstByte: b.firstByte, finished: time.Now(),
 		})
 	})

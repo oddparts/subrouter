@@ -253,6 +253,11 @@ type Server struct {
 	retryStatuses         *retryStatusRegistry
 	claudeCode            *claudeCodeState
 	v2IDs                 *v2Identities
+	v2Names               *v2ModelNames
+	v2Events              *v2EventHub
+	v2Receipts            *v2ReceiptStore
+	v2Calibration         *v2CalibrationStore
+	v2Mutations           *v2MutationStore
 	// softMoveState remembers recent capacity-driven session moves. It is
 	// initialized with the request handler so copies of Server share the same
 	// bounded in-process state.
@@ -587,6 +592,7 @@ type AccountRef struct {
 	usageStatusPersistMu sync.Mutex
 	usageStatusCache     []AccountUsageStatus
 	piHistory            map[piWindowKey][]piReading
+	v2Calibration        *v2CalibrationStore
 	usageStatusAt        time.Time
 	lastGoodUsage        map[string]usageStatusSnapshot
 	// usageStatusSweep is the in-flight live sweep concurrent callers join;
@@ -1447,6 +1453,9 @@ type AccountUsageStatus struct {
 	UsageFresh            bool      `json:"-"`
 	AccountWideUsageFresh bool      `json:"-"`
 	UsageFetchedAt        time.Time `json:"usage_fetched_at,omitzero"`
+
+	calibrationObservation *v2CalibrationObservation
+
 	// CapacityMarks is a Codex account's live capacity marks, one per
 	// (model, tier) pool; omitted when it has none.
 	CapacityMarks []AccountCapacityMark `json:"capacity_marks,omitempty"`
@@ -2394,7 +2403,9 @@ func (r *AccountRef) keyedAPIUsageStatusLive(ctx context.Context, stored account
 			status.QuotaStatus = "login needed"
 			return status
 		}
+		usageStarted := time.Now().UTC()
 		usage, usageErr := agentqwen.FetchUsageIn(ctx, r.client, r.qwenRoot(), stored.Email)
+		usageObserved := time.Now().UTC()
 		subscription, subscriptionErr := agentqwen.FetchSubscriptionIn(ctx, r.client, r.qwenRoot(), stored.Email)
 		extraCredits, extraErr := agentqwen.FetchExtraCreditsIn(ctx, r.client, r.qwenRoot(), stored.Email)
 		status.Credits = extraCredits
@@ -2417,6 +2428,11 @@ func (r *AccountRef) keyedAPIUsageStatusLive(ctx context.Context, stored account
 			}
 			status.UsageFresh = true
 			status.UsageFetchedAt = time.Now().UTC()
+			if subscriptionErr == nil && subscription.Status == "valid" {
+				status.calibrationObservation = &v2CalibrationObservation{
+					credential: usageStatusCredentialKey(account), started: usageStarted, observed: usageObserved,
+				}
+			}
 		}
 		if usageErr != nil || subscriptionErr != nil || extraErr != nil {
 			combinedErr := agentqwen.StatusError(stored.Email, usageErr, subscriptionErr, extraErr)
@@ -3112,6 +3128,7 @@ func (s Server) Handler() http.Handler {
 		}
 		s.v2IDs = newV2Identities(dir)
 	}
+	s.initV2()
 	if s.claudeCode == nil {
 		s.claudeCode = newClaudeCodeState()
 	}
@@ -3669,6 +3686,10 @@ func accountPolicyRoute(path string) (accounts.Provider, string, bool) {
 }
 
 func (s Server) updateAccountPolicy(ctx context.Context, provider accounts.Provider, accountID string, patch accountPolicyPatch) (policy accounts.AccountPolicy, err error) {
+	return s.updateAccountPolicyWithRevision(ctx, provider, accountID, "", "", patch)
+}
+
+func (s Server) updateAccountPolicyWithRevision(ctx context.Context, provider accounts.Provider, accountID, publicID, expectedRevision string, patch accountPolicyPatch) (policy accounts.AccountPolicy, err error) {
 	if s.AccountRef == nil || s.AccountRef.policyStore == nil {
 		return accounts.AccountPolicy{}, errAccountPolicyNotFound
 	}
@@ -3698,6 +3719,11 @@ func (s Server) updateAccountPolicy(ctx context.Context, provider accounts.Provi
 	policy, err = s.AccountRef.policyStore.Load(provider, accountID)
 	if err != nil {
 		return accounts.AccountPolicy{}, err
+	}
+	if expectedRevision != "" {
+		if err := checkV2PolicyRevision(expectedRevision, v2PolicyRevision(publicID, policy)); err != nil {
+			return accounts.AccountPolicy{}, err
+		}
 	}
 	if patch.Enabled != nil {
 		policy.Enabled = *patch.Enabled
@@ -3732,6 +3758,10 @@ func (s Server) updateAccountPolicy(ctx context.Context, provider accounts.Provi
 }
 
 func (s Server) removeAccountPolicyCredential(ctx context.Context, provider accounts.Provider, accountID string) error {
+	return s.removeAccountPolicyCredentialWithRevision(ctx, provider, accountID, "", "")
+}
+
+func (s Server) removeAccountPolicyCredentialWithRevision(ctx context.Context, provider accounts.Provider, accountID, publicID, expectedRevision string) error {
 	if s.AccountRef == nil || s.AccountRef.policyStore == nil {
 		return errAccountPolicyNotFound
 	}
@@ -3749,7 +3779,17 @@ func (s Server) removeAccountPolicyCredential(ctx context.Context, provider acco
 	if s.Sessions != nil {
 		cleanup.SessionStorePath = s.Sessions.Path()
 	}
-	removed, err := removeTenantAccountWithCleanup(ctx, s.AccountRef, owner, accountID, cleanup)
+	var precondition func() error
+	if expectedRevision != "" {
+		precondition = func() error {
+			policy, err := s.AccountRef.policyStore.Load(provider, accountID)
+			if err != nil {
+				return err
+			}
+			return checkV2PolicyRevision(expectedRevision, v2PolicyRevision(publicID, policy))
+		}
+	}
+	removed, err := removeTenantAccountWithPrecondition(ctx, s.AccountRef, owner, accountID, cleanup, precondition)
 	if err != nil {
 		// An incomplete cleanup journal fences the old serving snapshot.
 		_, _, reloadErr := s.AccountRef.ReloadSnapshot()
@@ -5188,6 +5228,8 @@ type RateLimitResetResult struct {
 	// expiring, pool_blocked); empty for manual redeems.
 	Reason string `json:"reason,omitempty"`
 	Error  string `json:"error,omitempty"`
+
+	consumeUncertain bool
 }
 
 // handleRateLimitReset redeems a ChatGPT Pro "rate-limit reset" credit for one
@@ -5279,6 +5321,11 @@ func (s Server) handleResetCredits(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	out := s.resetCredits(ctx, storedAccounts)
+	writeJSON(w, map[string]any{"ok": true, "accounts": out})
+}
+
+func (s Server) resetCredits(ctx context.Context, storedAccounts []accounts.StoredCodexAccount) []ResetCreditsAccount {
 	sem := make(chan struct{}, 4)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
@@ -5319,7 +5366,7 @@ func (s Server) handleResetCredits(w http.ResponseWriter, r *http.Request) {
 	}
 	wg.Wait()
 	sort.Slice(out, func(i, j int) bool { return out[i].Email < out[j].Email })
-	writeJSON(w, map[string]any{"ok": true, "accounts": out})
+	return out
 }
 
 // rateLimitResetOne resolves a single account by email and redeems a credit if
@@ -5384,6 +5431,10 @@ func (s Server) scanRateLimitReset(ctx context.Context, minWait int64) (rateLimi
 	if err != nil {
 		return rateLimitResetScan{}, err
 	}
+	return s.scanStoredRateLimitReset(ctx, minWait, storedAccounts), nil
+}
+
+func (s Server) scanStoredRateLimitReset(ctx context.Context, minWait int64, storedAccounts []accounts.StoredCodexAccount) rateLimitResetScan {
 	var total, serving int
 	// Cap concurrent usage fetches so a large pool does not trip the upstream
 	// usage endpoint's per-IP rate limit (the same reason FetchUsageWindowsCached
@@ -5456,7 +5507,7 @@ func (s Server) scanRateLimitReset(ctx context.Context, minWait int64) (rateLimi
 	}
 	wg.Wait()
 	sort.Slice(failures, func(i, j int) bool { return failures[i].Email < failures[j].Email })
-	return rateLimitResetScan{candidates: candidates, failures: failures, total: total, serving: serving}, nil
+	return rateLimitResetScan{candidates: candidates, failures: failures, total: total, serving: serving}
 }
 
 // rateLimitResetAllAccounts redeems a credit for every stored OAuth account
@@ -5575,6 +5626,12 @@ func (s Server) redeemAccountIfEligible(ctx context.Context, account accounts.Ac
 // redeemAccountIfApproved is redeemAccountIfEligible with a policy check
 // (approve, may be nil) run just before the consume.
 func (s Server) redeemAccountIfApproved(ctx context.Context, account accounts.Account, dryRun bool, approve resetApproval) RateLimitResetResult {
+	return s.redeemAccountWithMinimumWait(ctx, account, dryRun, 0, approve)
+}
+
+const resetMinimumWaitError = "weekly reset is sooner than the requested minimum wait"
+
+func (s Server) redeemAccountWithMinimumWait(ctx context.Context, account accounts.Account, dryRun bool, minWait int64, approve resetApproval) RateLimitResetResult {
 	if !dryRun {
 		rateLimitRedeemMu.Lock()
 		defer rateLimitRedeemMu.Unlock()
@@ -5595,21 +5652,31 @@ func (s Server) redeemAccountIfApproved(ctx context.Context, account accounts.Ac
 		result.Error = "no rate-limit reset credits available"
 		return result
 	}
+	wait := accounts.WeeklyResetWait(before.Windows)
+	if minWait > 0 && wait < minWait {
+		result.Error = resetMinimumWaitError
+		return result
+	}
 	result.Eligible = true
 	if dryRun {
 		return result
 	}
-	var check func(accounts.RateLimitResetCredit) error
-	if approve != nil {
-		check = func(credit accounts.RateLimitResetCredit) error {
-			live := rateLimitResetCandidate{account: account, before: before.Windows, wait: accounts.WeeklyResetWait(before.Windows)}
+	var attempted bool
+	check := func(credit accounts.RateLimitResetCredit) error {
+		if approve != nil {
+			live := rateLimitResetCandidate{account: account, before: before.Windows, wait: wait}
 			live.creditExpires, _ = time.Parse(time.RFC3339, credit.ExpiresAt)
-			return approve(live, time.Now())
+			if err := approve(live, time.Now()); err != nil {
+				return err
+			}
 		}
+		attempted = credit.ID != ""
+		return nil
 	}
 	credit, err := accounts.RedeemRateLimitResetIf(ctx, s.AccountRef.client, account, check)
 	if err != nil {
 		result.Error = err.Error()
+		result.consumeUncertain = attempted
 		return result
 	}
 	result.Credit = &credit
@@ -6313,6 +6380,9 @@ func (s Server) proxyHandler() http.Handler {
 		}
 		modelCatalogRequest := requestProvider == accounts.ProviderCodex && codexModelCatalogRequest(r)
 		sessionID := session.ExtractID(r, s.MaxBodyBytes)
+		if scope, ok := r.Context().Value(v2PlacementScope{}).(string); ok && sessionID != "" {
+			sessionID = "v2/" + scope + "/" + sessionID
+		}
 		if modelCatalogRequest {
 			sessionID = codexModelCatalogSessionID
 		}
@@ -6976,6 +7046,7 @@ func (s Server) proxyHandler() http.Handler {
 			}
 			if allowed, ok := r.Context().Value(piEligibilityKey{}).(piEligibility); ok && !modelMetadataIntent(r.Context()) {
 				id := allowed[piAccountIdentity(responseAccount)].publicID
+				s.bindV2CalibrationEstimate(r.Context(), responseAccount)
 				if id == "" {
 					return errors.New("resolve public account ID")
 				}

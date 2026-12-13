@@ -123,6 +123,18 @@ func (s *Store) noteSeenLocked(key string, now time.Time) {
 	s.seen[key] = now
 }
 
+// LastUsed returns the latest recorded use of an assignment, including recent
+// activity whose durable write was coalesced.
+func (s *Store) LastUsed(assignment Assignment) time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	seen := s.seen[ScopedSessionKey(assignment.AgentType, assignment.SessionID)]
+	if seen.After(assignment.UpdatedAt) {
+		return seen
+	}
+	return assignment.UpdatedAt
+}
+
 // ActiveSince returns the assignments used at or after cutoff: by this
 // process (Put, Touch, CompareAndPut) or, failing that, by their stored
 // UpdatedAt. Placement counts these instead of every retained assignment, so

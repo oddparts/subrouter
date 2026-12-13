@@ -48,7 +48,11 @@ func TestKeyedProviderLookupsRoundTrip(t *testing.T) {
 		if got, ok := keyedProviderFor(entry.Provider); !ok || got.PathPrefix != entry.PathPrefix {
 			t.Fatalf("keyedProviderFor(%s) did not round-trip", name)
 		}
-		if got, ok := keyedProviderForPathPrefix(entry.PathPrefix); !ok || got.Provider != entry.Provider {
+		if got, ok := keyedProviderForPathPrefix(entry.PathPrefix); entry.API == googleNativeAPI {
+			if ok {
+				t.Fatalf("dedicated adapter prefix %q must not route generically to %s", entry.PathPrefix, got.Provider)
+			}
+		} else if !ok || got.Provider != entry.Provider {
 			t.Fatalf("keyedProviderForPathPrefix(%q) did not resolve to %s", entry.PathPrefix, name)
 		}
 		for _, candidate := range append([]string{name}, entry.Aliases...) {
@@ -68,7 +72,7 @@ func TestKeyedProviderLookupsRoundTrip(t *testing.T) {
 	if _, ok := keyedProviderForPathPrefix("v1"); ok {
 		t.Fatal("a bare API path must not resolve to a provider")
 	}
-	if _, ok := keyedProviderForName("gemini"); ok {
+	if _, ok := keyedProviderForName("unregistered"); ok {
 		t.Fatal("an unregistered provider name must not resolve")
 	}
 }
@@ -149,14 +153,27 @@ func TestProviderHealthURLRequiresTheConfiguredUpstream(t *testing.T) {
 	}
 }
 
+func TestGeminiAPIKeyRegistrationDoesNotPublishGenericRoutes(t *testing.T) {
+	if got := ProviderDefaultUpstream(accounts.ProviderGemini); got != "https://generativelanguage.googleapis.com" {
+		t.Fatalf("Gemini default upstream = %q", got)
+	}
+	if got := ProviderHealthURL(accounts.ProviderGemini, "https://generativelanguage.googleapis.com"); got != "" {
+		t.Fatalf("Gemini health URL = %q, want no generic probe", got)
+	}
+	if got := ProviderEndpoints(accounts.ProviderGemini); len(got) != 0 {
+		t.Fatalf("Gemini generic provider endpoints = %v, want none", got)
+	}
+}
+
 func TestApplyKeyedProviderAuthPresentsTheKeyPerStyle(t *testing.T) {
 	account := accounts.Account{Provider: accounts.ProviderZAI, AuthMode: accounts.AuthModeAPIKey, Token: "key"}
 
 	bearer := http.Header{}
 	bearer.Set("X-Api-Key", "client-supplied")
+	bearer.Set("X-Goog-Api-Key", "client-supplied")
 	applyKeyedProviderAuth(bearer, account, keyedProvider{Auth: authBearer}, "")
-	if bearer.Get("X-Api-Key") != "" {
-		t.Fatal("a bearer provider must not forward a client X-Api-Key")
+	if bearer.Get("X-Api-Key") != "" || bearer.Get("X-Goog-Api-Key") != "" {
+		t.Fatal("a bearer provider must not forward client API-key headers")
 	}
 
 	anthropic := http.Header{}
@@ -176,6 +193,14 @@ func TestApplyKeyedProviderAuthPresentsTheKeyPerStyle(t *testing.T) {
 	applyKeyedProviderAuth(explicit, account, keyedProvider{Auth: authBearerAndAnthropicKey}, "")
 	if explicit.Get("Anthropic-Version") != "2024-01-01" {
 		t.Fatal("a client's Anthropic-Version must not be overwritten")
+	}
+
+	google := http.Header{}
+	google.Set("X-Goog-Api-Key", "client-supplied")
+	google.Set("Authorization", "Bearer client-supplied")
+	applyKeyedProviderAuth(google, accounts.Account{Token: "google-key"}, keyedProvider{Auth: authGoogleAPIKey}, "")
+	if google.Get("X-Goog-Api-Key") != "google-key" || google.Get("Authorization") != "" {
+		t.Fatal("Google auth should only set the selected API key")
 	}
 }
 

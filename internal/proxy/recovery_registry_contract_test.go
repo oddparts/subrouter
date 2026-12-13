@@ -36,6 +36,7 @@ func TestRegisteredProviderRecoveryThroughHandler(t *testing.T) {
 	api := []accounts.AuthMode{accounts.AuthModeAPIKey}
 	both := []accounts.AuthMode{accounts.AuthModeAPIKey, accounts.AuthModeOAuth}
 	fixtures := map[accounts.Provider]registryRecoveryFixture{
+		accounts.ProviderGemini:                {family: "gemini", path: "/api/v2/c/google/v1beta/models/gemini-test:generateContent", upstreamPath: "/v1beta/models/gemini-test:generateContent", owner: accounts.ProviderGemini, modes: api},
 		accounts.ProviderQwenOAuth:             {family: "chat-quota", path: "/qwen-oauth/chat/completions", upstreamPath: "/compatible-mode/v1/chat/completions", owner: accounts.ProviderQwenOAuth, modes: []accounts.AuthMode{accounts.AuthModeOAuth}},
 		accounts.ProviderKimi:                  {family: "messages-quota", path: "/kimi/v1/messages", upstreamPath: "/coding/v1/messages", owner: accounts.ProviderKimi, modes: both, bothAuth: true, anthropicVersion: true},
 		accounts.ProviderZAI:                   {family: "chat-credit", path: "/zai/chat/completions", upstreamPath: "/api/coding/paas/v4/chat/completions", owner: accounts.ProviderZAI, modes: api},
@@ -55,6 +56,7 @@ func TestRegisteredProviderRecoveryThroughHandler(t *testing.T) {
 	messagesRequest := `{"model":"fixture-model","max_tokens":8,"messages":[{"role":"user","content":"Reply OK."}]}`
 	messagesSuccess := `{"id":"msg_ok","type":"message","role":"assistant","content":[{"type":"text","text":"OK"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`
 	families := map[string]registryWireFixture{
+		"gemini":              {`{"contents":[{"role":"user","parts":[{"text":"Reply OK."}]}]}`, `{"candidates":[{"content":{"parts":[{"text":"OK"}]},"finishReason":"STOP"}]}`, 429, `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}`},
 		"chat-credit":         {chatRequest, chatSuccess, 429, `{"error":{"type":"insufficient_quota","code":"credit_balance_exhausted"}}`},
 		"chat-payment":        {chatRequest, chatSuccess, 402, `{"error":{"message":"Insufficient balance."}}`},
 		"chat-quota":          {chatRequest, chatSuccess, 402, `{"error":{"code":"insufficient_quota"}}`},
@@ -63,6 +65,7 @@ func TestRegisteredProviderRecoveryThroughHandler(t *testing.T) {
 		"messages-plan-quota": {messagesRequest, messagesSuccess, 429, `{"type":"error","error":{"type":"rate_limit_error","message":"month allocated quota exceeded"}}`},
 	}
 	upstreamFields := map[accounts.Provider]string{
+		accounts.ProviderGemini:    "GeminiUpstream",
 		accounts.ProviderQwenOAuth: "QwenOAuthUpstream", accounts.ProviderKimi: "KimiUpstream", accounts.ProviderZAI: "ZAIUpstream", accounts.ProviderOpenRouter: "OpenRouterUpstream", accounts.ProviderDeepSeek: "DeepSeekUpstream", accounts.ProviderTogether: "TogetherUpstream", accounts.ProviderFireworks: "FireworksUpstream", accounts.ProviderOpenCodeZen: "OpenCodeZenUpstream", accounts.ProviderGrok: "GrokUpstream", accounts.ProviderQwen: "QwenUpstream", accounts.ProviderQwenToken: "QwenTokenUpstream", accounts.ProviderQwenAnthropic: "QwenAnthropicUpstream",
 	}
 	for _, entry := range keyedProviders() {
@@ -88,6 +91,15 @@ func TestRegisteredProviderRecoveryThroughHandler(t *testing.T) {
 				var attempts []string
 				transport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
 					key := strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer ")
+					if entry.Provider == accounts.ProviderGemini {
+						if key != "" || req.Header.Get("X-Goog-Api-Key") == "" {
+							t.Error("expected only a Google key")
+						}
+						key = req.Header.Get("X-Goog-Api-Key")
+						if req.Method == http.MethodGet && req.URL.Path == "/v1beta/models" {
+							return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"models":[{"name":"models/gemini-test","supportedGenerationMethods":["generateContent"]}]}`)), Request: req}, nil
+						}
+					}
 					attempts = append(attempts, key)
 					if req.URL.Path != fixture.upstreamPath {
 						t.Errorf("upstream path=%s want%s", req.URL.Path, fixture.upstreamPath)

@@ -414,6 +414,8 @@ func (m *MultiTenant) newTenantServer(ctx context.Context, t tenant.Tenant) (*Se
 		QwenUpstream:             m.Base.QwenUpstream, QwenOAuthUpstream: m.Base.QwenOAuthUpstream,
 		QwenTokenUpstream: m.Base.QwenTokenUpstream, QwenAnthropicUpstream: m.Base.QwenAnthropicUpstream,
 		AntigravityUpstream: m.Base.AntigravityUpstream,
+		GeminiUpstream:      m.Base.GeminiUpstream,
+		GeminiPaidFallback:  m.Base.GeminiPaidFallback,
 		Transport:           m.Base.Transport, Logger: m.Base.Logger,
 		MaxBodyBytes: m.Base.MaxBodyBytes, UsageScoreTTL: m.Base.UsageScoreTTL,
 		AdmissionLimits: append([]AdmissionLimit(nil), m.Base.AdmissionLimits...),

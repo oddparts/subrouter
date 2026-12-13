@@ -421,6 +421,9 @@ func (s Server) claudeCodeForward(r *http.Request, req ccRequest, route claudeCo
 	body, _ := json.Marshal(payload)
 	header.Set("Content-Type", "application/json")
 	clearRecoveryOutcome(r.Context())
+	if route.Name == googleRouteName {
+		return s.googleForward(r, id, route.API, body, header)
+	}
 	return s.claudeCodeInner(claudeCodeBackendRequest(r, route), http.MethodPost, route.MessagesPath, header, body)
 }
 

@@ -101,6 +101,8 @@ type Server struct {
 	// AntigravityUpstream fronts Google's cloudcode-pa endpoint, which the
 	// Antigravity CLI reaches when CLOUD_CODE_URL points at this proxy.
 	AntigravityUpstream *url.URL
+	GeminiUpstream      *url.URL
+	GeminiPaidFallback  bool
 	// LegacyStoreAttestation keeps v1/direct loopback clients compatible. A
 	// supervisor with a private v2 data socket disables this public proof path.
 	LegacyStoreAttestation bool
@@ -10927,6 +10929,9 @@ func retryableResponsesPostRequest(r *http.Request) bool {
 }
 
 func retryableUpstreamPostRequest(provider accounts.Provider, r *http.Request) bool {
+	if provider == accounts.ProviderGemini {
+		return r != nil && r.Method == http.MethodPost && r.Context().Value(geminiAPIRequest{}) != nil
+	}
 	if provider == accounts.ProviderAntigravity {
 		// Cloud Code exposes all AGY operations as POSTs under v1internal. The
 		// request body is replayable and account-specific quota/auth failures can

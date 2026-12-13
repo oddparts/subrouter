@@ -334,6 +334,9 @@ func (s Server) claudeCodeRoutes(ctx context.Context) []claudeCodeRoute {
 			break
 		}
 	}
+	if enrolled[accounts.ProviderAntigravity] || enrolled[accounts.ProviderGemini] {
+		routes = append(routes, googleRoute(accounts.ProviderAntigravity))
+	}
 	type group struct {
 		name, api, path string
 		lists           []string
@@ -341,6 +344,9 @@ func (s Server) claudeCodeRoutes(ctx context.Context) []claudeCodeRoute {
 	groups := map[accounts.Provider]*group{}
 	var order []accounts.Provider
 	for _, entry := range keyedProviders() {
+		if entry.API == googleNativeAPI {
+			continue
+		}
 		owner := entry.AccountProvider
 		if owner == "" {
 			owner = entry.Provider
@@ -649,6 +655,9 @@ func (s Server) claudeCodeRouteCatalog(r *http.Request, route claudeCodeRoute) (
 	ctx, cancel := context.WithTimeout(r.Context(), claudeCodeFetchDeadline)
 	defer cancel()
 	r = claudeCodeBackendRequest(r.Clone(ctx), route)
+	if route.Name == googleRouteName {
+		return s.googleClaudeModels(r)
+	}
 	bodies := make([][]byte, len(route.ListPaths))
 	statuses := make([]int, len(route.ListPaths))
 	var wg sync.WaitGroup

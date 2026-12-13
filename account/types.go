@@ -11,6 +11,7 @@ type Provider string
 const (
 	ProviderCodex  Provider = "codex"
 	ProviderClaude Provider = "claude"
+	ProviderGemini Provider = "gemini"
 	ProviderKimi   Provider = "kimi"
 	ProviderZAI    Provider = "zai"
 

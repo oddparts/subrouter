@@ -68,6 +68,8 @@ const (
 	// authBearerAndAnthropicKey sends both Authorization and X-Api-Key, and
 	// defaults Anthropic-Version, for providers exposing an Anthropic-shaped API.
 	authBearerAndAnthropicKey
+	// authGoogleAPIKey sends Google's key header instead of bearer auth.
+	authGoogleAPIKey
 )
 
 // keyedProvider describes an API-key provider that the proxy routes by path
@@ -127,6 +129,15 @@ type keyedProvider struct {
 // declare further OpenAI-compatible providers at startup — see
 // ConfigureOpenAICompatibleProviders.
 var builtinKeyedProviders = []keyedProvider{
+	{
+		Provider:        accounts.ProviderGemini,
+		API:             googleNativeAPI,
+		PathPrefix:      "gemini",
+		DefaultUpstream: "https://generativelanguage.googleapis.com",
+		PlanLabel:       "Gemini Developer API key",
+		Auth:            authGoogleAPIKey,
+		Upstream:        func(s Server, _ accounts.AuthMode) *url.URL { return s.GeminiUpstream },
+	},
 	{
 		Provider:               accounts.ProviderQwenOAuth,
 		OAuthOnly:              true,
@@ -330,7 +341,7 @@ func keyedProviderFor(provider accounts.Provider) (keyedProvider, bool) {
 // keyedProviderForPathPrefix resolves the first path segment to a provider.
 func keyedProviderForPathPrefix(segment string) (keyedProvider, bool) {
 	for _, entry := range keyedProviders() {
-		if entry.PathPrefix == segment {
+		if entry.API != googleNativeAPI && entry.PathPrefix == segment {
 			return entry, true
 		}
 	}
@@ -381,6 +392,7 @@ func keyedProviderNames() []string {
 // applyKeyedProviderAuth presents the account's API key the way this provider
 // expects it. Authorization is already set to the bearer form by the caller.
 func applyKeyedProviderAuth(headers http.Header, account accounts.Account, entry keyedProvider, model string) {
+	headers.Del("X-Goog-Api-Key")
 	if entry.Provider == accounts.ProviderQwenOAuth {
 		headers.Set("User-Agent", "subrouter")
 	}
@@ -410,6 +422,10 @@ func applyKeyedProviderAuth(headers http.Header, account accounts.Account, entry
 		if headers.Get("Anthropic-Version") == "" {
 			headers.Set("Anthropic-Version", "2023-06-01")
 		}
+	case authGoogleAPIKey:
+		headers.Del("Authorization")
+		headers.Del("X-Api-Key")
+		headers.Set("X-Goog-Api-Key", account.Token)
 	default:
 		headers.Del("X-Api-Key")
 	}
@@ -609,7 +625,7 @@ func ProviderEndpoints(provider accounts.Provider) []string {
 	owner := accountProviderFor(provider)
 	paths := make([]string, 0, 2)
 	for _, entry := range keyedProviders() {
-		if accountProviderFor(entry.Provider) == owner {
+		if entry.API != googleNativeAPI && accountProviderFor(entry.Provider) == owner {
 			paths = append(paths, "/"+entry.PathPrefix)
 		}
 	}

@@ -58,6 +58,8 @@ func newV2ModelNames(dir string) *v2ModelNames {
 func piModelPublisher(route claudeCodeRoute) string {
 	provider := accountProviderFor(accountProviderOrCodex(accounts.Account{Provider: route.AccountProvider}))
 	switch provider.Family() {
+	case accounts.ProviderAntigravity, accounts.ProviderGemini:
+		return googleRouteName
 	case accounts.ProviderQwen:
 		return "qwen"
 	case accounts.ProviderCodex:

@@ -299,6 +299,8 @@ func serve(args []string) error {
 	qwenTokenUpstreamRaw := flags.String("qwen-token-upstream", proxy.ProviderDefaultUpstream(accounts.ProviderQwenToken), "Alibaba Model Studio Token Plan upstream base URL (Beijing: https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1)")
 	qwenOAuthUpstreamRaw := flags.String("qwen-oauth-upstream", qwensubscription.DefaultUpstream, "Qwen.ai Plus/Pro upstream base URL")
 	qwenUpstreamRaw := flags.String("qwen-upstream", proxy.ProviderDefaultUpstream(accounts.ProviderQwen), "Alibaba Model Studio Coding Plan upstream base URL (Beijing: https://coding.dashscope.aliyuncs.com/v1)")
+	geminiUpstreamRaw := flags.String("gemini-upstream", proxy.ProviderDefaultUpstream(accounts.ProviderGemini), "Gemini Developer API base URL")
+	geminiPaidFallback := flags.Bool("gemini-paid-fallback", false, "allow Gemini subscription quota refusals to use a metered key for the same model")
 	antigravityUpstreamRaw := flags.String("antigravity-upstream", "https://daily-cloudcode-pa.googleapis.com", "Antigravity subscription upstream base URL")
 	sessionPath := flags.String("sessions", session.DefaultStorePath(), "session assignment store")
 	releaseStatePath := flags.String("release-state", os.Getenv("SUBROUTER_RELEASE_STATE"), "release state JSON file; when set, /_subrouter/health reports it as \"release\" (env SUBROUTER_RELEASE_STATE)")
@@ -456,6 +458,10 @@ func serve(args []string) error {
 		declaredProviders = append(declaredProviders, declared)
 	}
 	if err := proxy.ConfigureOpenAICompatibleProviders(declaredProviders); err != nil {
+		return err
+	}
+	geminiUpstream, err := url.Parse(*geminiUpstreamRaw)
+	if err != nil {
 		return err
 	}
 	antigravityUpstream, err := url.Parse(*antigravityUpstreamRaw)
@@ -627,6 +633,8 @@ func serve(args []string) error {
 		QwenTokenUpstream:        qwenTokenUpstream,
 		QwenAnthropicUpstream:    qwenAnthropicUpstream,
 		AntigravityUpstream:      antigravityUpstream,
+		GeminiUpstream:           geminiUpstream,
+		GeminiPaidFallback:       *geminiPaidFallback,
 		LegacyStoreAttestation:   strings.TrimSpace(*localDataSocket) == "" && !envTrue("SUBROUTER_PRIVATE_DATA_ROUTER"),
 		Accounts:                 nil,
 		AccountRef:               accountRef,

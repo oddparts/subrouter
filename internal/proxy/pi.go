@@ -12,6 +12,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gorilla/websocket"
+
 	"oddparts.dev/subrouter/internal/accounts"
 	"oddparts.dev/subrouter/session"
 )
@@ -57,6 +59,33 @@ func (s Server) v2Native(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer finish()
+	switch path {
+	case googleModelsPath, "/c/openai/models":
+		s.googleModels(w, r, path == "/c/openai/models")
+		return
+	case googleModelsPath + "/{operation}":
+		id, op, valid := googleOperation(strings.TrimPrefix(r.URL.Path, v2Base))
+		if !valid {
+			v2Unknown(w, r)
+			return
+		}
+		raw, err := io.ReadAll(io.LimitReader(r.Body, claudeCodeMaxBody+1))
+		if err != nil || len(raw) > claudeCodeMaxBody {
+			piError(w, "", 413, "request_too_large", "Invalid request size")
+			return
+		}
+		s.googleGenerate(w, r, id, op, raw)
+		return
+	case "/c/openai/responses":
+		if r.Method == http.MethodGet {
+			if !websocket.IsWebSocketUpgrade(r) {
+				piError(w, api, 400, "invalid_request_error", "Expected WebSocket upgrade")
+				return
+			}
+			s.googleWebSocket(w, r)
+			return
+		}
+	}
 	if r.Method == "GET" {
 		s.v2Discovery(w, r, path == "/usage")
 		return
@@ -85,6 +114,10 @@ func (s Server) v2Inference(w http.ResponseWriter, r *http.Request, api string) 
 	for _, m := range models {
 		if m.ID != id {
 			continue
+		}
+		if m.route.Name == googleRouteName && (api == claudeCodeAPIMessages || api == claudeCodeAPIResponses) && !strings.HasSuffix(r.URL.Path, "/count_tokens") && !strings.HasSuffix(r.URL.Path, "/compact") {
+			s.googleGenerate(w, r, id, api, raw)
+			return
 		}
 		if m.API != api {
 			piError(w, api, 400, "unsupported_protocol", "Use "+m.API+" for this model")

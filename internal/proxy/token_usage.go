@@ -86,6 +86,10 @@ type tokenUsage struct {
 // tokenUsageWire accepts the three usage shapes the proxy sees: OpenAI
 // Responses, OpenAI chat completions, and Anthropic messages.
 type tokenUsageWire struct {
+	PromptTokenCount         *int64                  `json:"promptTokenCount"`
+	CandidatesTokenCount     *int64                  `json:"candidatesTokenCount"`
+	ThoughtsTokenCount       *int64                  `json:"thoughtsTokenCount"`
+	CachedContentTokenCount  *int64                  `json:"cachedContentTokenCount"`
 	InputTokens              *int64                  `json:"input_tokens"`
 	OutputTokens             *int64                  `json:"output_tokens"`
 	CacheReadInputTokens     *int64                  `json:"cache_read_input_tokens"`
@@ -133,7 +137,8 @@ func (w *tokenUsageWire) anthropic() bool {
 
 func (w *tokenUsageWire) any() bool {
 	return w != nil && (w.InputTokens != nil || w.OutputTokens != nil || w.PromptTokens != nil ||
-		w.CompletionTokens != nil || w.anthropic())
+		w.CompletionTokens != nil || w.PromptTokenCount != nil || w.CandidatesTokenCount != nil ||
+		w.ThoughtsTokenCount != nil || w.CachedContentTokenCount != nil || w.anthropic())
 }
 
 func int64Value(value *int64) int64 {
@@ -147,6 +152,15 @@ func int64Value(value *int64) int64 {
 // without cache reads and writes, so they are added back to make the input
 // total comparable with OpenAI's.
 func (w *tokenUsageWire) normalize() tokenUsage {
+	if w.PromptTokenCount != nil || w.CandidatesTokenCount != nil || w.ThoughtsTokenCount != nil || w.CachedContentTokenCount != nil {
+		thoughts := int64Value(w.ThoughtsTokenCount)
+		return tokenUsage{
+			InputTokens:           int64Value(w.PromptTokenCount),
+			CachedInputTokens:     int64Value(w.CachedContentTokenCount),
+			OutputTokens:          int64Value(w.CandidatesTokenCount) + thoughts,
+			ReasoningOutputTokens: thoughts,
+		}
+	}
 	if w.PromptTokens != nil || w.CompletionTokens != nil {
 		usage := tokenUsage{InputTokens: int64Value(w.PromptTokens), OutputTokens: int64Value(w.CompletionTokens)}
 		if w.PromptTokensDetails != nil {
@@ -182,9 +196,10 @@ func (w *tokenUsageWire) normalize() tokenUsage {
 // tokenUsageEvent is the subset of an SSE event, WebSocket message, or JSON
 // body that carries usage. Everything else in the payload is ignored.
 type tokenUsageEvent struct {
-	Type  string          `json:"type"`
-	Model string          `json:"model"`
-	Usage *tokenUsageWire `json:"usage"`
+	Type          string          `json:"type"`
+	Model         string          `json:"model"`
+	Usage         *tokenUsageWire `json:"usage"`
+	UsageMetadata *tokenUsageWire `json:"usageMetadata"`
 	// Object, Status and IncompleteDetails describe a non-streamed Responses
 	// body; StopReason a non-streamed Anthropic one.
 	Object            string                     `json:"object"`
@@ -198,6 +213,7 @@ type tokenUsageEvent struct {
 		Status            string                `json:"status"`
 		IncompleteDetails *tokenUsageIncomplete `json:"incomplete_details"`
 		Usage             *tokenUsageWire       `json:"usage"`
+		UsageMetadata     *tokenUsageWire       `json:"usageMetadata"`
 	} `json:"response"`
 	Message *struct {
 		Model      string          `json:"model"`
@@ -275,12 +291,16 @@ func tokenUsageMayCarryStop(payload []byte) bool {
 
 func (e tokenUsageEvent) usageAndModel() (*tokenUsageWire, string) {
 	switch {
+	case e.Response != nil && e.Response.UsageMetadata.any():
+		return e.Response.UsageMetadata, e.Response.Model
 	case e.Response != nil && e.Response.Usage.any():
 		return e.Response.Usage, e.Response.Model
 	case e.Message != nil && e.Message.Usage.any():
 		return e.Message.Usage, e.Message.Model
 	case e.Usage.any():
 		return e.Usage, e.Model
+	case e.UsageMetadata.any():
+		return e.UsageMetadata, e.Model
 	}
 	model := e.Model
 	if e.Response != nil && e.Response.Model != "" {
@@ -354,7 +374,7 @@ func (a *tokenUsageAccumulator) calibrationComplete() bool {
 // usage is skipped without decoding: most SSE events are deltas, and the
 // events that echo the request (instructions, tools) are the largest.
 func (a *tokenUsageAccumulator) observeJSON(payload []byte) {
-	if !bytes.Contains(payload, []byte(`"usage"`)) && !tokenUsageMayCarryStop(payload) {
+	if !bytes.Contains(payload, []byte(`"usage"`)) && !bytes.Contains(payload, []byte(`"usageMetadata"`)) && !tokenUsageMayCarryStop(payload) {
 		if a.modelHint == "" {
 			a.modelHint = firstJSONStringField(payload, "model")
 		}

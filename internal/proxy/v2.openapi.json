@@ -372,6 +372,20 @@
             "$ref": "#/components/responses/NativeError"
           }
         }
+      },
+      "get": {
+        "summary": "Upgrade to the OpenAI Responses WebSocket for Codex clients",
+        "description": "WebSocket transport. Google models are available through this interface; messages use the OpenAI Responses protocol.",
+        "x-permission": "pool",
+        "x-websocket-upgrade": true,
+        "responses": {
+          "101": {
+            "description": "WebSocket protocol upgrade"
+          },
+          "default": {
+            "$ref": "#/components/responses/NativeError"
+          }
+        }
       }
     },
     "/c/openai/responses/compact": {
@@ -1733,6 +1747,117 @@
                       "$ref": "#/components/schemas/Count"
                     }
                   }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/NativeError"
+          }
+        }
+      }
+    },
+    "/c/openai/models": {
+      "get": {
+        "summary": "OpenAI-compatible model list for the Google Codex picker",
+        "description": "Lists Google models available to this caller in the OpenAI model-list shape.",
+        "x-permission": "pool",
+        "responses": {
+          "200": {
+            "description": "Google models in OpenAI model-list format",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/NativeError"
+          }
+        }
+      }
+    },
+    "/c/google/v1beta/models": {
+      "get": {
+        "summary": "List available Google Gemini models",
+        "description": "Native Google Gemini model discovery for the direct gateway. The primary v2 discovery endpoint remains GET /models.",
+        "x-permission": "pool",
+        "responses": {
+          "200": {
+            "description": "Gemini model list",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/NativeError"
+          }
+        }
+      }
+    },
+    "/c/google/v1beta/models/{operation}": {
+      "post": {
+        "summary": "Generate content or stream a Gemini response",
+        "description": "Use the model ID followed by :generateContent for JSON or :streamGenerateContent for server-sent events.",
+        "x-permission": "pool",
+        "parameters": [
+          {
+            "name": "operation",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/Session"
+          },
+          {
+            "name": "alt",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "sse"
+              ],
+              "default": "sse"
+            },
+            "description": "Gemini SSE response format"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Gemini model response",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
                 }
               }
             }

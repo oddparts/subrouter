@@ -796,6 +796,10 @@ func TestAddProviderAPIKeyScopesTheAccountToItsProvider(t *testing.T) {
 	if account.Email != "qwen-token:tokenplan" {
 		t.Fatalf("Email = %q, want the provider-prefixed identifier", account.Email)
 	}
+	gemini, _, err := store.AddProviderAPIKey(ProviderGemini, "personal", "google-api-key")
+	if err != nil || gemini.Provider != ProviderGemini || gemini.Email != "gemini:personal" {
+		t.Fatal("Gemini API key account was not stored under its provider")
+	}
 
 	// Codex keeps the historical apikey: prefix so existing accounts still
 	// resolve.
@@ -828,8 +832,8 @@ func TestAddProviderAPIKeyScopesTheAccountToItsProvider(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(stored) != 4 {
-		t.Fatalf("stored %d accounts, want 4: %+v", len(stored), stored)
+	if len(stored) != 5 {
+		t.Fatalf("stored %d accounts, want 5", len(stored))
 	}
 }
 

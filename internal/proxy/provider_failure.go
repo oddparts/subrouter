@@ -51,6 +51,13 @@ func classifyProviderFailure(provider accounts.Provider, mode accounts.AuthMode,
 		}
 		return decision
 	}
+	if provider == accounts.ProviderAntigravity && status == http.StatusTooManyRequests {
+		// RESOURCE_EXHAUSTED can also mean a temporary capacity throttle.
+		detail, _ := event["error"].(map[string]any)
+		if stringField(detail, "status") == "RESOURCE_EXHAUSTED" && strings.Contains(strings.ToLower(stringField(detail, "message")), "quota exhausted") {
+			return observed(recoveryQuota, recoveryModelScope, recoveryAlternate, "gemini_quota")
+		}
+	}
 	if provider == accounts.ProviderKimi && status == http.StatusUnauthorized && kimiModelCapabilityErrorJSON(body) {
 		return observed(recoveryModel, recoveryModelScope, recoveryAlternate, "model_capability")
 	}

@@ -87,8 +87,8 @@ func v2ProviderAPIs(provider accounts.Provider) []string {
 		return []string{claudeCodeAPIResponses}
 	case accounts.ProviderClaude:
 		return []string{claudeCodeAPIMessages}
-	case accounts.ProviderAntigravity:
-		return []string{}
+	case accounts.ProviderAntigravity, accounts.ProviderGemini:
+		return []string{claudeCodeAPIMessages, claudeCodeAPIResponses}
 	case accounts.ProviderKimi:
 		return []string{claudeCodeAPIChat, claudeCodeAPIMessages}
 	case accounts.ProviderQwen:
@@ -204,6 +204,9 @@ func v2ProviderRoute(scope v2ProviderScope, route claudeCodeRoute, api string) (
 	}
 	selected := route
 	selected.API = api
+	if route.Name == googleRouteName {
+		return selected, true
+	}
 	switch api {
 	case claudeCodeAPIChat:
 		if route.API != api || route.MessagesPath == "" {

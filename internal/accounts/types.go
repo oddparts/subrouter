@@ -21,6 +21,7 @@ type (
 const (
 	ProviderCodex       = account.ProviderCodex
 	ProviderClaude      = account.ProviderClaude
+	ProviderGemini      = account.ProviderGemini
 	ProviderKimi        = account.ProviderKimi
 	ProviderZAI         = account.ProviderZAI
 	ProviderAntigravity = account.ProviderAntigravity

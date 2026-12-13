@@ -41,6 +41,7 @@ type piEligibilityKey struct{}
 type piEligibility map[string]piBinding
 
 type piBinding struct {
+	provider   accounts.Provider
 	owner      *AccountRef
 	generation uint64
 	credential string
@@ -249,6 +250,9 @@ func piMinKnown(a, b int) int {
 }
 
 func piCanShareEligibility(first, next claudeCodeRoute) bool {
+	if first.Name == googleRouteName && next.Name == googleRouteName {
+		return true
+	}
 	if first.AccountProvider.Family() != next.AccountProvider.Family() || first.API != next.API {
 		return false
 	}
@@ -409,6 +413,7 @@ func (s Server) piCatalogRequest(r *http.Request, requestedID string) ([]piModel
 	ctx, cancel := context.WithTimeout(r.Context(), claudeCodeFetchDeadline)
 	defer cancel()
 	routes := s.claudeCodeRoutes(ctx)
+	routes = append(routes, googleRoute(accounts.ProviderGemini))
 	routes = append(routes, claudeCodeRoute{Name: "claude", API: claudeCodeAPIMessages, MessagesPath: "/v1/messages", ListPaths: []string{"/v1/models"}, AccountProvider: accounts.ProviderClaude})
 	if scoped && providerScope.ID == "qwen" && requestedAPI == claudeCodeAPIChat {
 		routes = []claudeCodeRoute{{Name: "qwen", API: claudeCodeAPIChat, MessagesPath: "/qwen/v1/chat/completions", ListPaths: []string{"/qwen/v1/models"}, AccountProvider: accounts.ProviderQwen}}
@@ -444,7 +449,7 @@ func (s Server) piCatalogRequest(r *http.Request, requestedID string) ([]piModel
 			route.MessagesPath = messagePath
 			route.ListPaths = []string{listPath}
 		}
-		if _, _, ok := piOperationPaths(route.API); !ok || len(route.ListPaths) == 0 {
+		if _, _, ok := piOperationPaths(route.API); !ok || len(route.ListPaths) == 0 && route.Name != googleRouteName {
 			continue
 		}
 		for index, entry := range snapshot {
@@ -462,7 +467,7 @@ func (s Server) piCatalogRequest(r *http.Request, requestedID string) ([]piModel
 			if scoped && !providerScope.allows(a) {
 				continue
 			}
-			src := &source{route: route, account: a, binding: piBinding{credential: usageStatusCredentialKey(a)}}
+			src := &source{route: route, account: a, binding: piBinding{provider: a.Provider, credential: usageStatusCredentialKey(a)}}
 			if index >= len(s.Accounts) {
 				src.binding.owner = s.AccountRef
 				src.binding.generation = generation
@@ -473,6 +478,10 @@ func (s Server) piCatalogRequest(r *http.Request, requestedID string) ([]piModel
 				src.launched = true
 				wg.Go(func() {
 					defer func() { <-scope.catalogSlots }()
+					if src.route.Name == googleRouteName {
+						src.rows, src.ok = s.googleAccountCatalog(ctx, src.account)
+						return
+					}
 					allowed := piEligibility{piAccountIdentity(src.account): src.binding}
 					probe := r.WithContext(context.WithValue(ctx, piEligibilityKey{}, allowed))
 					src.rows, src.ok = s.piAccountCatalog(probe, src.route, src.account.ID)
@@ -573,6 +582,9 @@ func (s Server) piCatalogRequest(r *http.Request, requestedID string) ([]piModel
 		}
 		candidate.binding.model = candidate.wireID
 		m.allowed[piAccountIdentity(src.account)] = candidate.binding
+	}
+	if !scoped {
+		models = googleSourceModels(models, snapshot, s.GeminiPaidFallback)
 	}
 	slices.SortFunc(models, func(a, b piModel) int { return strings.Compare(a.ID, b.ID) })
 	observedAt := time.Now()

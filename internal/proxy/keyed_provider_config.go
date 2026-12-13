@@ -42,7 +42,7 @@ var reservedProviderNames = map[string]bool{
 	"apikey": true,
 	"codex":  true, "openai": true, "openai-codex": true,
 	"claude": true, "anthropic": true,
-	"gemini": true, "bedrock": true,
+	"gemini": true, "google": true, "bedrock": true,
 	"antigravity": true,
 	"internal":    true, "_subrouter": true, "t": true,
 	"v1": true, "backend-api": true, "messages": true, "responses": true,

@@ -22,11 +22,13 @@ func (s Server) v2Index(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"ready": ready && !s.Lifecycle.Draining(), "version": buildversion.Version()})
 		return
 	}
-	hasAGY := false
+	hasAGY, hasGoogle := false, false
 	for _, a := range s.accountListContext(r.Context()) {
 		if a.Provider == accounts.ProviderAntigravity {
 			hasAGY = true
-			break
+		}
+		if a.Provider == accounts.ProviderGemini || a.Provider == accounts.ProviderAntigravity {
+			hasGoogle = true
 		}
 	}
 	ops := []string{}
@@ -34,6 +36,9 @@ func (s Server) v2Index(w http.ResponseWriter, r *http.Request) {
 	links := map[string]string{"capabilities": "capabilities", "openapi": "openapi.json"}
 	for _, op := range v2Routes {
 		if strings.HasPrefix(op.path, "/p/antigravity/") && !hasAGY {
+			continue
+		}
+		if !hasGoogle && (strings.HasPrefix(op.path, "/c/google/") || op.method == "GET" && strings.HasPrefix(op.path, "/c/openai/")) {
 			continue
 		}
 		if !s.v2Allowed(r, op) {
@@ -64,12 +69,17 @@ func (s Server) v2Index(w http.ResponseWriter, r *http.Request) {
 	interfaces := []any{}
 	if slices.Contains(permissions, "pool") {
 		interfaces = []any{
-			map[string]any{"base_path": "/c/openai", "protocols": []string{claudeCodeAPIChat, claudeCodeAPIResponses}, "translates": false},
-			map[string]any{"base_path": "/c/anthropic", "protocols": []string{claudeCodeAPIMessages}, "translates": false},
+			map[string]any{"base_path": "/c/openai", "protocols": []string{claudeCodeAPIChat, claudeCodeAPIResponses}, "translates": hasGoogle},
+			map[string]any{"base_path": "/c/anthropic", "protocols": []string{claudeCodeAPIMessages}, "translates": hasGoogle},
 			map[string]any{"base_path": "/c/claude-code", "protocols": []string{claudeCodeAPIMessages}, "translates": true},
 		}
 	}
-	caps := map[string]any{"operations": ops, "transports": []string{"http", "sse"}, "interfaces": interfaces, "receipt_proof_header": "X-Subrouter-Receipt-Proof"}
+	transports := []string{"http", "sse"}
+	if hasGoogle && slices.Contains(permissions, "pool") {
+		interfaces = append(interfaces, map[string]any{"base_path": "/c/google", "protocols": []string{googleNativeAPI}, "translates": false})
+		transports = append(transports, "websocket")
+	}
+	caps := map[string]any{"operations": ops, "transports": transports, "interfaces": interfaces, "receipt_proof_header": "X-Subrouter-Receipt-Proof"}
 	if path == "/capabilities" {
 		writeJSON(w, caps)
 		return

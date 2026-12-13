@@ -20,13 +20,18 @@ a request to a management endpoint.
 | `/c/claude-code` | Claude Code compatibility, including translation | `POST /c/claude-code/v1/messages` |
 | `/p/openai` | OpenAI Platform only | `POST /p/openai/responses` |
 | `/p/codex` | Codex subscriptions only | `POST /p/codex/responses` |
+| `/c/google` | Stock AGY gateway | `GET /c/google/v1beta/models` |
+| `/p/antigravity` | Google subscription only | `POST /p/antigravity/v1/messages` |
+| `/p/gemini` | Gemini Developer API keys only | `POST /p/gemini/responses` |
 | `/p/kimi` | Kimi only | `POST /p/kimi/chat/completions` |
 
 `/c` means client interface. Pick the interface the caller speaks and let
 Subrouter choose a provider. Only interfaces explicitly advertised as
 compatibility adapters translate protocols. OpenAI and Anthropic keep their
 native request and event formats. Pi uses the automatic catalog at `/models`.
-Its entries advertise native client interfaces only.
+Google models advertise Messages in the automatic catalog and also accept
+Responses. See [Google routes](pi.md#google-routes) for billing selection,
+the Google-only Codex WebSocket and direct AGY configuration.
 
 `/p` means provider. Pick the provider and append the SDK's usual operation
 directly. Each operation has one wire format for that provider. Both selectors
@@ -331,8 +336,7 @@ the following common object.
   `response.completed`, `response.incomplete` or `response.failed`. A native
   error event also carries the extension. Never append anything after the
   terminal marker. Preserve vendor usage fields. Verify pi can observe the
-  extension before its SDK discards unknown fields. A future WebSocket client
-  must receive the same information inside each turn.
+  extension before its SDK discards unknown fields. The Google Responses WebSocket delivers this information inside each turn.
 - Use `measured` only for an attributable provider debit. Use `estimated` for
   an applicable price schedule or validated calibration. When sources mix,
   mark the result estimated and preserve each debit’s source. Use `unknown` and

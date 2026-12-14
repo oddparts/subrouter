@@ -108,6 +108,14 @@ retries, and quota. Prometheus metrics and OpenTelemetry are ways to carry
 those signals. Monitoring and usage reporting must work with transcript
 recording disabled.
 
+Subrouter must export enough evidence for an independent consumer to
+reconcile reported calls with individual requests, upstream attempts,
+usage and charges. Include stable correlation references and disclose
+missing data. Keep detailed records out of metric labels. The consumer
+joins these records to client telemetry and optional transcripts to
+explain sessions, agents and subagents. See the
+[telemetry contract and build plan](usage-attribution.md).
+
 ## Checks for a removal
 
 Identify the workflow the code supports and exercise the entry point users
@@ -121,7 +129,7 @@ will rely on after the change.
 | Change pool isolation or credentials | Create separate API and subscription pools. Reuse a session identifier in both. Exhaust one pool, then verify that the other stays usable and its accounts are never charged by the exhausted pool. Revoke one of two labeled keys and confirm that the other still works. |
 | Change permissions | Use an inference key to read quota in its own pool and send a request. Exercise account enrollment and administration with their respective credentials and verify that each credential's authority stays scoped. |
 | Change provider usage collection | Verify fresh, stale, and unknown readings. Deny a telemetry grant while inference remains available, then test a confirmed quota refusal for the affected account and model. If enrollment requires a browser, verify that only the explicit client action opens it and that refresh works after the profile is removed. |
-| Change reporting or telemetry | Turn transcript recording off. Verify that a harness can read pool quota, that the operator can attribute usage to the right pool and key, and that a standard collector receives operational metrics. |
+| Change reporting or telemetry | Turn transcript recording off. Verify that a harness can read pool quota, that the operator can attribute usage to the right pool and key, and that a standard collector receives operational metrics. Replay the detailed export into an independent consumer and reconcile counts across retries, duplicate delivery and a restart. |
 
 Use synthetic accounts and mock upstreams for automated regression checks.
 Run `go test ./...` before handing off a code change. Exercise changed release

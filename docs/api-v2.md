@@ -487,6 +487,7 @@ The example below shows one account in `GET /usage`. All values are illustrative
 | GET /accounts/{id} | read | One inventory record |
 | GET /usage | read | All accounts and windows with the most recent hour of readings in one request |
 | GET /accounts/{id}/usage | read | Same account with `from` and `to` for up to 30 days of retained readings |
+| GET /usage/events | operator or scoped exporter | [Replay committed accounting events](usage-attribution.md) for one pool |
 | GET /usage/tokens | operator | Token counts by time, account, model and pool, with missing-usage counts |
 | GET /usage/devices | operator | Device aggregates with opaque device references |
 | GET /sessions | manage | Filterable assignment list, including activity and last use |
@@ -581,7 +582,7 @@ lists. Use opaque IDs even in nested snapshots.
 | /placements | How many requests moved between accounts, and why? |
 | /traffic | How many requests and responses of each status were observed? |
 | /streams | How often did streams terminate early? |
-| /metrics | Prometheus exposition for existing counters with bounded label cardinality |
+| /metrics | Prometheus placement and accounting metrics. A scrape credential sees only bounded accounting series. |
 | /transcript-stats | How many transcript events were dropped? |
 
 Detailed transcripts contain private content. Use the restricted

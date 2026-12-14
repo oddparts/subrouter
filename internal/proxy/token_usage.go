@@ -83,8 +83,7 @@ type tokenUsage struct {
 	ReasoningOutputTokens int64
 }
 
-// tokenUsageWire accepts the three usage shapes the proxy sees: OpenAI
-// Responses, OpenAI chat completions, and Anthropic messages.
+// tokenUsageWire covers OpenAI, Anthropic and Gemini token counts.
 type tokenUsageWire struct {
 	PromptTokenCount         *int64                  `json:"promptTokenCount"`
 	CandidatesTokenCount     *int64                  `json:"candidatesTokenCount"`
@@ -196,10 +195,11 @@ func (w *tokenUsageWire) normalize() tokenUsage {
 // tokenUsageEvent is the subset of an SSE event, WebSocket message, or JSON
 // body that carries usage. Everything else in the payload is ignored.
 type tokenUsageEvent struct {
-	Type          string          `json:"type"`
-	Model         string          `json:"model"`
-	Usage         *tokenUsageWire `json:"usage"`
-	UsageMetadata *tokenUsageWire `json:"usageMetadata"`
+	Type          string                 `json:"type"`
+	Model         string                 `json:"model"`
+	Usage         *tokenUsageWire        `json:"usage"`
+	UsageMetadata *tokenUsageWire        `json:"usageMetadata"`
+	Candidates    []geminiUsageCandidate `json:"candidates"`
 	// Object, Status and IncompleteDetails describe a non-streamed Responses
 	// body; StopReason a non-streamed Anthropic one.
 	Object            string                     `json:"object"`
@@ -209,17 +209,22 @@ type tokenUsageEvent struct {
 	Delta             json.RawMessage            `json:"delta"`
 	Choices           []tokenUsageFinishedChoice `json:"choices"`
 	Response          *struct {
-		Model             string                `json:"model"`
-		Status            string                `json:"status"`
-		IncompleteDetails *tokenUsageIncomplete `json:"incomplete_details"`
-		Usage             *tokenUsageWire       `json:"usage"`
-		UsageMetadata     *tokenUsageWire       `json:"usageMetadata"`
+		Model             string                 `json:"model"`
+		Status            string                 `json:"status"`
+		IncompleteDetails *tokenUsageIncomplete  `json:"incomplete_details"`
+		Usage             *tokenUsageWire        `json:"usage"`
+		UsageMetadata     *tokenUsageWire        `json:"usageMetadata"`
+		Candidates        []geminiUsageCandidate `json:"candidates"`
 	} `json:"response"`
 	Message *struct {
 		Model      string          `json:"model"`
 		StopReason string          `json:"stop_reason"`
 		Usage      *tokenUsageWire `json:"usage"`
 	} `json:"message"`
+}
+
+type geminiUsageCandidate struct {
+	FinishReason string `json:"finishReason"`
 }
 
 type tokenUsageIncomplete struct {
@@ -257,6 +262,13 @@ func (e tokenUsageEvent) stopReason() string {
 		}
 		return ""
 	}
+	candidates := e.Candidates
+	if e.Response != nil && len(e.Response.Candidates) > 0 {
+		candidates = e.Response.Candidates
+	}
+	if len(candidates) > 0 && candidates[0].FinishReason != "" {
+		return candidates[0].FinishReason
+	}
 	if e.StopReason != "" {
 		return e.StopReason
 	}
@@ -282,11 +294,9 @@ func responsesStopReason(status string, details *tokenUsageIncomplete) string {
 	return status
 }
 
-// tokenUsageMayCarryStop is a byte scan for a non-null stop_reason or
-// finish_reason key. A chat completion stream names its finish reason in a
-// chunk that carries no usage.
+// A stream can report its finish reason separately from its token counts.
 func tokenUsageMayCarryStop(payload []byte) bool {
-	return bytes.Contains(payload, []byte(`_reason":"`)) || bytes.Contains(payload, []byte(`_reason": "`))
+	return bytes.Contains(payload, []byte(`"finishReason"`)) || bytes.Contains(payload, []byte(`_reason":"`)) || bytes.Contains(payload, []byte(`_reason": "`))
 }
 
 func (e tokenUsageEvent) usageAndModel() (*tokenUsageWire, string) {
@@ -400,6 +410,11 @@ func (a *tokenUsageAccumulator) observeTruncated(head, tail []byte) {
 	a.noteStop(truncatedStopReason(eventType, head))
 	marker := []byte(`"usage":`)
 	index := bytes.LastIndex(tail, marker)
+	if google := bytes.LastIndex(tail, []byte(`"usageMetadata":`)); google > index {
+		marker = []byte(`"usageMetadata":`)
+		index = google
+		a.noteStop(firstJSONStringField(tail[:index], "finishReason"))
+	}
 	if index < 0 {
 		a.observe(eventType, nil, model)
 		return
@@ -747,6 +762,13 @@ func tokenUsageCountedRequest(method, path string) bool {
 		return false
 	}
 	path = strings.TrimRight(path, "/")
+	if path == "/antigravity/v1internal:generateContent" || path == "/antigravity/v1internal:streamGenerateContent" {
+		return true
+	}
+	if strings.HasPrefix(path, "/v1beta/models/") {
+		_, _, ok := googleOperation("/c/google" + path)
+		return ok
+	}
 	for _, suffix := range []string{"/responses", "/responses/compact", "/messages", "/chat/completions"} {
 		if strings.HasSuffix(path, suffix) {
 			return true

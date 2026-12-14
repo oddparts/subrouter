@@ -159,6 +159,20 @@ func TestTokenUsageScannerParsesProviderShapes(t *testing.T) {
 	}
 }
 
+func TestGoogleTokenUsageLargeStream(t *testing.T) {
+	for _, path := range []string{"/antigravity/v1internal:fetchAvailableModels", "/antigravity/v1internal:retrieveUserQuotaSummary", "/v1beta/models/gemini-test:countTokens", "/v1beta/models/gemini-test:generateContent/other"} {
+		if tokenUsageCountedRequest(http.MethodPost, path) {
+			t.Errorf("non-generation counted: %s", path)
+		}
+	}
+	scanner := newTokenUsageScanner("text/event-stream")
+	scanner.Write([]byte(`data: {"response":{"candidates":[{"content":{"parts":[{"text":"` + strings.Repeat("x", tokenUsageLineKeepBytes+100) + `"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":3}}}` + "\n\n"))
+	usage, _, ok := scanner.Finish()
+	if !ok || usage.InputTokens != 9 || usage.OutputTokens != 3 || scanner.StopReason() != "STOP" {
+		t.Fatal("lost Google usage or stop reason beyond the line head")
+	}
+}
+
 func TestTokenUsageFromWebSocketMessage(t *testing.T) {
 	usage, model, ok, terminal := tokenUsageFromWebSocketMessage([]byte(`{"type":"response.completed","response":{"model":"gpt-5-codex","usage":{"input_tokens":9,"input_tokens_details":{"cached_tokens":2},"output_tokens":4,"output_tokens_details":{"reasoning_tokens":1}}}}`))
 	if !terminal || !ok || model != "gpt-5-codex" || usage != (tokenUsage{InputTokens: 9, CachedInputTokens: 2, OutputTokens: 4, ReasoningOutputTokens: 1}) {

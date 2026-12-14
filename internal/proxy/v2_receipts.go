@@ -137,7 +137,7 @@ type v2ResponseUsage struct {
 }
 
 func (u *v2ResponseUsage) observe(payload []byte, eventType string) {
-	if !bytes.Contains(payload, []byte(`"usage"`)) {
+	if !bytes.Contains(payload, []byte(`"usage"`)) && !bytes.Contains(payload, []byte(`"usageMetadata"`)) {
 		if u.modelHint == "" {
 			u.modelHint = firstJSONStringField(payload, "model")
 		}
@@ -156,9 +156,9 @@ func (u *v2ResponseUsage) observe(payload []byte, eventType string) {
 		if model != "" {
 			u.reportedModel = model
 		}
-		u.input = u.input || wire.InputTokens != nil || wire.PromptTokens != nil
-		u.output = u.output || eventType != "message_start" && (wire.OutputTokens != nil || wire.CompletionTokens != nil)
-		u.cachedInput = u.cachedInput || wire.CacheReadInputTokens != nil ||
+		u.input = u.input || wire.InputTokens != nil || wire.PromptTokens != nil || wire.PromptTokenCount != nil
+		u.output = u.output || eventType != "message_start" && (wire.OutputTokens != nil || wire.CompletionTokens != nil || wire.CandidatesTokenCount != nil || wire.ThoughtsTokenCount != nil)
+		u.cachedInput = u.cachedInput || wire.CachedContentTokenCount != nil || wire.CacheReadInputTokens != nil ||
 			wire.InputTokensDetails != nil && wire.InputTokensDetails.CachedTokens != nil ||
 			wire.PromptTokensDetails != nil && wire.PromptTokensDetails.CachedTokens != nil
 	}

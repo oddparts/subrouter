@@ -91,7 +91,7 @@ func TestResponsesReplyProducesOutputAndUsage(t *testing.T) {
 	if err := json.Unmarshal(rr.Body.Bytes(), &got); err != nil {
 		t.Fatal(err)
 	}
-	if got.OutputText != "hello" || got.Usage["total_tokens"] != 3 {
+	if got.OutputText != "hello" || got.Usage["total_tokens"] != float64(3) {
 		t.Fatal("unexpected response")
 	}
 }

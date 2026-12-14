@@ -197,6 +197,9 @@ func (s Server) googleSend(r *http.Request, h http.Header, model string, raw []b
 	headers.Del("Anthropic-Version")
 	headers.Set("Content-Type", "application/json")
 	headers.Set("X-Subrouter-Model", model)
+	if client := NormalizeClientName(r.Header.Get(ClientNameHeader)); client != "" {
+		headers.Set(ClientNameHeader, client)
+	}
 	if sub {
 		provider = accounts.ProviderAntigravity
 		path = "/antigravity/v1internal:" + op
@@ -270,10 +273,8 @@ func (s Server) googleGenerate(w http.ResponseWriter, r *http.Request, id, api s
 	if provider := r.PathValue("provider"); provider != "" {
 		r = r.WithContext(context.WithValue(r.Context(), v2PlacementScope{}, provider))
 	}
-	if api == claudeCodeAPIMessages || api == claudeCodeAPIResponses {
-		w = s.beginV2Receipt(w, r, id)
-		defer finishV2Receipt(w)
-	}
+	w = s.beginV2Receipt(w, r, id)
+	defer finishV2Receipt(w)
 	attempts := replayablePostMaxAttempts
 	if subrouterNoRetryRequest(r) {
 		attempts = 1
@@ -290,12 +291,24 @@ func (s Server) googleGenerate(w http.ResponseWriter, r *http.Request, id, api s
 		return
 	}
 	defer resp.close()
-	piResponseAccounting(w, resp.header.Get("X-Subrouter-Account-ID"), "unknown")
+	accounting := piResponseAccounting(w, resp.header.Get("X-Subrouter-Account-ID"), "unknown")
 	stream := api == googleStreamAPI
-	if err := googleNativeReply(w, id, stream, googleChunks(resp.body, stream, subscription)); err != nil {
+	next := googleChunks(resp.body, stream, subscription)
+	var usage v2ResponseUsage
+	read := func() ([]byte, error) {
+		chunk, err := next()
+		if err == nil {
+			usage.observe(chunk, "")
+		}
+		return chunk, err
+	}
+	if err := googleNativeReply(w, id, stream, read); err != nil {
+		observeV2Receipt(w, "interrupted", accounting, &usage)
 		if stream {
 			panic(http.ErrAbortHandler)
 		}
-		piError(w, "", http.StatusBadGateway, "api_error", "Invalid Google response")
+		piWriteError(w, "", http.StatusBadGateway, "api_error", "Invalid Google response", accounting, &usage)
+		return
 	}
+	observeV2Receipt(w, "completed", accounting, &usage)
 }

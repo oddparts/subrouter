@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"oddparts.dev/subrouter/internal/accounts"
 	"oddparts.dev/subrouter/internal/tenant"
@@ -20,6 +21,9 @@ func TestGoogleGateway(t *testing.T) {
 	var oauth, paid atomic.Int32
 	var reject, throttle atomic.Bool
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(ClientNameHeader) != "" {
+			t.Error("client name leaked upstream")
+		}
 		api := strings.HasPrefix(r.URL.Path, "/v1beta/")
 		if api {
 			if r.Header.Get("X-Goog-Api-Key") != "fixture-api" || r.Header.Get("Authorization") != "" {
@@ -71,7 +75,7 @@ func TestGoogleGateway(t *testing.T) {
 		if len(request["contents"]) == 0 {
 			t.Error("missing contents")
 		}
-		data := `{"candidates":[{"content":{"role":"model","parts":[{"text":"test-answer"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":3,"totalTokenCount":7}}`
+		data := `{"candidates":[{"content":{"role":"model","parts":[{"text":"test-answer"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":3,"thoughtsTokenCount":1,"cachedContentTokenCount":2,"totalTokenCount":8}}`
 		if !api {
 			data = `{"response":` + data + "}"
 		}
@@ -80,6 +84,7 @@ func TestGoogleGateway(t *testing.T) {
 				t.Error("missing SSE format")
 			}
 			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"first\"}]}}]}\n\n")
 			fmt.Fprintf(w, "data: %s\n\n", data)
 		} else {
 			io.WriteString(w, data)
@@ -90,10 +95,15 @@ func TestGoogleGateway(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := Server{Sessions: store, MaxBodyBytes: 1 << 20, LocalProxyToken: "fixture", AntigravityUpstream: mustParseURL(t, upstream.URL), GeminiUpstream: mustParseURL(t, upstream.URL), Accounts: []accounts.Account{
-		{ID: "first", Provider: accounts.ProviderAntigravity, AuthMode: accounts.AuthModeOAuth, Token: "fixture-sub"},
-		{ID: "second", Provider: accounts.ProviderGemini, AuthMode: accounts.AuthModeAPIKey, Token: "fixture-api"},
-	}}
+	s := Server{
+		Sessions: store, MaxBodyBytes: 1 << 20, LocalProxyToken: "fixture",
+		TokenUsage:          NewTokenUsageRecorder("", WithTokenUsageClock(fixedClock(time.Now()))),
+		AntigravityUpstream: mustParseURL(t, upstream.URL), GeminiUpstream: mustParseURL(t, upstream.URL),
+		Accounts: []accounts.Account{
+			{ID: "first", Provider: accounts.ProviderAntigravity, AuthMode: accounts.AuthModeOAuth, Token: "fixture-sub"},
+			{ID: "second", Provider: accounts.ProviderGemini, AuthMode: accounts.AuthModeAPIKey, Token: "fixture-api"},
+		},
+	}
 	h := s.Handler()
 	call := func(path, body string) *httptest.ResponseRecorder {
 		method := "GET"
@@ -104,6 +114,7 @@ func TestGoogleGateway(t *testing.T) {
 		r.Header.Set("Authorization", "Bearer fixture")
 		r.Header.Set("Content-Type", "application/json")
 		r.Header.Set("X-Subrouter-Session", "fixture")
+		r.Header.Set(ClientNameHeader, "test-device")
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, r)
 		return rec
@@ -130,11 +141,19 @@ func TestGoogleGateway(t *testing.T) {
 		if rec.Code != 200 || !strings.Contains(rec.Body.String(), tc.want) {
 			t.Errorf("%s status=%d missing %q", tc.path, rec.Code, tc.want)
 		}
-		if tc.body != "" && strings.HasPrefix(tc.path, "/api/v2/") && !strings.HasPrefix(tc.path, "/api/v2/c/google/") && rec.Header().Get(v2ReceiptProofHeader) == "" {
-			t.Errorf("%s missing receipt proof", tc.path)
-		}
-		if tc.body != "" && strings.HasPrefix(tc.path, "/api/v2/") && rec.Header().Get("X-Subrouter-Account-ID") == "" {
-			t.Errorf("%s missing account attribution", tc.path)
+		if tc.body != "" && strings.HasPrefix(tc.path, "/api/v2/") {
+			req := httptest.NewRequest("GET", "/api/v2/requests/"+rec.Header().Get("X-Subrouter-Request-ID"), nil)
+			req.Header.Set("Authorization", "Bearer fixture")
+			req.Header.Set(v2ReceiptProofHeader, rec.Header().Get(v2ReceiptProofHeader))
+			receipt := httptest.NewRecorder()
+			h.ServeHTTP(receipt, req)
+			var got v2ReceiptData
+			if receipt.Code != 200 || json.Unmarshal(receipt.Body.Bytes(), &got) != nil || got.State != "completed" || got.AccountID == nil || *got.AccountID == "" || *got.AccountID != rec.Header().Get("X-Subrouter-Account-ID") {
+				t.Errorf("%s missing or misattributed receipt, status %d", tc.path, receipt.Code)
+			}
+			if got.Tokens == nil || int64Value(got.Tokens.Input) != 4 || int64Value(got.Tokens.Output) != 4 || int64Value(got.Tokens.CachedInput) != 2 {
+				t.Errorf("%s receipt status=%d state=%s, want complete Google usage", tc.path, receipt.Code, got.State)
+			}
 		}
 	}
 	if oauth.Load() != 5 || paid.Load() != 2 {
@@ -161,6 +180,29 @@ func TestGoogleGateway(t *testing.T) {
 	rec = call("/api/v2/c/anthropic/v1/messages", `{"model":"gemini-test-subscription","messages":[{"role":"user","content":"hi"}]}`)
 	if rec.Code < 400 || paid.Load() != 3 {
 		t.Errorf("pinned fallback status=%d paid=%d", rec.Code, paid.Load())
+	}
+	rows, err := s.TokenUsage.Rows(time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("got %d ledger rows, want one per Google source", len(rows))
+	}
+	for _, row := range rows {
+		want, failures := int64(5), int64(4)
+		provider, account := "antigravity", "first"
+		if row.Provider == "gemini" {
+			want, failures, provider, account = 3, 0, "gemini", "second"
+		}
+		if row.Model != "gemini-test" || row.Provider != provider || row.AccountID != account || row.Client != "test-device" {
+			t.Errorf("unexpected attribution for %s", row.Provider)
+		}
+		if row.Requests != want || row.RequestsWithoutUsage != 0 || row.UpstreamErrors["429"] != failures {
+			t.Errorf("%s model=%q requests=%d missing=%d refusals=%d", row.Provider, row.Model, row.Requests, row.RequestsWithoutUsage, row.UpstreamErrors["429"])
+		}
+		if row.InputTokens != 4*want || row.CachedInputTokens != 2*want || row.OutputTokens != 4*want || row.ReasoningOutputTokens != want || row.StopReasons["stop"] != want || row.TTFBCount != want || row.DurationCount != want {
+			t.Errorf("%s in=%d cached=%d out=%d thoughts=%d stops=%d first bytes=%d durations=%d", row.Provider, row.InputTokens, row.CachedInputTokens, row.OutputTokens, row.ReasoningOutputTokens, row.StopReasons["stop"], row.TTFBCount, row.DurationCount)
+		}
 	}
 }
 

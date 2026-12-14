@@ -31,7 +31,7 @@ type respResponse struct {
 	Model             string           `json:"model"`
 	Output            []respOutputItem `json:"output"`
 	OutputText        string           `json:"output_text"`
-	Usage             map[string]int   `json:"usage,omitempty"`
+	Usage             map[string]any   `json:"usage,omitempty"`
 	Error             any              `json:"error"`
 	IncompleteDetails any              `json:"incomplete_details,omitempty"`
 }
@@ -151,7 +151,11 @@ func ResponsesReply(w http.ResponseWriter, model string, stream bool, next func(
 			}
 		}
 		if chunk.Usage.Total > 0 {
-			response.Usage = map[string]int{"input_tokens": chunk.Usage.Prompt, "output_tokens": chunk.Usage.Output + chunk.Usage.Thoughts, "total_tokens": chunk.Usage.Total}
+			response.Usage = map[string]any{
+				"input_tokens": chunk.Usage.Prompt, "input_tokens_details": map[string]int{"cached_tokens": chunk.Usage.Cached},
+				"output_tokens": chunk.Usage.Output + chunk.Usage.Thoughts, "output_tokens_details": map[string]int{"reasoning_tokens": chunk.Usage.Thoughts},
+				"total_tokens": chunk.Usage.Total,
+			}
 		}
 	}
 	if !finishSeen {

@@ -99,8 +99,7 @@ func msgsStreamReply(w http.ResponseWriter, responseID, model string, next func(
 	activeKey := ""
 	activeIndex := -1
 	activeSignature := ""
-	var outputTokens int
-	var thoughtTokens int
+	var usage map[string]int
 	var finalReason string
 	seen := false
 	started := false
@@ -123,12 +122,13 @@ func msgsStreamReply(w http.ResponseWriter, responseID, model string, next func(
 		if err := json.Unmarshal(chunk, &r); err != nil {
 			return fmt.Errorf("decode Gemini response chunk: %w", err)
 		}
+		if r.Usage.Total > 0 || r.Usage.Prompt > 0 || r.Usage.Output > 0 || r.Usage.Thoughts > 0 {
+			usage = msgsUsage(r.Usage.Prompt, r.Usage.Cached, r.Usage.Output, r.Usage.Thoughts)
+		}
 		if len(r.Candidates) == 0 {
 			continue
 		}
 		seen = true
-		outputTokens = r.Usage.Output
-		thoughtTokens = r.Usage.Thoughts
 		c := r.Candidates[0]
 		if !started {
 			start := map[string]any{"type": "message_start", "message": map[string]any{"id": responseID, "type": "message", "role": "assistant", "model": model, "content": []any{}, "stop_reason": nil, "stop_sequence": nil, "usage": msgsUsage(r.Usage.Prompt, r.Usage.Cached, 0, 0)}}
@@ -218,7 +218,10 @@ func msgsStreamReply(w http.ResponseWriter, responseID, model string, next func(
 	if stop == "" {
 		return errors.New("invalid Gemini finish reason")
 	}
-	if err := msgsSSE(w, "message_delta", map[string]any{"type": "message_delta", "delta": map[string]any{"stop_reason": stop, "stop_sequence": nil}, "usage": map[string]int{"output_tokens": outputTokens + thoughtTokens}}); err != nil {
+	if usage == nil {
+		usage = map[string]int{"output_tokens": 0}
+	}
+	if err := msgsSSE(w, "message_delta", map[string]any{"type": "message_delta", "delta": map[string]any{"stop_reason": stop, "stop_sequence": nil}, "usage": usage}); err != nil {
 		return err
 	}
 	if err := msgsSSE(w, "message_stop", map[string]any{"type": "message_stop"}); err != nil {

@@ -123,7 +123,7 @@ Codex:
 - Read accounts from `~/.subrouter/codex/accounts/*.json`.
 - OAuth accounts provide `tokens.access_token` and optional `tokens.account_id`.
 - API-key accounts provide `OPENAI_API_KEY`.
-- Login, imports, API-key accounts, server login, and admin-key usage are native Go commands under `sr` and `subrouter`. The older `cx` and `subrouter cx` forms remain compatibility aliases.
+- Login, imports, API-key accounts, server login, and admin-key usage are native Go commands under `sr` and `subrouter`.
 
 Claude Code:
 

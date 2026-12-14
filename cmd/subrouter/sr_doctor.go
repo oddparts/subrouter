@@ -123,7 +123,7 @@ func doctorMark(status string) string {
 }
 
 // programBase is the invoked binary name, so help text matches how the user
-// actually called it (sr, cx or subrouter).
+// actually called it (sr or subrouter).
 func programBase() string {
 	base := filepath.Base(os.Args[0])
 	if strings.TrimSpace(base) == "" || base == "." {

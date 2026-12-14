@@ -380,14 +380,14 @@ func TestSystemdListenFDsRejectsInvalidEnv(t *testing.T) {
 	}
 }
 
-func TestServeUsesLegacyLocalConfiguration(t *testing.T) {
+func TestServeUsesCurrentLocalConfiguration(t *testing.T) {
 	resetOpenAICompatibleProviders(t)
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("SUBROUTER_STATE_DIR", t.TempDir())
 	t.Setenv("SUBROUTER_PROXY_TOKEN", "local-fixture")
 	t.Setenv("SUBROUTER_PROXY_TOKEN_FILE", "")
 	path := filepath.Join(t.TempDir(), "cloud.json")
-	if err := os.WriteFile(path, []byte(`{"credentialSource":"local","localProxyToken":"local-fixture"}`), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(filepath.Dir(path), "routing.json"), []byte(`{"credentialSource":"local","localProxyToken":"local-fixture"}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	err := serve([]string{"--cloud-config", path, "--addr", "127.0.0.1:-1", "--fetch-usage=false"})
@@ -396,7 +396,7 @@ func TestServeUsesLegacyLocalConfiguration(t *testing.T) {
 	}
 }
 
-func TestServeRejectsLegacyHostedConfiguration(t *testing.T) {
+func TestServeRejectsLegacyRoutingConfiguration(t *testing.T) {
 	resetOpenAICompatibleProviders(t)
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("SUBROUTER_STATE_DIR", t.TempDir())
@@ -406,8 +406,8 @@ func TestServeRejectsLegacyHostedConfiguration(t *testing.T) {
 		t.Fatal(err)
 	}
 	err := serve([]string{"--cloud-config", path, "--addr", "127.0.0.1:-1", "--fetch-usage=false"})
-	if err == nil || !errors.Is(err, errRetiredTeamRouting) {
-		t.Fatalf("serve error = %v, want hosted config rejection", err)
+	if err == nil || !errors.Is(err, errLegacyRoutingConfig) {
+		t.Fatalf("serve error = %v, want legacy config rejection", err)
 	}
 }
 
@@ -599,5 +599,16 @@ func TestUsageShowsAccountCommandsAtTopLevel(t *testing.T) {
 	}
 	if strings.Contains(got, "sr cx [cx args...]") {
 		t.Fatalf("usage should not present cx as the primary nested command:\n%s", got)
+	}
+}
+
+func TestRetiredCXEntryPoints(t *testing.T) {
+	for _, args := range [][]string{{"version"}, {"status"}} {
+		if err := runForProgram("cx", args); err == nil || !strings.Contains(err.Error(), "use sr or subrouter") {
+			t.Fatalf("cx %v returned %v", args, err)
+		}
+	}
+	if err := runForProgram("subrouter", []string{"cx", "status"}); err == nil {
+		t.Fatal("subrouter cx still accepted")
 	}
 }

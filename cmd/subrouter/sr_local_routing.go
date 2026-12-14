@@ -35,6 +35,8 @@ func (c routingConfig) EffectiveCredentialSource() credentialSource {
 
 var errRetiredTeamRouting = errors.New("team routing was removed; run 'sr server use <name>' or 'sr server use local'")
 
+var errLegacyRoutingConfig = errors.New("legacy routing settings require explicit selection; run 'sr server use <name>' or 'sr server use local'")
+
 func legacyCloudConfigPath(home string) (string, error) {
 	path := strings.TrimSpace(os.Getenv("SUBROUTER_CLOUD_CONFIG"))
 	if path == "" {
@@ -92,40 +94,12 @@ func loadRoutingConfigFiles(path, legacy string) (routingConfig, error) {
 	if !errors.Is(err, os.ErrNotExist) {
 		return routingConfig{}, err
 	}
-	data, err = os.ReadFile(legacy)
-	if errors.Is(err, os.ErrNotExist) {
-		return routingConfig{}, nil
-	}
-	if err != nil {
+	if _, err := os.Lstat(legacy); err == nil {
+		return routingConfig{}, errLegacyRoutingConfig
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return routingConfig{}, err
 	}
-	var previous struct {
-		routingConfig
-		AccessToken  json.RawMessage `json:"accessToken"`
-		RefreshToken json.RawMessage `json:"refreshToken"`
-		TeamID       string          `json:"teamId"`
-	}
-	if err := json.Unmarshal(data, &previous); err != nil {
-		return routingConfig{}, errors.New("invalid legacy credential settings; move the old settings file aside to select a new route")
-	}
-	previous.CredentialSource = credentialSource(strings.ToLower(strings.TrimSpace(string(previous.CredentialSource))))
-	switch previous.CredentialSource {
-	case credentialSourceLocal, credentialSourceNamedServer:
-		return previous.routingConfig, nil
-	case "team", "hosted":
-		return routingConfig{}, errRetiredTeamRouting
-	case "":
-		if strings.TrimSpace(previous.TeamID) != "" && legacyCredentialPresent(previous.AccessToken) && legacyCredentialPresent(previous.RefreshToken) {
-			return routingConfig{}, errRetiredTeamRouting
-		}
-		return routingConfig{}, nil
-	default:
-		return routingConfig{}, errors.New("invalid legacy routing source")
-	}
-}
-
-func legacyCredentialPresent(raw json.RawMessage) bool {
-	return len(raw) != 0 && string(raw) != "null" && string(raw) != `""`
+	return routingConfig{}, nil
 }
 
 func routingServerProxyToken(config routingConfig) string {
@@ -142,7 +116,7 @@ func routingClientProxyToken(config routingConfig, targetBaseURL string) string 
 	return routingServerProxyToken(config)
 }
 
-func setRoutingSource(source credentialSource, automatic bool) error {
+func setRoutingSource(source credentialSource) error {
 	path, legacy, err := routingConfigPaths("")
 	if err != nil {
 		return err
@@ -153,15 +127,8 @@ func setRoutingSource(source credentialSource, automatic bool) error {
 	}
 	defer lock.Close()
 	config, err := loadRoutingConfigFiles(path, legacy)
-	if err != nil && (automatic || !errors.Is(err, errRetiredTeamRouting)) {
+	if err != nil && !errors.Is(err, errLegacyRoutingConfig) {
 		return err
-	}
-	if automatic {
-		for _, name := range []string{path, legacy} {
-			if _, err := os.Stat(name); !errors.Is(err, os.ErrNotExist) {
-				return err
-			}
-		}
 	}
 	config.CredentialSource = source
 	if source == credentialSourceLocal && config.LocalProxyToken == "" {
@@ -188,11 +155,11 @@ func (r srRunner) storage(args []string) error {
 	if len(args) == 1 && args[0] != "current" && args[0] != "status" {
 		switch strings.ToLower(strings.TrimSpace(args[0])) {
 		case "local", "device", "machine":
-			if err := setRoutingSource(credentialSourceLocal, false); err != nil {
+			if err := setRoutingSource(credentialSourceLocal); err != nil {
 				return err
 			}
 		case "legacy", "server", "remote":
-			if err := setRoutingSource(credentialSourceNamedServer, false); err != nil {
+			if err := setRoutingSource(credentialSourceNamedServer); err != nil {
 				return err
 			}
 		default:

@@ -50,9 +50,6 @@ func serverControlBaseURLFor(server srServerConfig, forceProtected bool) (string
 }
 
 func (r srRunner) serverCommand() string {
-	if r.program == "cx" {
-		return "cx server"
-	}
 	if r.program == "" {
 		return "sr server"
 	}
@@ -432,7 +429,7 @@ func (r srRunner) serverAdd(store srServerStore, args []string) error {
 		TenantKey:          strings.TrimSpace(*tenantKey),
 	}
 	if *makeDefault {
-		if _, err := loadRoutingConfig(); err != nil && !errors.Is(err, errRetiredTeamRouting) {
+		if _, err := loadRoutingConfig(); err != nil && !errors.Is(err, errLegacyRoutingConfig) {
 			return fmt.Errorf("load credential storage: %w", err)
 		}
 	}
@@ -506,7 +503,7 @@ func (r srRunner) serverUse(store srServerStore, args []string) error {
 	if isLocalServerName(name) {
 		return r.clearDefaultServer(store)
 	}
-	if _, err := loadRoutingConfig(); err != nil && !errors.Is(err, errRetiredTeamRouting) {
+	if _, err := loadRoutingConfig(); err != nil && !errors.Is(err, errLegacyRoutingConfig) {
 		return fmt.Errorf("load credential storage: %w", err)
 	}
 	server, previousDefault, err := selectSRServerDefault(store, name)
@@ -565,7 +562,7 @@ func (r srRunner) serverClearDefault(store srServerStore, args []string) error {
 }
 
 func (r srRunner) clearDefaultServer(store srServerStore) error {
-	if _, err := loadRoutingConfig(); err != nil && !errors.Is(err, errRetiredTeamRouting) {
+	if _, err := loadRoutingConfig(); err != nil && !errors.Is(err, errLegacyRoutingConfig) {
 		return fmt.Errorf("load credential storage: %w", err)
 	}
 	if err := store.update(func(file *srServerFile) error {

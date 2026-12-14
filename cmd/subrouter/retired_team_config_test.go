@@ -13,7 +13,7 @@ import (
 )
 
 func TestRetiredTeamConfigRequiresExplicitRoutingSelection(t *testing.T) {
-	for _, source := range []string{"team", "hosted", ""} {
+	for _, source := range []string{"team", "hosted", "local", "legacy", ""} {
 		t.Run(source, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "cloud.json")
 			t.Setenv("SUBROUTER_CLOUD_CONFIG", path)
@@ -30,7 +30,7 @@ func TestRetiredTeamConfigRequiresExplicitRoutingSelection(t *testing.T) {
 			}
 			r := srRunner{program: "sr", store: store, out: io.Discard, errOut: io.Discard}
 			for _, args := range [][]string{{"status"}, {"account", "list"}} {
-				if err := r.run(t.Context(), args); err == nil || !strings.Contains(err.Error(), "team routing was removed") {
+				if err := r.run(t.Context(), args); err == nil || !strings.Contains(err.Error(), "legacy routing settings require explicit selection") {
 					t.Fatalf("%v returned %v, want retired routing error", args, err)
 				}
 			}

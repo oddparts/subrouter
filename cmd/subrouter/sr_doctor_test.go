@@ -40,7 +40,7 @@ func TestDoctorFailsWithoutAccounts(t *testing.T) {
 func TestDoctorFailsProviderEgressWhenLocalDaemonIsDown(t *testing.T) {
 	configPath := filepath.Join(t.TempDir(), "cloud.json")
 	t.Setenv("SUBROUTER_CLOUD_CONFIG", configPath)
-	saveLegacyRoutingFixture(t, configPath, routingConfig{
+	saveLegacyRoutingFixture(t, filepath.Join(filepath.Dir(configPath), "routing.json"), routingConfig{
 		CredentialSource: credentialSourceLocal,
 	})
 	dead := healthServer(t, http.StatusServiceUnavailable)

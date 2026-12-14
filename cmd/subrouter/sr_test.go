@@ -1262,7 +1262,7 @@ func TestSelectedLoopbackServingAPIWinsOverUnattestedLocalDisk(t *testing.T) {
 	t.Setenv("SUBROUTER_LOCAL_BASE_URL", server.URL)
 	cloudPath := filepath.Join(t.TempDir(), "cloud.json")
 	t.Setenv("SUBROUTER_CLOUD_CONFIG", cloudPath)
-	if err := os.WriteFile(cloudPath, []byte(`{"version":1,"baseUrl":"https://cmux.com","credentialSource":"local"}`), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(filepath.Dir(cloudPath), "routing.json"), []byte(`{"credentialSource":"local"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	serverStore := defaultSRServerStore(store)
@@ -1342,7 +1342,7 @@ func TestFreshLocalServingDaemonKeepsOnboardingOnLocalCommandPath(t *testing.T) 
 	t.Setenv("SUBROUTER_LOCAL_BASE_URL", server.URL)
 	cloudPath := filepath.Join(home, "cloud.json")
 	t.Setenv("SUBROUTER_CLOUD_CONFIG", cloudPath)
-	if err := os.WriteFile(cloudPath, []byte(`{"version":1,"baseUrl":"https://cmux.com","credentialSource":"local"}`), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(filepath.Dir(cloudPath), "routing.json"), []byte(`{"credentialSource":"local"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	var out bytes.Buffer
@@ -1409,7 +1409,7 @@ func TestFreshLocalServingDaemonRejectsUnattestedOnboardingStore(t *testing.T) {
 	t.Setenv("SUBROUTER_LOCAL_BASE_URL", server.URL)
 	cloudPath := filepath.Join(home, "cloud.json")
 	t.Setenv("SUBROUTER_CLOUD_CONFIG", cloudPath)
-	if err := os.WriteFile(cloudPath, []byte(`{"version":1,"baseUrl":"https://cmux.com","credentialSource":"local"}`), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(filepath.Dir(cloudPath), "routing.json"), []byte(`{"credentialSource":"local"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := defaultSRServerStore(store).update(func(file *srServerFile) error {
@@ -1467,7 +1467,7 @@ func TestLegacyLocalServingDaemonRejectsUnattestedOnboardingBeforeCredentials(t 
 	t.Setenv("SUBROUTER_LOCAL_BASE_URL", server.URL)
 	cloudPath := filepath.Join(home, "cloud.json")
 	t.Setenv("SUBROUTER_CLOUD_CONFIG", cloudPath)
-	if err := os.WriteFile(cloudPath, []byte(`{"version":1,"baseUrl":"https://cmux.com","credentialSource":"legacy"}`), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(filepath.Dir(cloudPath), "routing.json"), []byte(`{"credentialSource":"legacy"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := defaultSRServerStore(store).update(func(file *srServerFile) error {
@@ -1531,7 +1531,7 @@ func TestLegacyLocalServingDaemonKeepsUnprotectedOnboardingOnLocalStore(t *testi
 	t.Setenv("SUBROUTER_LOCAL_BASE_URL", server.URL)
 	cloudPath := filepath.Join(home, "cloud.json")
 	t.Setenv("SUBROUTER_CLOUD_CONFIG", cloudPath)
-	if err := os.WriteFile(cloudPath, []byte(`{"version":1,"baseUrl":"https://cmux.com","credentialSource":"legacy"}`), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(filepath.Dir(cloudPath), "routing.json"), []byte(`{"credentialSource":"legacy"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1594,7 +1594,7 @@ func TestProtectedLocalServingDaemonKeepsOnboardingOnHTTPAuthority(t *testing.T)
 	t.Setenv("SUBROUTER_LOCAL_BASE_URL", server.URL)
 	cloudPath := filepath.Join(home, "cloud.json")
 	t.Setenv("SUBROUTER_CLOUD_CONFIG", cloudPath)
-	if err := os.WriteFile(cloudPath, []byte(`{"version":1,"baseUrl":"https://cmux.com","credentialSource":"local"}`), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(filepath.Dir(cloudPath), "routing.json"), []byte(`{"credentialSource":"local"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1650,7 +1650,7 @@ func TestLocalServingAPIIgnoresMalformedOptionalServerRegistry(t *testing.T) {
 	t.Setenv("SUBROUTER_LOCAL_BASE_URL", server.URL)
 	cloudPath := filepath.Join(t.TempDir(), "cloud.json")
 	t.Setenv("SUBROUTER_CLOUD_CONFIG", cloudPath)
-	if err := os.WriteFile(cloudPath, []byte(`{"version":1,"baseUrl":"https://cmux.com","credentialSource":"local"}`), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(filepath.Dir(cloudPath), "routing.json"), []byte(`{"credentialSource":"local"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.MkdirAll(store.StoreDir(), 0o700); err != nil {
@@ -1682,7 +1682,7 @@ func TestLocalServingCommandsRejectUnattestedListenerBeforeAdminCredential(t *te
 			t.Setenv("SUBROUTER_STATE_DIR", "")
 			cloudPath := filepath.Join(home, "cloud.json")
 			t.Setenv("SUBROUTER_CLOUD_CONFIG", cloudPath)
-			if err := os.WriteFile(cloudPath, []byte(`{"version":1,"credentialSource":"local"}`), 0o600); err != nil {
+			if err := os.WriteFile(filepath.Join(filepath.Dir(cloudPath), "routing.json"), []byte(`{"version":1,"credentialSource":"local"}`), 0o600); err != nil {
 				t.Fatal(err)
 			}
 			var authenticatedRequests atomic.Int32
@@ -1751,7 +1751,7 @@ func TestServingAPIRemoteResetKeepsResolvedLoopbackServer(t *testing.T) {
 	t.Setenv("SUBROUTER_LOCAL_BASE_URL", server.URL)
 	cloudPath := filepath.Join(t.TempDir(), "cloud.json")
 	t.Setenv("SUBROUTER_CLOUD_CONFIG", cloudPath)
-	if err := os.WriteFile(cloudPath, []byte(`{"version":1,"baseUrl":"https://cmux.com","credentialSource":"local"}`), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(filepath.Dir(cloudPath), "routing.json"), []byte(`{"credentialSource":"local"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 

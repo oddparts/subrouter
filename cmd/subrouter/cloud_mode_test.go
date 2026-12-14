@@ -80,10 +80,10 @@ func TestStorageLocalUsesLocalAccountsInsteadOfCloudOrLegacyRemote(t *testing.T)
 	}
 }
 
-func TestRecoveryCommandsSurviveMalformedCloudConfig(t *testing.T) {
+func TestRecoveryCommandsSurviveMalformedRoutingConfig(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	configPath := filepath.Join(t.TempDir(), "cloud.json")
-	if err := os.WriteFile(configPath, []byte("{"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(filepath.Dir(configPath), "routing.json"), []byte("{"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("SUBROUTER_CLOUD_CONFIG", configPath)
@@ -114,13 +114,13 @@ func TestRecoveryCommandsSurviveMalformedCloudConfig(t *testing.T) {
 		t.Fatalf("doctor did not diagnose the malformed config:\n%s", out.String())
 	}
 	if err := runner.run(t.Context(), []string{"storage", "local"}); err == nil {
-		t.Fatal("storage local replaced unreadable hosted settings")
+		t.Fatal("storage local replaced unreadable routing settings")
 	}
 	if err := runner.run(t.Context(), []string{"server", "add", "named", "--url", "https://example.com"}); err != nil {
-		t.Fatalf("register a named server with unreadable hosted settings: %v", err)
+		t.Fatalf("register a named server with unreadable routing settings: %v", err)
 	}
 	if err := runner.run(t.Context(), []string{"server", "use", "named", "--no-codex-config"}); err == nil {
-		t.Fatal("named server selection accepted unreadable hosted settings")
+		t.Fatal("named server selection accepted unreadable routing settings")
 	}
 	servers, err := defaultSRServerStore(store).load()
 	if err != nil {
@@ -129,12 +129,12 @@ func TestRecoveryCommandsSurviveMalformedCloudConfig(t *testing.T) {
 	if servers.Default != "" {
 		t.Fatal("failed server selection changed the default")
 	}
-	body, err := os.ReadFile(configPath)
+	body, err := os.ReadFile(filepath.Join(filepath.Dir(configPath), "routing.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if string(body) != "{" {
-		t.Fatal("unreadable hosted settings were changed")
+		t.Fatal("unreadable routing settings were changed")
 	}
 }
 

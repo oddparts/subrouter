@@ -19,3 +19,10 @@ re-enroll the affected accounts before returning to an isolation-enforcing
 build.
 
 For client binaries, see [build, install, and release](releases.md).
+
+Client installs that used `cx` should use `sr` or `subrouter` for the same
+operator commands. Replace `--cx-switch-interval` with `--sr-switch-interval`
+in any existing server command. If `cloud.json` is the only routing config,
+run `sr server use <name>` or `sr server use local` to create current settings.
+Selecting local creates a new proxy key. Update any client that used the
+old local key when switching the server to the new settings.

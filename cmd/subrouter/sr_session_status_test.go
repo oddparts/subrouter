@@ -73,7 +73,7 @@ func TestSRSessionsHonorsLocalSelectionAndExplicitOverride(t *testing.T) {
 	t.Setenv("SUBROUTER_SERVER", "")
 	t.Setenv("SUBROUTER_CODEX_SERVER", "")
 	t.Setenv("SUBROUTER_STATE_DIR", "")
-	if err := setRoutingSource(credentialSourceLocal, false); err != nil {
+	if err := setRoutingSource(credentialSourceLocal); err != nil {
 		t.Fatal(err)
 	}
 	store := accounts.CodexStore{Dir: t.TempDir()}

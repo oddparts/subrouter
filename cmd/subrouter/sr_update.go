@@ -529,7 +529,7 @@ func (u *updater) binaryVersion(ctx context.Context, path string) string {
 	if !matchesFilename {
 		program, rest, _ := strings.Cut(output, " ")
 		switch program {
-		case "subrouter", "sr", "cx", "subrouter.exe", "sr.exe", "cx.exe":
+		case "subrouter", "sr", "subrouter.exe", "sr.exe":
 			version = rest
 		default:
 			return ""
@@ -836,27 +836,23 @@ func (u *updater) swap(staged, binary string) error {
 	} else if err := os.Rename(staged, binary); err != nil {
 		return writableError(filepath.Dir(binary), err, u.programName)
 	}
-	u.refreshAliases(binary, previousSHA)
+	u.refreshSRAlias(binary, previousSHA)
 	return nil
 }
 
-// refreshAliases keeps sr and cx next to the binary pointing at the new build.
-// Symlinks already follow the rename; a plain copy of the old binary (Windows,
-// or an install without symlinks) is replaced too.
-func (u *updater) refreshAliases(binary, previousSHA string) {
-	for _, alias := range []string{"sr", "cx"} {
-		path := filepath.Join(filepath.Dir(binary), alias+u.backupExt())
-		info, err := os.Lstat(path)
-		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-			continue
-		}
-		sum, err := fileSHA256(path)
-		if err != nil || previousSHA == "" || sum != previousSHA {
-			continue
-		}
-		if err := copyFileAtomic(binary, path); err != nil {
-			fmt.Fprintf(u.out, "warning: could not refresh %s: %v\n", path, err)
-		}
+// refreshSRAlias replaces a matching copy of the old binary next to the install.
+func (u *updater) refreshSRAlias(binary, previousSHA string) {
+	path := filepath.Join(filepath.Dir(binary), "sr"+u.backupExt())
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return
+	}
+	sum, err := fileSHA256(path)
+	if err != nil || previousSHA == "" || sum != previousSHA {
+		return
+	}
+	if err := copyFileAtomic(binary, path); err != nil {
+		fmt.Fprintf(u.out, "warning: could not refresh %s: %v\n", path, err)
 	}
 }
 

@@ -98,10 +98,10 @@ Usage:
                         Remove the loopback serving-store binding
 
   sr remote -v          List the local daemon and named servers
-  sr remote use local   Route agents through this computer
+  sr remote use local   Select the local server
   sr remote add <name> <url>
                         Add a self-hosted Subrouter
-  sr remote use <name>  Route agents through a self-hosted Subrouter
+  sr remote use <name>  Select a named server
 
 Advanced setup:
   sr storage            Show the active credential source
@@ -151,7 +151,6 @@ Provider accounts:
   sr attach-project <api-key-label> [--project-id <id-or-name>]
 
 These account commands also work at top level as subrouter <command> and sr <command>.
-The subrouter cx <command> form is kept as a compatibility alias.
 `
 
 type srRunner struct {
@@ -252,10 +251,6 @@ type srUsageRow struct {
 	tempCookedReason string
 	authMode         accounts.AuthMode
 	provider         accounts.Provider
-}
-
-func cxAlias(args []string) error {
-	return srForProgram("cx", args)
 }
 
 func srForProgram(program string, args []string) error {

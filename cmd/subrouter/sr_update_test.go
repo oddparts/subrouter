@@ -45,10 +45,8 @@ func newUpdateFixture(t *testing.T, installed string) *updateFixture {
 	if err := os.WriteFile(binary, fakeBinaryScript(installed), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	for _, alias := range []string{"sr", "cx"} {
-		if err := os.Symlink(binary, filepath.Join(binDir, alias)); err != nil {
-			t.Fatal(err)
-		}
+	if err := os.Symlink(binary, filepath.Join(binDir, "sr")); err != nil {
+		t.Fatal(err)
 	}
 	f := &updateFixture{
 		root:   root,

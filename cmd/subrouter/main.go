@@ -38,13 +38,6 @@ import (
 func main() {
 	program := filepath.Base(os.Args[0])
 	configureDefaultLogger(program, os.Args[1:])
-	if program == "cx" {
-		if err := cxAlias(os.Args[1:]); err != nil {
-			fmt.Fprintln(os.Stderr, "cx:", err)
-			os.Exit(1)
-		}
-		return
-	}
 	if err := runForProgram(program, os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, "subrouter:", err)
 		os.Exit(1)
@@ -133,6 +126,9 @@ func run(args []string) error {
 }
 
 func runForProgram(program string, args []string) error {
+	if program == "cx" || program == "cx.exe" {
+		return errors.New("cx has been retired; use sr or subrouter")
+	}
 	args = normalizeProviderAddArgs(args)
 	if len(args) == 0 {
 		if program == "sr" {
@@ -171,8 +167,6 @@ func runForProgram(program string, args []string) error {
 		return probe(args[1:])
 	case "accounts":
 		return listAccounts()
-	case "cx":
-		return cxAlias(args[1:])
 	case "help", "-h", "--help":
 		usage(program)
 		return nil
@@ -315,7 +309,6 @@ func serve(args []string) error {
 	srSwitchInterval := defaultSRSwitchInterval
 	flags.DurationVar(&srSwitchInterval, "sr-switch-interval", defaultSRSwitchInterval, "interval for refreshing OAuth usage scores used by routing; non-positive disables scheduled refresh")
 	flags.Float64Var(&selectacct.MinNewSessionHeadroom, "min-new-session-headroom", selectacct.MinNewSessionHeadroom, "headroom fraction (0-1) an account needs to take a new session; lower spreads new sessions over more accounts")
-	flags.DurationVar(&srSwitchInterval, "cx-switch-interval", defaultSRSwitchInterval, "compatibility alias for --sr-switch-interval")
 	resetCreditInterval := flags.Duration("reset-credit-interval", time.Hour, "how often to check cooked accounts for a rate-limit reset credit worth spending now (early in the weekly window, or expiring before the next chance); non-positive disables")
 	resetCreditAutospendRaw := flags.String("reset-credit-autospend", string(proxy.ResetCreditAutospendWarn), "what the reset-credit sweep does with a credit worth spending now (early cook, expiring before the next chance, or a blocked Codex pool with demand): off (evaluate nothing), warn (log it and show reset_advice in /_subrouter/usage-status, spend nothing), or spend (redeem it). The redeem lock is per process: two hosts in spend mode that share accounts could both redeem for the same reset")
 	usageScoreTTL := flags.Duration("usage-score-ttl", 30*time.Second, "maximum age for usage scores before account selection refreshes them; 0 disables")
@@ -329,7 +322,7 @@ func serve(args []string) error {
 	publicURL := flags.String("public-url", "", "public origin accepted in admin requests; defaults to SUBROUTER_PUBLIC_URL")
 	stackProjectID := flags.String("stack-project-id", "", "existing project ID for rejecting expired legacy tenant keys")
 	stackTenantKeySecret := flags.String("stack-tenant-key-secret", "", "existing key secret for rejecting expired legacy tenant keys")
-	cloudConfigPath := flags.String("cloud-config", "", "existing local daemon config path")
+	cloudConfigPath := flags.String("cloud-config", "", "locate routing settings next to an old config path")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -487,7 +480,7 @@ func serve(args []string) error {
 	}
 	if configuredProxyToken != "" {
 		if localProxyToken != "" && localProxyToken != configuredProxyToken {
-			return errors.New("configured proxy secret does not match the local daemon proxy secret")
+			return errors.New("configured proxy secret does not match the local routing proxy secret")
 		}
 		localProxyToken = configuredProxyToken
 	}
@@ -1333,10 +1326,10 @@ Usage:
                            validation-only accounts (partial candidates cannot activate)
 
   %[1]s remote -v          List local and named Subrouter servers
-  %[1]s remote use local   Route agents through this computer
+  %[1]s remote use local   Select the local server
   %[1]s remote add <name> <url>
                            Add a self-hosted Subrouter
-  %[1]s remote use <name>  Route agents through a self-hosted Subrouter
+  %[1]s remote use <name>  Select a named server
 
   %[1]s daemon status      Show local proxy health
 
@@ -1360,7 +1353,7 @@ Usage:
 
   %[1]s claude             Manage Claude accounts
   %[1]s agy                Manage Antigravity accounts
-  %[1]s agy add <label>    Import the current plain agy OAuth login as an isolated account
+  %[1]s agy add <label> --credential-file <path>  Enroll an Antigravity OAuth account
   %[1]s agy list           List isolated Antigravity accounts
   %[1]s agy remove <label> Remove one isolated Antigravity account
 

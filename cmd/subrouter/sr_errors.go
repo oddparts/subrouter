@@ -24,6 +24,10 @@ type srErrorsOptions struct {
 	json     bool
 }
 
+func isErrorsCommand(args []string) bool {
+	return len(args) > 0 && (args[0] == "error" || args[0] == "errors")
+}
+
 func parseErrorsArgs(args []string) (srErrorsOptions, error) {
 	opts := srErrorsOptions{since: "1h", limit: 30}
 	for i := 0; i < len(args); i++ {
@@ -76,6 +80,10 @@ func (r srRunner) upstreamErrors(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	configURL, _ := url.Parse(strings.TrimSpace(server.URL))
+	if strings.TrimSpace(server.TenantKey) != "" || (configURL != nil && tenantKeyFromURL(configURL) != "") {
+		return fmt.Errorf("upstream error reports require a server-wide administrator connection (server %q uses tenant routing)", server.Name)
+	}
 	baseURL, err := serverControlBaseURL(server)
 	if err != nil {
 		return err
@@ -89,7 +97,7 @@ func (r srRunner) upstreamErrors(ctx context.Context, args []string) error {
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+proxy.ErrorEventsPath+"?"+query.Encode(), nil)
 	if err != nil {
-		return err
+		return redactServerRequestError(err, server)
 	}
 	addServerAdminAuth(req, server)
 	secured, err := r.securedRequestClientForServer(server, baseURL, 15*time.Second)
@@ -98,7 +106,7 @@ func (r srRunner) upstreamErrors(ctx context.Context, args []string) error {
 	}
 	res, err := secured.Do(req)
 	if err != nil {
-		return err
+		return redactServerRequestError(err, server)
 	}
 	defer res.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(res.Body, 64<<20))
@@ -109,7 +117,7 @@ func (r srRunner) upstreamErrors(ctx context.Context, args []string) error {
 		return fmt.Errorf("%s does not record upstream errors yet; it needs a worker with %s", r.serverHeading(server), proxy.ErrorEventsPath)
 	}
 	if res.StatusCode != http.StatusOK {
-		return fmt.Errorf("%s: %s", res.Status, strings.TrimSpace(string(body)))
+		return redactServerRequestError(fmt.Errorf("%s: %s", res.Status, strings.TrimSpace(string(body))), server)
 	}
 	if opts.json {
 		_, err = r.out.Write(body)
@@ -123,30 +131,29 @@ func (r srRunner) upstreamErrors(ctx context.Context, args []string) error {
 	return nil
 }
 
-// errorsServer uses the same selected server as status.
 func (r srRunner) errorsServer(ctx context.Context) (srServerConfig, error) {
-	config, err := loadRoutingConfig()
-	if err != nil {
-		return srServerConfig{}, err
+	target := explicitServerTarget()
+	if target != "" && !isLocalServerName(target) {
+		return r.namedRemoteServer(ctx, defaultSRServerStore(r.store), target)
 	}
-	unavailable := fmt.Errorf("sr errors reads a subrouter server; this machine routes through %s", config.EffectiveCredentialSource())
-	switch config.EffectiveCredentialSource() {
-	case credentialSourceNamedServer:
-		if explicitLocalStateAuthority() {
-			return srServerConfig{}, unavailable
+	if explicitLocalStateAuthority() {
+		return srServerConfig{}, fmt.Errorf("%s errors requires a Subrouter server; SUBROUTER_STATE_DIR selects a local account store", r.programOrSubrouter())
+	}
+	if target == "" {
+		config, err := loadRoutingConfig()
+		if err != nil {
+			return srServerConfig{}, err
 		}
-		if server, ok, err := r.defaultRemoteServer(); err != nil || ok {
-			return server, err
-		}
-		if r.useServingAPI {
-			return r.readyLocalServingServer(ctx)
-		}
-	case credentialSourceLocal:
-		if !explicitLocalStateAuthority() && r.useServingAPI {
-			return r.readyLocalServingServer(ctx)
+		if config.EffectiveCredentialSource() == credentialSourceNamedServer {
+			if server, ok, err := r.selectedRemoteServer(); err != nil || ok {
+				return server, err
+			}
 		}
 	}
-	return srServerConfig{}, unavailable
+	if !r.useServingAPI {
+		return srServerConfig{}, fmt.Errorf("%s errors requires a Subrouter server", r.programOrSubrouter())
+	}
+	return r.readyLocalServingServer(ctx)
 }
 
 func printErrorReport(out io.Writer, report proxy.ErrorEventReport, since string, now time.Time) {

@@ -198,7 +198,7 @@ func TestConfigureDefaultLoggerLeavesServeLoggerAlone(t *testing.T) {
 	}
 }
 
-func TestConfigureDefaultLoggerLeavesIsolationCheckReadOnly(t *testing.T) {
+func TestConfigureDefaultLoggerLeavesReadOnlyCommandsAlone(t *testing.T) {
 	previous := slog.Default()
 	defer slog.SetDefault(previous)
 
@@ -208,12 +208,14 @@ func TestConfigureDefaultLoggerLeavesIsolationCheckReadOnly(t *testing.T) {
 	sentinel := slog.New(slog.NewTextHandler(io.Discard, nil))
 	slog.SetDefault(sentinel)
 
-	configureDefaultLogger("subrouter", []string{"codex", "isolation-check", "--json"})
-	if slog.Default() != sentinel {
-		t.Fatal("isolation check should keep the process logger")
-	}
-	if _, err := os.Stat(stateDir); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("isolation check logger created state: %v", err)
+	for _, args := range [][]string{{"codex", "isolation-check", "--json"}, {"error"}, {"errors"}} {
+		configureDefaultLogger("subrouter", args)
+		if slog.Default() != sentinel {
+			t.Fatalf("%v replaced the process logger", args)
+		}
+		if _, err := os.Stat(stateDir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%v logger created state: %v", args, err)
+		}
 	}
 }
 
@@ -490,6 +492,8 @@ func TestDirectSRCommandNames(t *testing.T) {
 		"claude",
 		"daemon",
 		"doctor",
+		"error",
+		"errors",
 		"import",
 		"kimi",
 		"list",

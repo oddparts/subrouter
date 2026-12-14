@@ -84,7 +84,7 @@ Usage:
   sr reset [email]      Redeem a rate-limit reset credit (pick best, or --all, or --dry-run)
   sr usage [days]       Refresh and show API-key spend
   sr trace <email>      Show OAuth refresh breadcrumbs for an account
-  sr errors [--provider claude|codex] [--since 1h] [--account ID] [--json]
+  sr errors [--provider claude|codex] [--since 1h] [--account ID] [--limit N] [--json]
                         Show recent upstream errors and every account's quota at the newest one
   sr codex isolation-check [--json] [--retiring-state-dir PATH] [--allow-shared-active ACCOUNT]...
                         Check serving credential isolation without changing credentials
@@ -273,6 +273,9 @@ func srForProgram(program string, args []string) error {
 }
 
 func codexStoreForCommand(args []string) accounts.CodexStore {
+	if isErrorsCommand(args) {
+		return accounts.DefaultCodexStoreForReadOnlyInspection()
+	}
 	if isCodexIsolatedEnrollmentCommand(args) {
 		return rawCodexStoreForStateRoot(storepath.StateDir())
 	}
@@ -307,6 +310,8 @@ func (r srRunner) run(ctx context.Context, args []string) error {
 			return r.storage(args[1:])
 		case "doctor":
 			return runDoctor(ctx, r.store, r.out)
+		case "errors", "error":
+			return r.upstreamErrors(ctx, args[1:])
 		case "server", "servers":
 			return r.server(ctx, args[1:])
 		case "remote", "remotes":
@@ -488,8 +493,6 @@ func (r srRunner) run(ctx context.Context, args []string) error {
 		return runDaemonCommand(ctx, args[1:], r.store, r.out)
 	case "claude":
 		return r.claude(ctx, args[1:])
-	case "errors", "error":
-		return r.upstreamErrors(ctx, args[1:])
 	default:
 		if strings.Contains(args[0], "@") {
 			return r.statusOne(ctx, args[0])

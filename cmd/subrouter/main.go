@@ -62,7 +62,7 @@ func configureDefaultLogger(program string, args []string) {
 }
 
 func shouldKeepProcessLogger(_ string, args []string) bool {
-	return isCodexIsolationCheckCommand(args) ||
+	return isCodexIsolationCheckCommand(args) || isErrorsCommand(args) ||
 		(len(args) > 0 && args[0] == "serve")
 }
 
@@ -239,6 +239,8 @@ var directSRCommands = map[string]struct{}{
 	"claude":           {},
 	"daemon":           {},
 	"doctor":           {},
+	"error":            {},
+	"errors":           {},
 	"key-credit":       {},
 	"key-credits":      {},
 	"import":           {},
@@ -1253,6 +1255,8 @@ Usage:
   %[1]s list [--ids]       List accounts; --ids adds exact identifiers
   %[1]s remove <account>   Remove from an explicitly bound local state; selected-server removal is not yet supported
   %[1]s status [--json]    Show usage across all configured providers (non-interactive)
+  %[1]s errors [--since 1h] [--provider claude|codex] [--account ID] [--limit N] [--json]
+                           Show recent upstream errors from the selected server
   %[1]s qwen login [--console-account <email-or-label>] <account>
                            Authorize live Qwen Token Plan quota status
   %[1]s kimi login <label> Add an isolated Kimi subscription account

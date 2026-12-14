@@ -72,3 +72,15 @@ The Forgejo job builds and tests the server image from the tagged checkout.
 It publishes the release with the immutable
 image digest in its notes. The GitHub job publishes client binaries and
 checksums. Pin the image digest when deploying a server.
+
+## Private deployment from a commit
+
+After the reviewed change lands and passes CI, dispatch `ci.yml` on
+`oddparts-fork` with `publish_image=true` on the private forge. This runs
+the checks, native integration tests, snapshot and image smoke test.
+The job pushes that image as `sha-<full commit>` to the private registry.
+It creates no Git tag, release or public package.
+
+Verify the run's source revision and final repository digest. Pin that
+digest and the full revision in the deployment repository. If the branch
+moved before dispatch, review the intervening changes before deployment.

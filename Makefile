@@ -46,7 +46,7 @@ image-check: image
 	@set -eu; \
 	  container=$$(docker create --read-only --cap-drop ALL --security-opt no-new-privileges \
 	    --tmpfs /tmp:rw,nosuid,size=16m --tmpfs /var/lib/subrouter:rw,nosuid,uid=65532,gid=65532,mode=0700 \
-	    -e SUBROUTER_PROXY_TOKEN=ci-proxy -e SUBROUTER_PROXY_TOKEN_FILE= \
+	    -e SUBROUTER_ACCOUNTING=1 -e SUBROUTER_PROXY_TOKEN=ci-proxy -e SUBROUTER_PROXY_TOKEN_FILE= \
 	    -e SUBROUTER_ADMIN_TOKEN=ci-admin -e SUBROUTER_ADMIN_TOKEN_FILE= \
 	    -e SUBROUTER_ACCOUNT_IMPORT_TOKEN=ci-import -e SUBROUTER_ACCOUNT_IMPORT_TOKEN_FILE= "$(IMAGE)"); \
 	  trap 'docker rm -f "$$container" >/dev/null' EXIT; \

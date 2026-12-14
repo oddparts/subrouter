@@ -6,6 +6,11 @@ on:
   push:
     branches: [oddparts-fork]
   workflow_dispatch:
+    inputs:
+      publish_image:
+        description: Publish the smoke-tested commit image to the private registry
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -47,7 +52,13 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup-build
       - run: make integration-check
-      - run: make snapshot
+      - name: Build and smoke-test the snapshot
+        run: |
+          export SUBROUTER_BUILD_COMMIT="$(git rev-parse HEAD)"
+          export SUBROUTER_BUILD_VERSION="sha-$(git rev-parse --short=12 HEAD)"
+          export SUBROUTER_BUILD_DATE="$(git show -s --format=%cI HEAD)"
+          export SUBROUTER_BUILD_MAINLINE=origin/oddparts-fork
+          make snapshot
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: github.server_url == 'https://github.com'
         with:
@@ -60,3 +71,21 @@ jobs:
           name: subrouter-build-${{ github.run_number }}
           path: dist/assets/
           if-no-files-found: error
+      - uses: docker/login-action@d0b8297dd55199249f38268efae35fcb03f75aab
+        if: github.server_url != 'https://github.com' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/oddparts-fork' && github.event.inputs.publish_image == 'true'
+        with:
+          registry: ${{ vars.SUBROUTER_REGISTRY }}
+          username: ${{ secrets.REGISTRY_USER }}
+          password: ${{ secrets.REGISTRY_TOKEN }}
+      - name: Publish the tested commit image
+        if: github.server_url != 'https://github.com' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/oddparts-fork' && github.event.inputs.publish_image == 'true'
+        env:
+          REPOSITORY: ${{ vars.SUBROUTER_RELEASE_IMAGE }}
+        run: |
+          set -eu
+          test -n "$REPOSITORY"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          image="$REPOSITORY:sha-$GITHUB_SHA"
+          docker tag subrouter:local "$image"
+          docker push "$image"
+          docker inspect "$image" | jq -er --arg repo "$REPOSITORY@" '.[0].RepoDigests[] | select(startswith($repo))'

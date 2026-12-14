@@ -148,12 +148,14 @@ func (r srRunner) errorsServer(ctx context.Context) (srServerConfig, error) {
 			if server, ok, err := r.selectedRemoteServer(); err != nil || ok {
 				return server, err
 			}
+			return srServerConfig{}, fmt.Errorf("no Subrouter server selected; run '%s use <name|local>'", r.serverCommand())
 		}
 	}
 	if !r.useServingAPI {
 		return srServerConfig{}, fmt.Errorf("%s errors requires a Subrouter server", r.programOrSubrouter())
 	}
-	return r.readyLocalServingServer(ctx)
+	server, _, err := r.attestedLocalServingServer(ctx)
+	return server, err
 }
 
 func printErrorReport(out io.Writer, report proxy.ErrorEventReport, since string, now time.Time) {

@@ -719,6 +719,19 @@ func (r srRunner) readyLocalServingServer(ctx context.Context) (srServerConfig, 
 }
 
 func (r srRunner) readyLocalServingServerWithAuthority(ctx context.Context) (srServerConfig, localServingStoreAuthority, error) {
+	attested, authority, err := r.attestedLocalServingServer(ctx)
+	if err != nil {
+		return srServerConfig{}, localServingStoreAuthority{}, err
+	}
+	server, err := r.localServingServer()
+	if err != nil {
+		return srServerConfig{}, localServingStoreAuthority{}, err
+	}
+	server.requestClient = attested.requestClient
+	return server, authority, nil
+}
+
+func (r srRunner) attestedLocalServingServer(ctx context.Context) (srServerConfig, localServingStoreAuthority, error) {
 	if !serverHealthy(ctx, fallbackHTTPClient(), localBaseURL()) {
 		return srServerConfig{}, localServingStoreAuthority{}, fmt.Errorf("local proxy is unavailable; start it with 'subrouter serve'")
 	}
@@ -763,12 +776,7 @@ func (r srRunner) readyLocalServingServerWithAuthority(ctx context.Context) (srS
 	if !authority.storeMatches {
 		return srServerConfig{}, localServingStoreAuthority{}, fmt.Errorf("local proxy account store does not match this CLI; set SUBROUTER_STATE_DIR to the daemon's state root or select it as a named authenticated remote")
 	}
-	server, err := r.localServingServer()
-	if err != nil {
-		return srServerConfig{}, localServingStoreAuthority{}, err
-	}
-	server.requestClient = localClient
-	return server, authority, nil
+	return bare, authority, nil
 }
 
 type localServingStoreAuthority struct {

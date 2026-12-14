@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"oddparts.dev/subrouter/internal/accounts"
 	"oddparts.dev/subrouter/internal/proxy"
 	"oddparts.dev/subrouter/internal/storepath"
 )
@@ -127,6 +128,39 @@ func TestErrorsCommandRejectsUnattestedLocalDaemon(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(home, ".subrouter")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("errors wrote state while probing local authority: %v", err)
+	}
+}
+
+func TestErrorsCommandRequiresSelectingTheLocalDaemon(t *testing.T) {
+	home := errorsCommandHome(t)
+	store := accounts.DefaultCodexStoreForReadOnlyInspection()
+	initializeLocalDataTestStore(t, store)
+	handler := (proxy.Server{
+		AccountRef: proxy.NewAccountRef(store, nil, nil), LegacyStoreAttestation: true,
+		ErrorEvents: proxy.NewErrorEventLog("", nil),
+	}).Handler()
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		handler.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+	t.Setenv("SUBROUTER_LOCAL_BASE_URL", server.URL)
+
+	args := []string{"errors"}
+	err := runForProgram("sr", args)
+	if err == nil || !strings.Contains(err.Error(), "no Subrouter server selected") {
+		t.Errorf("errors without a selected server = %v", err)
+	}
+	if got := requests.Load(); got != 0 {
+		t.Errorf("requests to the unselected local daemon = %d", got)
+	}
+
+	t.Setenv("SUBROUTER_SERVER", "local")
+	t.Setenv("SUBROUTER_ACCOUNT_IMPORT_TOKEN", "unused-fixture")
+	t.Setenv("SUBROUTER_ACCOUNT_IMPORT_TOKEN_FILE", filepath.Join(home, "nonexistent"))
+	if err := runForProgram("sr", args); err != nil {
+		t.Fatalf("errors with the local daemon selected = %v", err)
 	}
 }
 

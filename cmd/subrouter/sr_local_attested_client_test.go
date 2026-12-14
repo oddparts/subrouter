@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"oddparts.dev/subrouter/internal/accounts"
 	"oddparts.dev/subrouter/internal/proxy"
@@ -402,11 +403,15 @@ func writeLocalStoreAuthorityHealth(t *testing.T, w http.ResponseWriter, request
 		}
 		authorityID, err := accounts.StoreAuthorityID(store.Dir)
 		if err != nil {
-			t.Fatal(err)
+			t.Error(err)
+			http.Error(w, "authority failure", http.StatusInternalServerError)
+			return
 		}
 		proof, err := accounts.ExistingStoreHandshakeResponseProof(store.Dir, nonce)
 		if err != nil {
-			t.Fatal(err)
+			t.Error(err)
+			http.Error(w, "proof failure", http.StatusInternalServerError)
+			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]string{"account_store_id": authorityID, "account_store_proof": proof})
 		return
@@ -453,23 +458,55 @@ func attachPrivateLocalTestListener(t *testing.T, server *httptest.Server, store
 		t.Fatal(err)
 	}
 	t.Setenv("SUBROUTER_LOCAL_DATA_SOCKET", socket)
+	handler := server.Config.Handler
 	if len(stores) == 1 {
-		handler := server.Config.Handler
 		store := stores[0]
-		go func() {
-			_ = http.Serve(listener, http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
-				if request.URL.Path == proxy.StoreHandshakePath {
-					writeLocalStoreAuthorityHealth(t, w, request, store, "enabled")
-					return
-				}
-				handler.ServeHTTP(w, request)
-			}))
-		}()
-	} else {
-		go func() { _ = server.Config.Serve(listener) }()
+		baseHandler := handler
+		handler = http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+			if request.URL.Path == proxy.StoreHandshakePath {
+				writeLocalStoreAuthorityHealth(t, w, request, store, "enabled")
+				return
+			}
+			baseHandler.ServeHTTP(w, request)
+		})
 	}
+	baseCtx, cancelBase := context.WithCancel(context.Background())
+	var mu sync.Mutex
+	var closing bool
+	var active sync.WaitGroup
+	localServer := &http.Server{
+		BaseContext: func(net.Listener) context.Context { return baseCtx },
+		ConnContext: server.Config.ConnContext,
+		ErrorLog:    server.Config.ErrorLog,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+			mu.Lock()
+			if closing {
+				mu.Unlock()
+				http.Error(w, "listener closing", http.StatusServiceUnavailable)
+				return
+			}
+			active.Add(1)
+			mu.Unlock()
+			defer active.Done()
+			handler.ServeHTTP(w, request)
+		}),
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = localServer.Serve(listener)
+	}()
 	t.Cleanup(func() {
-		_ = listener.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = localServer.Shutdown(ctx)
+		mu.Lock()
+		closing = true
+		mu.Unlock()
+		cancelBase()
+		_ = localServer.Close()
+		<-done
+		active.Wait()
 		_ = os.Remove(socket)
 	})
 	return socket
@@ -486,5 +523,51 @@ func initializeLocalDataTestStore(t *testing.T, store accounts.CodexStore) {
 	}
 	if _, err := accounts.StoreAuthorityProof(store.Dir, strings.Repeat("00", 32)); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestAttachPrivateLocalTestListenerDrainsActiveRequestsBeforeCleanup(t *testing.T) {
+	var handlerFinished atomic.Bool
+	var storeErr atomic.Value
+	entered := make(chan struct{})
+	clientDone := make(chan struct{})
+	defer func() { <-clientDone }()
+
+	t.Run("subtest", func(t *testing.T) {
+		store := accounts.CodexStore{Dir: filepath.Join(t.TempDir(), "accounts")}
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+			close(entered)
+			time.Sleep(50 * time.Millisecond)
+			if _, err := accounts.ExistingStoreHandshakeResponseProof(store.Dir, strings.Repeat("00", 32)); err != nil {
+				storeErr.Store(err)
+			}
+			handlerFinished.Store(true)
+			_, _ = io.WriteString(w, "ok")
+		}))
+		defer server.Close()
+		socket := attachPrivateLocalTestListener(t, server, store)
+
+		client := &http.Client{
+			Transport: &http.Transport{
+				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+					return (&net.Dialer{}).DialContext(ctx, "unix", socket)
+				},
+			},
+		}
+		defer client.CloseIdleConnections()
+		go func() {
+			defer close(clientDone)
+			resp, err := client.Get("http://localhost/slow")
+			if err == nil {
+				resp.Body.Close()
+			}
+		}()
+		<-entered
+	})
+	if !handlerFinished.Load() {
+		t.Fatal("cleanup returned before active listener request finished")
+	}
+	if err, _ := storeErr.Load().(error); err != nil {
+		t.Fatalf("store directory became unavailable before request drained: %v", err)
 	}
 }

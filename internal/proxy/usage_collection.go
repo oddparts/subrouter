@@ -154,6 +154,10 @@ func (r *AccountRef) claimUsageCollection(account accounts.Account, resources ..
 		}
 		if resource == "messages_probe" {
 			record.ClaimCredentialKey = credentialKey
+			// A prior credential failure must not let rotation bypass this retry.
+			if record.Meta.Failure != nil && record.Meta.Failure.Kind == "authentication" {
+				record.Meta.Failure = nil
+			}
 		}
 		record.Meta.AttemptedAt = now
 		record.Meta.NextAttemptAt = now.Add(usageCollectionDelay(account, nil))

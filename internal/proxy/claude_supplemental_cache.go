@@ -141,19 +141,8 @@ func (r *AccountRef) cachedClaudeSupplementalWithObservation(account accounts.Ac
 	r.usageWindowsMu.Lock()
 	defer r.usageWindowsMu.Unlock()
 	cached, ok := r.claudeSupplemental[claudeSupplementalCacheKey(account)]
-	if !ok || !claudeSupplementalFreshEnough(cached, now) {
+	if !ok || !claudeSupplementalFreshEnough(cached, now) || !claudeQuotaWindowsReusable(cached.windows, now) {
 		return nil, time.Time{}, false
-	}
-	for _, window := range cached.windows {
-		if window.UsedPercent >= 100 && window.ResetAt.IsZero() {
-			// Exhaustion with an unknown reset has no defensible cache lifetime.
-			// Request fresh evidence at the next ordinary quota refresh.
-			return nil, time.Time{}, false
-		}
-		if !window.ResetAt.IsZero() && !now.Before(window.ResetAt) {
-			// A quota reset invalidates previously observed utilization.
-			return nil, time.Time{}, false
-		}
 	}
 	// A successful empty probe also counts; it prevents needless periodic
 	// retries when Anthropic returned no supplementary headers.
@@ -168,6 +157,20 @@ func (r *AccountRef) cachedClaudeSupplementalWithObservation(account accounts.Ac
 		}
 	}
 	return copyOfWindows, cached.at, true
+}
+
+func claudeQuotaWindowsReusable(windows []accounts.UsageWindow, now time.Time) bool {
+	for _, window := range windows {
+		// Exhaustion without a reset and observations from before a reset expire here.
+		if window.ResetAt.IsZero() {
+			if window.UsedPercent >= 100 {
+				return false
+			}
+		} else if !now.Before(window.ResetAt) {
+			return false
+		}
+	}
+	return true
 }
 
 func (r *AccountRef) rememberClaudeSupplemental(account accounts.Account, windows []accounts.UsageWindow) {

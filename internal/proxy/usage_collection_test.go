@@ -212,6 +212,40 @@ func TestMessagesRetryAfterFencesReplacementClaims(t *testing.T) {
 	}
 }
 
+func TestMessagesRetryAfterSurvivesRotationDuringAuthRetry(t *testing.T) {
+	ref := usageCollectionTestRef(t)
+	now := time.Now()
+	ref.collectionNow = func() time.Time { return now }
+	original := probeAccount()
+	current := original
+	current.Token = "rotated"
+
+	claim, err := ref.claimUsageCollection(original, "messages_probe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	failure := ref.completeUsageCollection(claim, original, nil, errors.New("401 Unauthorized"))
+	now = failure.NextAttemptAt
+	retry, err := ref.claimUsageCollection(original, "messages_probe")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ref.migrateUsageCredentialState(original, current)
+	now = now.Add(time.Second)
+	var deferred *usageCollectionDeferred
+	if _, err := ref.claimUsageCollection(current, "messages_probe"); !errors.As(err, &deferred) {
+		t.Errorf("rotated credential bypassed the active Messages claim: %v", err)
+	}
+	retry.providerRetryAt = now.Add(time.Hour)
+	ref.completeUsageCollection(retry, original, nil, nil)
+	_, err = ref.claimUsageCollection(current, "messages_probe")
+	if !errors.As(err, &deferred) || !deferred.meta.NextAttemptAt.Equal(retry.providerRetryAt) ||
+		deferred.meta.RetrySource != "provider_header" || deferred.meta.Failure != nil {
+		t.Fatalf("rotated credential did not inherit only the Messages Retry-After: %v", err)
+	}
+}
+
 func TestRetiredCollectionNeverContactsProvider(t *testing.T) {
 	ref := NewAccountRef(accounts.CodexStore{Dir: filepath.Join(t.TempDir(), "accounts")}, nil, nil)
 	ref.optionalCollectionAllowed = func() bool { return false }

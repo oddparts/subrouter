@@ -539,9 +539,11 @@ func (r *AccountRef) claudeFableProbeWithFreshness(ctx context.Context, client *
 	claim, err := r.claimUsageCollection(account, "messages_probe")
 	if err != nil {
 		var deferred *usageCollectionDeferred
+		now := r.collectionClock()
 		if ownedClaim != nil && errors.As(err, &deferred) &&
 			claim.record.CredentialKey == usageWindowsCredentialKey(account) && deferred.meta.State == accounts.ObservationFresh &&
-			r.collectionClock().Sub(deferred.meta.ObservedAt) < min(usageWindowsTTL, usageCollectionDelay(account, claim.record.Windows)) &&
+			now.Sub(deferred.meta.ObservedAt) < min(usageWindowsTTL, usageCollectionDelay(account, claim.record.Windows)) &&
+			claudeQuotaWindowsReusable(claim.record.Windows, now) &&
 			!r.claudeSupplementalObservedAfter(account, deferred.meta.AttemptedAt) {
 			return claim.record.Windows, false, nil
 		}

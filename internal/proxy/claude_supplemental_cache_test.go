@@ -454,6 +454,31 @@ func TestDeferredClaudeMessagesProbeKeepsNewerPassiveExhaustion(t *testing.T) {
 	}
 }
 
+func TestExpiredDurableClaudeMessagesWindowIsNotReused(t *testing.T) {
+	ref := claudeCollectionTestRef(t)
+	account := probeAccount()
+	claim, err := ref.claimUsageCollection(account, "messages_probe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reset := ref.collectionClock().Add(time.Second)
+	ref.completeUsageCollection(claim, account, []accounts.UsageWindow{{
+		Name: agentclaude.FableWindowName, Feature: "fable", UsedPercent: 100, ResetAt: reset,
+	}}, nil)
+	ref.collectionNow = func() time.Time { return reset }
+
+	transport := &supplementalProbeCounter{primaryUsed: 10}
+	client := &http.Client{Transport: transport}
+	windows, fresh, err := ref.FetchUsageWindowsCached(t.Context(), client, account)
+	if err != nil || len(windows) == 0 || windows[0].UsedPercent != 10 || transport.usageCalls != 1 || transport.probeCalls != 0 {
+		t.Fatalf("expected primary usage during the Messages hold: fresh=%t usage=%d Messages=%d err=%v",
+			fresh, transport.usageCalls, transport.probeCalls, err)
+	}
+	if _, ok := fableUsageWindow(windows); ok {
+		t.Fatalf("returned Fable quota from before its reset (fresh=%t)", fresh)
+	}
+}
+
 func TestLongClaudeMessagesRetryAfterWithKnownReset(t *testing.T) {
 	account := probeAccount()
 	ref := claudeCollectionTestRef(t)

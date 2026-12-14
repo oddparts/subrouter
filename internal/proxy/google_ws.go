@@ -22,7 +22,9 @@ func (s Server) googleWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	upgrader := websocket.Upgrader{}
-	client, err := upgrader.Upgrade(w, r, nil)
+	headers := make(http.Header)
+	r = s.accountingWebSocketUpgrade(r, headers)
+	client, err := upgrader.Upgrade(w, r, headers)
 	if err != nil {
 		return
 	}
@@ -93,7 +95,10 @@ func (s Server) googleWebSocket(w http.ResponseWriter, r *http.Request) {
 		}
 		create := event
 		model := jsonString(create["model"])
+		requestID := rand.Text()
+		turn := s.newAccountingRequest(r, requestID, "websocket", model)
 		if boundModel != "" && model != "" && model != boundModel {
+			turn.finish(0, "rejected")
 			_ = writeGoogleWebSocketError(client, "model_mismatch", "A WebSocket session cannot change models")
 			continue
 		}
@@ -107,6 +112,7 @@ func (s Server) googleWebSocket(w http.ResponseWriter, r *http.Request) {
 		if previous := jsonString(create["previous_response_id"]); previous != "" {
 			prior, ok := responses[previous]
 			if !ok {
+				turn.finish(0, "rejected")
 				_ = writeGoogleWebSocketError(client, "invalid_previous_response_id", "The previous response is not available in this WebSocket session")
 				continue
 			}
@@ -130,9 +136,16 @@ func (s Server) googleWebSocket(w http.ResponseWriter, r *http.Request) {
 			id := "resp_" + nextTranscriptStreamID()
 			created, _ := json.Marshal(map[string]any{"type": "response.created", "response": map[string]any{"id": id, "object": "response", "status": "in_progress", "model": boundModel, "output": []any{}}})
 			completed, _ := json.Marshal(map[string]any{"type": "response.completed", "response": map[string]any{"id": id, "object": "response", "status": "completed", "model": boundModel, "output": []any{}}})
-			if client.WriteMessage(websocket.TextMessage, created) != nil || client.WriteMessage(websocket.TextMessage, completed) != nil {
+			if client.WriteMessage(websocket.TextMessage, created) != nil {
+				turn.finish(0, "interrupted")
 				return
 			}
+			turn.firstByte()
+			if client.WriteMessage(websocket.TextMessage, completed) != nil {
+				turn.finish(0, "interrupted")
+				return
+			}
+			turn.finish(0, "success")
 			if len(responses) >= 256 {
 				responses = make(map[string][]json.RawMessage)
 				historyBytes = 0
@@ -142,14 +155,15 @@ func (s Server) googleWebSocket(w http.ResponseWriter, r *http.Request) {
 		}
 		body, err := googleResponsesBody(create, input)
 		if err != nil {
+			turn.finish(0, "rejected")
 			_ = writeGoogleWebSocketError(client, "invalid_request", "Could not encode response.create event")
 			continue
 		}
-		ctx, cancel := context.WithCancel(r.Context())
+		ctx, cancel := context.WithCancel(withAccountingRequest(r.Context(), turn))
 		activeCancel = cancel
 		responseID := "resp_" + nextTranscriptStreamID()
-		collector := &googleWebSocketSSEWriter{conn: client, responseID: responseID}
-		collector.Header().Set("X-Subrouter-Request-ID", rand.Text())
+		collector := &googleWebSocketSSEWriter{conn: client, responseID: responseID, accounting: turn}
+		collector.Header().Set("X-Subrouter-Request-ID", requestID)
 		req := r.Clone(ctx)
 		req.Method = http.MethodPost
 		req.Body = io.NopCloser(bytes.NewReader(body))
@@ -160,6 +174,7 @@ func (s Server) googleWebSocket(w http.ResponseWriter, r *http.Request) {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
+			defer collector.finishAccounting(ctx)
 			s.googleResponses(collector, req)
 		}()
 		finished := false
@@ -170,6 +185,8 @@ func (s Server) googleWebSocket(w http.ResponseWriter, r *http.Request) {
 			case message := <-incoming:
 				if message.err != nil {
 					cancel()
+					_ = client.Close()
+					<-done
 					return
 				}
 				if message.kind != websocket.TextMessage {
@@ -265,6 +282,9 @@ type googleWebSocketSSEWriter struct {
 	buffer     []byte
 	completed  map[string]json.RawMessage
 	err        error
+	accounting *accountingRequest
+	status     int
+	outcome    string
 }
 
 func (w *googleWebSocketSSEWriter) Header() http.Header {
@@ -273,8 +293,23 @@ func (w *googleWebSocketSSEWriter) Header() http.Header {
 	}
 	return w.header
 }
-func (w *googleWebSocketSSEWriter) WriteHeader(int) {}
-func (w *googleWebSocketSSEWriter) Flush()          {}
+func (w *googleWebSocketSSEWriter) WriteHeader(status int) { w.status = status }
+func (w *googleWebSocketSSEWriter) Flush()                 {}
+
+func (w *googleWebSocketSSEWriter) finishAccounting(ctx context.Context) {
+	outcome := w.outcome
+	if outcome == "" || outcome == "interrupted" {
+		switch {
+		case ctx.Err() != nil:
+			outcome = "cancelled"
+		case w.status >= 400:
+			outcome = ""
+		default:
+			outcome = "interrupted"
+		}
+	}
+	w.accounting.finish(w.status, outcome)
+}
 
 func (w *googleWebSocketSSEWriter) Write(p []byte) (int, error) {
 	if w.err != nil {
@@ -303,12 +338,15 @@ func (w *googleWebSocketSSEWriter) Write(p []byte) (int, error) {
 			continue
 		}
 		var event map[string]json.RawMessage
+		var kind, status string
 		if json.Unmarshal(payload, &event) == nil {
+			kind = jsonString(event["type"])
 			if response, err := decodeRawObject(event["response"]); err == nil && response != nil {
 				response["id"], _ = json.Marshal(w.responseID)
 				event["response"], _ = json.Marshal(response)
 				payload, _ = json.Marshal(event)
-				if kind := jsonString(event["type"]); kind == "response.completed" || kind == "response.incomplete" || kind == "response.failed" {
+				status = jsonString(response["status"])
+				if kind == "response.completed" || kind == "response.incomplete" || kind == "response.failed" {
 					w.completed = response
 				}
 			}
@@ -316,6 +354,13 @@ func (w *googleWebSocketSSEWriter) Write(p []byte) (int, error) {
 		if err := w.conn.WriteMessage(websocket.TextMessage, payload); err != nil {
 			w.err = err
 			return 0, err
+		}
+		w.accounting.firstByte()
+		if outcome, _ := webSocketTerminalOutcome(kind, status, codexFailureNone); outcome != "" {
+			if jsonString(event["code"]) == "stream_interrupted" {
+				outcome = "interrupted"
+			}
+			w.outcome = outcome
 		}
 	}
 	return len(p), nil

@@ -80,6 +80,7 @@ func init() {
 		{"GET", "/accounts/{id}", "read", "", Server.v2Accounts},
 		{"GET", "/accounts/{id}/usage", "read", "", Server.v2Accounts},
 
+		{"GET", "/usage/events", "operator", "", Server.v2AccountingFeed},
 		{"GET", "/usage/tokens", "operator", "", Server.v2Reports},
 		{"GET", "/usage/devices", "operator", "", Server.v2Reports},
 		{"GET", "/sessions", "manage", "", Server.v2Reports},
@@ -218,6 +219,12 @@ func (s Server) v2Allowed(r *http.Request, op v2Route) bool {
 	if access, ok := r.Context().Value(v2TenantContext{}).(v2Access); ok {
 		return op.tenantAllowed(access.key)
 	}
+	if op.path == "/usage/events" && s.accountingExportPool(r) != "" {
+		return true
+	}
+	if op.path == "/diagnostics/metrics" && matchesConfiguredBearerToken(r, s.MetricsToken, "") {
+		return true
+	}
 	switch op.permission {
 	case "pool":
 		return s.localProxyAuthorized(r)
@@ -352,5 +359,7 @@ func (s Server) serveV2(w http.ResponseWriter, r *http.Request, op v2Route) {
 		}
 	}
 	r = r.WithContext(context.WithValue(r.Context(), v2CursorStore{}, s.v2IDs))
+	w, r, endAccounting := s.beginAccountingHTTP(w, r, op.api)
+	defer endAccounting()
 	op.handle(s, w, r)
 }

@@ -130,7 +130,7 @@ func (l *webSocketUpstreamLink) send(body []byte) error {
 
 // A peer that stops reading must not hold the link lock past the retry
 // budget, or prevent disconnect cleanup from acquiring that lock.
-func (l *webSocketUpstreamLink) sendContext(ctx context.Context, body []byte) error {
+func (l *webSocketUpstreamLink) sendContext(ctx context.Context, body []byte, beforeSend func()) error {
 	interrupted := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {
 		_ = l.current().Close()
@@ -153,6 +153,9 @@ func (l *webSocketUpstreamLink) sendContext(ctx context.Context, body []byte) er
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetWriteDeadline(deadline)
 		defer conn.SetWriteDeadline(time.Time{})
+	}
+	if beforeSend != nil {
+		beforeSend()
 	}
 	err := conn.WriteMessage(websocket.TextMessage, body)
 	if ctx.Err() != nil {
@@ -304,6 +307,7 @@ func (s Server) retryCodexWebSocketTurn(ctx context.Context, link *webSocketUpst
 	if body == nil || link.redial == nil {
 		return false
 	}
+	retryReason := modelState.accounting.prepareRetry()
 	chained := codexWebSocketCreateChained(body)
 	if policy := modelState.sameAccountRetry; policy != nil && !policy.unbounded {
 		modelState.mu.RLock()
@@ -353,7 +357,8 @@ func (s Server) retryCodexWebSocketTurn(ctx context.Context, link *webSocketUpst
 				return false
 			}
 		}
-		if err := link.sendContext(ctx, body); err != nil {
+		if err := link.sendContext(ctx, body, func() { modelState.accounting.retry(retryReason) }); err != nil {
+			retryReason = modelState.accounting.prepareRetry()
 			connAlive = false
 			continue
 		}

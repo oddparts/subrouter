@@ -34,6 +34,7 @@ import (
 
 	"github.com/gorilla/websocket"
 	accountpkg "oddparts.dev/subrouter/account"
+	"oddparts.dev/subrouter/internal/accounting"
 	"oddparts.dev/subrouter/internal/accounts"
 	agentantigravity "oddparts.dev/subrouter/internal/agents/antigravity"
 	agentclaude "oddparts.dev/subrouter/internal/agents/claude"
@@ -42,6 +43,7 @@ import (
 	agentqwen "oddparts.dev/subrouter/internal/agents/qwen"
 	"oddparts.dev/subrouter/internal/agents/qwensubscription"
 	"oddparts.dev/subrouter/internal/buildversion"
+	"oddparts.dev/subrouter/internal/tenant"
 	"oddparts.dev/subrouter/internal/transcript"
 	"oddparts.dev/subrouter/selectacct"
 	"oddparts.dev/subrouter/session"
@@ -160,7 +162,13 @@ type Server struct {
 	CacheFlight *singleFlight
 	// TokenUsage counts tokens per hour, account, model, and client. Nil
 	// disables accounting.
-	TokenUsage *TokenUsageRecorder
+	TokenUsage            *TokenUsageRecorder
+	Accounting            *accounting.Recorder
+	AccountingPool        string
+	AccountingTenants     *tenant.Registry
+	AccountingExportToken string
+	AccountingExportPool  string
+	MetricsToken          string
 	// ErrorEvents records failed upstream attempts with the account pool
 	// state at that moment. Nil disables recording.
 	ErrorEvents *ErrorEventLog
@@ -494,6 +502,7 @@ func (l *Lifecycle) Status() map[string]any {
 }
 
 type AccountRef struct {
+	accounting          atomic.Pointer[quotaAccounting]
 	collectionLifecycle atomic.Pointer[Lifecycle]
 	// sweepRotation advances once per usage/score sweep to rotate the spawn
 	// order of fetch goroutines across sweeps.
@@ -2109,6 +2118,7 @@ func (r *AccountRef) RefreshUsageStatusSnapshotFromWindows(scores ...selectacct.
 	}
 	r.usageStatusMu.Unlock()
 	if len(rows) > 0 {
+		r.observeAccountingUsage(rows)
 		r.persistUsageStatusSnapshot(rows)
 	}
 }
@@ -2159,6 +2169,7 @@ func (r *AccountRef) runUsageStatusSweep(ctx context.Context, sweep *usageStatus
 	result := append([]AccountUsageStatus(nil), sweep.result...)
 	r.usageStatusMu.Unlock()
 	if persist {
+		r.observeAccountingUsage(result)
 		r.persistUsageStatusSnapshot(result)
 		if sweep.apply != nil {
 			sweep.apply(result)
@@ -3080,6 +3091,12 @@ func (s Server) initHandler() Server {
 		s.v2IDs = newV2Identities(dir)
 	}
 	s.initV2()
+	if s.AccountingPool == "" {
+		s.AccountingPool = "default"
+	}
+	if s.Accounting != nil && s.AccountRef != nil {
+		s.AccountRef.accounting.CompareAndSwap(nil, &quotaAccounting{recorder: s.Accounting, pool: s.AccountingPool, ids: s.v2IDs})
+	}
 	if s.claudeCode == nil {
 		s.claudeCode = newClaudeCodeState()
 	}
@@ -3171,7 +3188,7 @@ func (s Server) Handler() http.Handler {
 	mux.HandleFunc("/bedrock", http.NotFound)
 	mux.HandleFunc("/bedrock/", http.NotFound)
 	mux.HandleFunc("/", s.serveLegacyProvider)
-	return s.Traffic.trafficCounted(rejectRetiredLeases(guardV2(mux)))
+	return s.restrictTelemetry(s.Traffic.trafficCounted(rejectRetiredLeases(guardV2(mux))))
 }
 
 func (s Server) registerOperations(mux *http.ServeMux) {
@@ -6194,6 +6211,8 @@ func (s Server) serveProvider(w http.ResponseWriter, r *http.Request, provider a
 		return
 	}
 
+	w, r, endAccounting := s.beginAccountingHTTP(w, r, "")
+	defer endAccounting()
 	agentType := session.ExtractAgentType(r)
 	if claudeCodeMode {
 		var finish func()
@@ -6472,6 +6491,10 @@ func (s Server) dispatchProvider(w http.ResponseWriter, r *http.Request, request
 		ensureCodexCatalogClientVersion(proxyRequest, account)
 	}
 	session.StripSubrouterHeaders(proxyRequest.Header)
+	wireModel := ""
+	if accountingRequestFrom(proxyRequest.Context()) != nil {
+		wireModel = session.AccountingModel(proxyRequest, s.MaxBodyBytes)
+	}
 	proxyRequest.Header.Del("X-Subrouter-Preferred-Account-ID")
 	// Every outbound attempt (retries, replays, fallbacks, catalog pages)
 	// is cloned from proxyRequest, so this covers all of them.
@@ -6503,7 +6526,7 @@ func (s Server) dispatchProvider(w http.ResponseWriter, r *http.Request, request
 			return
 		}
 	}
-	transcriptRequestID := nextTranscriptRequestID()
+	transcriptRequestID := accountingTranscriptID(r.Context())
 	s.recordHTTPMeta(proxyRequest, transcriptRequestID, transcriptClientName(r), sessionAgentType, sessionID, userEmail, account, upstream)
 	if retryPost && postReplayable {
 		s.recordReplayableRequestBody(proxyRequest, transcriptRequestID, sessionAgentType, sessionID)
@@ -6542,11 +6565,12 @@ func (s Server) dispatchProvider(w http.ResponseWriter, r *http.Request, request
 		// the account the request is addressed to, the shared retry budget
 		// and the buffered body.
 		attempt := &upstreamAttempt{
-			server:    &s,
-			provider:  requestProvider,
-			agent:     sessionAgentType,
-			session:   sessionID,
-			userEmail: userEmail,
+			requestModel: wireModel,
+			server:       &s,
+			provider:     requestProvider,
+			agent:        sessionAgentType,
+			session:      sessionID,
+			userEmail:    userEmail,
 			// Keep the client path, before the initially selected account's
 			// auth-mode rewrite, so a mixed-auth retry can derive its own path.
 			path:      r.URL.Path,
@@ -6624,20 +6648,21 @@ func (s Server) dispatchProvider(w http.ResponseWriter, r *http.Request, request
 	} else {
 		// Non-replayable requests bypass the retry stack, so give their
 		// single physical attempt the same response-lifetime accounting.
-		addressed := accounts.Account{ID: account.ID, Provider: account.Provider}
-		if r.Context().Value(piEligibilityKey{}) != nil {
+		addressed := accounts.Account{ID: account.ID, Provider: account.Provider, AuthMode: account.AuthMode}
+		if s.Accounting != nil || r.Context().Value(piEligibilityKey{}) != nil {
 			addressed.CredentialVersion = account.CredentialIdentity()
 		}
 		transport = inflightAttemptTransport{
 			base: transport,
 			attempt: &upstreamAttempt{
-				server:    &s,
-				provider:  requestProvider,
-				agent:     sessionAgentType,
-				session:   sessionID,
-				path:      r.URL.Path,
-				poolModel: requestPoolModel,
-				account:   addressed,
+				requestModel: wireModel,
+				server:       &s,
+				provider:     requestProvider,
+				agent:        sessionAgentType,
+				session:      sessionID,
+				path:         r.URL.Path,
+				poolModel:    requestPoolModel,
+				account:      addressed,
 			},
 		}
 	}
@@ -7007,6 +7032,9 @@ func (s Server) proxyWebSocket(w http.ResponseWriter, r *http.Request, account a
 	if response != nil {
 		responseHeader = cloneWebSocketResponseHeaders(response.Header)
 	}
+	if turnScoped {
+		r = s.accountingWebSocketUpgrade(r, responseHeader)
+	}
 	clientConn, err := upgrader.Upgrade(w, r, responseHeader)
 	if err != nil {
 		return
@@ -7032,6 +7060,10 @@ func (s Server) proxyWebSocket(w http.ResponseWriter, r *http.Request, account a
 		autonomousRetrying: autonomousRetry && account.Provider == accounts.ProviderCodex,
 	}
 	defer modelState.releaseReplayBodies()
+	if turnScoped {
+		modelState.accounting = s.newWebSocketAccounting(r, account, poolModel)
+		defer modelState.accounting.close()
+	}
 	if turnScoped && s.Lifecycle != nil {
 		modelState.retirement = newWebSocketRetirement(s.Lifecycle)
 	}
@@ -7177,6 +7209,7 @@ func cloneWebSocketResponseHeaders(headers http.Header) http.Header {
 type webSocketModelState struct {
 	retirement *webSocketRetirement
 	admission  *webSocketTurnAdmission
+	accounting *webSocketAccounting
 	mu         sync.RWMutex
 	model      string
 	pending    []string
@@ -7474,16 +7507,21 @@ func codexWebSocketResponseFinished(body []byte) bool {
 
 func (s Server) copyWebSocketMessages(ctx context.Context, provider accounts.Provider, agentType, sessionID, userEmail, accountID, poolModel string, modelState *webSocketModelState, direction string, client *websocket.Conn, link *webSocketUpstreamLink) {
 	terminalDelivered := false
+	observedTurn := false
+	var sending *webSocketAccountingTurn
 	observeMessage := func(messageType int, body []byte) error {
 		if modelState.realtime {
 			return nil
 		}
 		if messageType == websocket.TextMessage && direction == "client_to_upstream" && provider == accounts.ProviderCodex {
 			if model, create := codexWebSocketRequestModelEvent(body); create && modelState.admission != nil {
+				requestedModel := model
 				if model == "" {
 					model = modelState.current()
 				}
+				sending = modelState.accounting.begin(requestedModel, model)
 				if err := modelState.admission.begin(ctx, model); err != nil {
+					sending.reject(err)
 					return err
 				}
 			}
@@ -7494,6 +7532,7 @@ func (s Server) copyWebSocketMessages(ctx context.Context, provider accounts.Pro
 			if provider == accounts.ProviderCodex && !codexChatGPTModelUnsupportedJSON(body) {
 				failureClass = codexTurnFailureClass(body)
 			}
+			observedTurn = modelState.accounting.observe(body, failureClass)
 			capacityEvent := func(outcome string, attempts int) {
 				advisedBody, advised := codexCapacityClientRetryAdvice(body)
 				s.recordCodexCapacityEvent(CodexCapacityEvent{
@@ -7659,6 +7698,8 @@ func (s Server) copyWebSocketMessages(ctx context.Context, provider accounts.Pro
 		}
 	}
 	for {
+		sending = nil
+		observedTurn = false
 		src, dst := client, link.current()
 		openWriter := func(messageType int) (io.WriteCloser, error) { return link.openWriter(messageType) }
 		if !toUpstream {
@@ -7677,14 +7718,26 @@ func (s Server) copyWebSocketMessages(ctx context.Context, provider accounts.Pro
 		}
 		var err error
 		if clientMessages != nil {
-			err = s.forwardQueuedWebSocketMessage(ctx, agentType, sessionID, clientMessages, link, observeMessage)
+			err = s.forwardQueuedWebSocketMessage(ctx, agentType, sessionID, clientMessages, link, observeMessage, func() { sending.dispatch() })
 			if errors.Is(err, context.Canceled) {
 				err = clientMessages.failure()
 			}
 		} else {
 			err = s.forwardWebSocketMessage(ctx, agentType, sessionID, direction, src, openWriter, observeMessage)
 		}
+		if observedTurn && err == nil {
+			modelState.accounting.firstByte()
+		}
+		if terminalDelivered {
+			modelState.accounting.complete(err == nil)
+		}
 		if err != nil {
+			if toUpstream {
+				sending.writeFailed(ctx)
+				if clientMessages != nil {
+					modelState.accounting.noteClientError(clientMessages.failure())
+				}
+			}
 			if toUpstream && admissionRejected(err) {
 				retryAfter := max(minAdmissionRetryAfter, admissionRetryAfterSeconds(err))
 				_ = client.WriteControl(websocket.CloseMessage,
@@ -7728,7 +7781,7 @@ func (s Server) copyWebSocketMessages(ctx context.Context, provider accounts.Pro
 	}
 }
 
-func (s Server) forwardQueuedWebSocketMessage(ctx context.Context, agentType, sessionID string, q *webSocketClientMessages, link *webSocketUpstreamLink, observe func(int, []byte) error) error {
+func (s Server) forwardQueuedWebSocketMessage(ctx context.Context, agentType, sessionID string, q *webSocketClientMessages, link *webSocketUpstreamLink, observe func(int, []byte) error, beforeSend func()) error {
 	var message webSocketQueuedMessage
 	select {
 	case queued, ok := <-q.messages:
@@ -7760,6 +7813,7 @@ func (s Server) forwardQueuedWebSocketMessage(ctx context.Context, agentType, se
 	if err != nil {
 		return err
 	}
+	beforeSend()
 	_, writeErr := writer.Write(message.body)
 	closeErr := writer.Close()
 	if writeErr != nil {

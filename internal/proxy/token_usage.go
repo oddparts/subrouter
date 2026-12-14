@@ -85,24 +85,29 @@ type tokenUsage struct {
 
 // tokenUsageWire covers OpenAI, Anthropic and Gemini token counts.
 type tokenUsageWire struct {
-	PromptTokenCount         *int64                  `json:"promptTokenCount"`
-	CandidatesTokenCount     *int64                  `json:"candidatesTokenCount"`
-	ThoughtsTokenCount       *int64                  `json:"thoughtsTokenCount"`
-	CachedContentTokenCount  *int64                  `json:"cachedContentTokenCount"`
-	InputTokens              *int64                  `json:"input_tokens"`
-	OutputTokens             *int64                  `json:"output_tokens"`
-	CacheReadInputTokens     *int64                  `json:"cache_read_input_tokens"`
-	CacheCreationInputTokens *int64                  `json:"cache_creation_input_tokens"`
-	InputTokensDetails       *tokenUsageInputDetails `json:"input_tokens_details"`
-	OutputTokensDetails      *struct {
-		ReasoningTokens int64 `json:"reasoning_tokens"`
+	PromptTokenCount         *int64 `json:"promptTokenCount"`
+	CandidatesTokenCount     *int64 `json:"candidatesTokenCount"`
+	ThoughtsTokenCount       *int64 `json:"thoughtsTokenCount"`
+	CachedContentTokenCount  *int64 `json:"cachedContentTokenCount"`
+	InputTokens              *int64 `json:"input_tokens"`
+	OutputTokens             *int64 `json:"output_tokens"`
+	CacheReadInputTokens     *int64 `json:"cache_read_input_tokens"`
+	CacheCreationInputTokens *int64 `json:"cache_creation_input_tokens"`
+	CacheCreation            *struct {
+		FiveMinutes *int64 `json:"ephemeral_5m_input_tokens"`
+		OneHour     *int64 `json:"ephemeral_1h_input_tokens"`
+	} `json:"cache_creation"`
+	InputTokensDetails  *tokenUsageInputDetails `json:"input_tokens_details"`
+	OutputTokensDetails *struct {
+		ReasoningTokens *int64 `json:"reasoning_tokens"`
 	} `json:"output_tokens_details"`
 	PromptTokens            *int64                  `json:"prompt_tokens"`
 	CompletionTokens        *int64                  `json:"completion_tokens"`
 	PromptTokensDetails     *tokenUsageInputDetails `json:"prompt_tokens_details"`
 	CompletionTokensDetails *struct {
-		ReasoningTokens int64 `json:"reasoning_tokens"`
+		ReasoningTokens *int64 `json:"reasoning_tokens"`
 	} `json:"completion_tokens_details"`
+	ReportedCost reportedUsageCost `json:"cost"`
 }
 
 type tokenUsageInputDetails struct {
@@ -166,8 +171,8 @@ func (w *tokenUsageWire) normalize() tokenUsage {
 			usage.CachedInputTokens = int64Value(w.PromptTokensDetails.CachedTokens)
 			usage.CacheWriteInputTokens = int64Value(w.PromptTokensDetails.CacheWriteTokens)
 		}
-		if w.CompletionTokensDetails != nil {
-			usage.ReasoningOutputTokens = w.CompletionTokensDetails.ReasoningTokens
+		if w.CompletionTokensDetails != nil && w.CompletionTokensDetails.ReasoningTokens != nil {
+			usage.ReasoningOutputTokens = *w.CompletionTokensDetails.ReasoningTokens
 		}
 		return usage
 	}
@@ -186,8 +191,8 @@ func (w *tokenUsageWire) normalize() tokenUsage {
 		usage.CachedInputTokens = int64Value(w.InputTokensDetails.CachedTokens)
 		usage.CacheWriteInputTokens = int64Value(w.InputTokensDetails.CacheWriteTokens)
 	}
-	if w.OutputTokensDetails != nil {
-		usage.ReasoningOutputTokens = w.OutputTokensDetails.ReasoningTokens
+	if w.OutputTokensDetails != nil && w.OutputTokensDetails.ReasoningTokens != nil {
+		usage.ReasoningOutputTokens = *w.OutputTokensDetails.ReasoningTokens
 	}
 	return usage
 }
@@ -195,11 +200,15 @@ func (w *tokenUsageWire) normalize() tokenUsage {
 // tokenUsageEvent is the subset of an SSE event, WebSocket message, or JSON
 // body that carries usage. Everything else in the payload is ignored.
 type tokenUsageEvent struct {
+	ID            string                 `json:"id"`
+	ResponseID    string                 `json:"responseId"`
 	Type          string                 `json:"type"`
 	Model         string                 `json:"model"`
+	ModelVersion  string                 `json:"modelVersion"`
 	Usage         *tokenUsageWire        `json:"usage"`
 	UsageMetadata *tokenUsageWire        `json:"usageMetadata"`
 	Candidates    []geminiUsageCandidate `json:"candidates"`
+	Error         json.RawMessage        `json:"error"`
 	// Object, Status and IncompleteDetails describe a non-streamed Responses
 	// body; StopReason a non-streamed Anthropic one.
 	Object            string                     `json:"object"`
@@ -209,7 +218,9 @@ type tokenUsageEvent struct {
 	Delta             json.RawMessage            `json:"delta"`
 	Choices           []tokenUsageFinishedChoice `json:"choices"`
 	Response          *struct {
+		ID                string                 `json:"id"`
 		Model             string                 `json:"model"`
+		ModelVersion      string                 `json:"modelVersion"`
 		Status            string                 `json:"status"`
 		IncompleteDetails *tokenUsageIncomplete  `json:"incomplete_details"`
 		Usage             *tokenUsageWire        `json:"usage"`
@@ -217,6 +228,7 @@ type tokenUsageEvent struct {
 		Candidates        []geminiUsageCandidate `json:"candidates"`
 	} `json:"response"`
 	Message *struct {
+		ID         string          `json:"id"`
 		Model      string          `json:"model"`
 		StopReason string          `json:"stop_reason"`
 		Usage      *tokenUsageWire `json:"usage"`
@@ -336,7 +348,8 @@ type tokenUsageAccumulator struct {
 	// without decoding; it labels a response whose usage never arrives.
 	modelHint string
 	// stop is the last stop or finish reason seen.
-	stop string
+	stop       string
+	accounting *accountingUsageEvidence
 }
 
 func (a *tokenUsageAccumulator) noteStop(reason string) {
@@ -384,7 +397,8 @@ func (a *tokenUsageAccumulator) calibrationComplete() bool {
 // usage is skipped without decoding: most SSE events are deltas, and the
 // events that echo the request (instructions, tools) are the largest.
 func (a *tokenUsageAccumulator) observeJSON(payload []byte) {
-	if !bytes.Contains(payload, []byte(`"usage"`)) && !bytes.Contains(payload, []byte(`"usageMetadata"`)) && !tokenUsageMayCarryStop(payload) {
+	if !bytes.Contains(payload, []byte(`"usage"`)) && !bytes.Contains(payload, []byte(`"usageMetadata"`)) &&
+		!tokenUsageMayCarryStop(payload) && (a.accounting == nil || !accountingMayEnd(payload)) {
 		if a.modelHint == "" {
 			a.modelHint = firstJSONStringField(payload, "model")
 		}
@@ -394,8 +408,43 @@ func (a *tokenUsageAccumulator) observeJSON(payload []byte) {
 	if json.Unmarshal(payload, &event) != nil {
 		return
 	}
-	a.noteStop(event.stopReason())
+	stop := event.stopReason()
+	if a.accounting != nil {
+		a.accounting.observeEnd(event.Type, stop)
+		if a.accounting.responseID == "" {
+			switch {
+			case event.Type == "message_start" && event.Message != nil:
+				a.accounting.responseID = event.Message.ID
+			case strings.HasPrefix(event.Type, "response.") && event.Response != nil:
+				a.accounting.responseID = event.Response.ID
+			case event.UsageMetadata != nil:
+				a.accounting.responseID = event.ResponseID
+			case event.Usage != nil:
+				a.accounting.responseID = event.ID
+			}
+		}
+		if len(event.Error) > 0 && !bytes.Equal(bytes.TrimSpace(event.Error), []byte("null")) {
+			a.accounting.terminal, a.accounting.failed = true, true
+		}
+	}
+	a.noteStop(stop)
 	wire, model := event.usageAndModel()
+	if a.accounting != nil {
+		if a.accounting.openRouter {
+			a.accounting.observeOpenRouterCost(&event)
+		}
+		a.accounting.observeUsage(event.Type, wire)
+		reported := model
+		if event.ModelVersion != "" {
+			reported = event.ModelVersion
+		}
+		if event.Response != nil && event.Response.ModelVersion != "" {
+			reported = event.Response.ModelVersion
+		}
+		if reported != "" {
+			a.accounting.model = reported
+		}
+	}
 	a.observe(event.Type, wire, model)
 }
 
@@ -407,13 +456,20 @@ func (a *tokenUsageAccumulator) observeJSON(payload []byte) {
 func (a *tokenUsageAccumulator) observeTruncated(head, tail []byte) {
 	eventType := firstJSONStringField(head, "type")
 	model := firstJSONStringField(head, "model")
-	a.noteStop(truncatedStopReason(eventType, head))
+	stop := truncatedStopReason(eventType, head)
+	a.noteStop(stop)
+	if a.accounting != nil {
+		a.accounting.observeEnd(eventType, stop)
+	}
 	marker := []byte(`"usage":`)
 	index := bytes.LastIndex(tail, marker)
 	if google := bytes.LastIndex(tail, []byte(`"usageMetadata":`)); google > index {
 		marker = []byte(`"usageMetadata":`)
 		index = google
 		a.noteStop(firstJSONStringField(tail[:index], "finishReason"))
+		if a.accounting != nil {
+			a.accounting.observeEnd("", a.stop)
+		}
 	}
 	if index < 0 {
 		a.observe(eventType, nil, model)
@@ -425,9 +481,13 @@ func (a *tokenUsageAccumulator) observeTruncated(head, tail []byte) {
 		return
 	}
 	var wire tokenUsageWire
-	if json.NewDecoder(bytes.NewReader(rest)).Decode(&wire) != nil {
+	decoder := json.NewDecoder(bytes.NewReader(rest))
+	if decoder.Decode(&wire) != nil {
 		a.observe(eventType, nil, model)
 		return
+	}
+	if a.accounting != nil && accountingUsageSuffix(rest[decoder.InputOffset():], eventType, string(marker) == `"usageMetadata":`) {
+		a.accounting.observeUsage(eventType, &wire)
 	}
 	a.observe(eventType, &wire, model)
 }
@@ -1172,6 +1232,8 @@ func WithTokenUsageClock(now func() time.Time) TokenUsageRecorderOption {
 
 // tokenUsageTurn is what one finished request adds besides its token counts.
 type tokenUsageTurn struct {
+	accounting *accountingRequest
+	attemptID  string
 	// sessionKey names the session across turns; empty skips switch
 	// accounting.
 	sessionKey string
@@ -1226,6 +1288,9 @@ func NewTokenUsageRecorder(path string, options ...TokenUsageRecorderOption) *To
 		option(recorder)
 	}
 	if recorder.path != "" {
+		if err := os.MkdirAll(filepath.Dir(recorder.path), 0700); err != nil {
+			slog.Warn("token usage directory unavailable", "error", err)
+		}
 		if err := recorder.compact(); err != nil && !errors.Is(err, os.ErrNotExist) {
 			// A damaged log must not keep the proxy from starting; usage is
 			// observability, not routing state.
@@ -1284,6 +1349,9 @@ func (t *TokenUsageRecorder) recordTurn(provider, accountID, model, client strin
 		AccountID: tokenUsageLabel(accountID, "unknown"),
 		Model:     tokenUsageLabel(strings.ToLower(model), "unknown"),
 		Client:    tokenUsageLabel(client, tokenUsageUnknownClient),
+	}
+	if turn.errorStatus == 0 && turn.accounting != nil {
+		turn.accounting.counted(turn.attemptID, provider, accountID, model, now, ok)
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -1514,9 +1582,11 @@ func (t *TokenUsageRecorder) appendRows(rows []TokenUsageRow) error {
 	}
 	t.fileMu.Lock()
 	defer t.fileMu.Unlock()
-	if err := os.MkdirAll(filepath.Dir(t.path), 0o700); err != nil {
+	lock, err := t.lockUsageFile()
+	if err != nil {
 		return err
 	}
+	defer lock.Close()
 	file, err := os.OpenFile(t.path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
@@ -1526,6 +1596,22 @@ func (t *TokenUsageRecorder) appendRows(rows []TokenUsageRow) error {
 		return err
 	}
 	return file.Close()
+}
+
+func (t *TokenUsageRecorder) lockUsageFile() (*os.File, error) {
+	lock, err := os.OpenFile(t.path+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	locked, err := lockAdmissionFile(lock, true, false)
+	if err != nil || !locked {
+		_ = lock.Close()
+		if err != nil {
+			return nil, err
+		}
+		return nil, errors.New("token usage ledger lock unavailable")
+	}
+	return lock, nil
 }
 
 // readFileLocked sums the log into one count per key, dropping rows older
@@ -1565,6 +1651,11 @@ func (t *TokenUsageRecorder) compact() error {
 	cutoff := now.Add(-tokenUsageRetention).Truncate(time.Hour).Unix()
 	t.fileMu.Lock()
 	defer t.fileMu.Unlock()
+	lock, err := t.lockUsageFile()
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	merged, err := t.readFileLocked(cutoff)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -1642,7 +1733,13 @@ func (t *TokenUsageRecorder) Rows(since time.Time) ([]TokenUsageRow, error) {
 	merged := map[tokenUsageKey]tokenUsageCounts{}
 	if t.path != "" {
 		t.fileMu.Lock()
+		lock, err := t.lockUsageFile()
+		if err != nil {
+			t.fileMu.Unlock()
+			return nil, err
+		}
 		fromFile, err := t.readFileLocked(cutoff)
+		_ = lock.Close()
 		t.fileMu.Unlock()
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return nil, err
@@ -1791,6 +1888,7 @@ func (s Server) wrapTokenUsageBody(response *http.Response, r *http.Request, req
 			model = request.requestModel
 		}
 		turn := tokenUsageTurn{
+			accounting: accountingRequestFrom(r.Context()), attemptID: accountingResponseAttemptID(response),
 			sessionKey:      request.sessionKey,
 			sessionModel:    request.sessionModel,
 			placedAccountID: request.placedAccountID,
@@ -2037,6 +2135,7 @@ func (s Server) recordWebSocketTokenUsage(provider accounts.Provider, accountID,
 		model = webSocketTurnModel(modelState, poolModel)
 	}
 	turn := tokenUsageTurn{sessionKey: sessionKey, sessionModel: webSocketTurnModel(modelState, poolModel), placedAccountID: accountID, stopReason: stop}
+	turn.accounting, turn.attemptID = modelState.accounting.count()
 	turn.ttfb, turn.ttfbOK, turn.duration, turn.durationOK = modelState.turnTiming(time.Now())
 	s.TokenUsage.recordTurn(string(provider), accountID, model, modelState.usageClient, usage, ok, turn)
 }

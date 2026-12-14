@@ -32,7 +32,8 @@ type upstreamAttempt struct {
 	// retarget derives the replacement account's own upstream path.
 	path string
 	// poolModel is the quota pool retries are scored against.
-	poolModel string
+	poolModel    string
+	requestModel string
 	// account is the account the stack was built for: the request's initial
 	// pick, with its credential version.
 	account accounts.Account

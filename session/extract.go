@@ -430,3 +430,29 @@ func canonicalThreadID(value string) string {
 	}
 	return value[:index]
 }
+
+// AccountingSession preserves the original ID without inventing a conversation for an anonymous request.
+func AccountingSession(r *http.Request, maxBodyBytes int64) (string, string) {
+	for _, header := range headerCandidates {
+		if header == "Idempotency-Key" || header == "X-Codex-Turn-State" || header == "X-Codex-Parent-Thread-ID" {
+			continue
+		}
+		if value := strings.TrimSpace(r.Header.Get(header)); value != "" {
+			return value, strings.ToLower(header)
+		}
+	}
+	for _, key := range []string{"session_id", "conversation_id", "thread_id"} {
+		if value := strings.TrimSpace(r.URL.Query().Get(key)); value != "" {
+			return value, key
+		}
+	}
+	if id := inspectRequestBody(r, maxBodyBytes).rootID; id != "" {
+		return id, "body"
+	}
+	return "", ""
+}
+
+// AccountingModel ignores model fields inside user-supplied tool data.
+func AccountingModel(r *http.Request, maxBodyBytes int64) string {
+	return inspectRequestBody(r, maxBodyBytes).rootModel
+}

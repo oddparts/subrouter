@@ -38,6 +38,21 @@ func (r *Registry) AcquireUse(id string) (*UseLock, error) {
 	return &UseLock{file: file}, nil
 }
 
+func (r *Registry) TryAcquireUse(id string) (*UseLock, bool, error) {
+	file, err := r.openUseLock(id)
+	if err != nil {
+		return nil, false, err
+	}
+	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_SH|syscall.LOCK_NB); err != nil {
+		_ = file.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	return &UseLock{file: file}, true, nil
+}
+
 func (r *Registry) TryAcquireExclusiveUse(id string) (*UseLock, bool, error) {
 	file, err := r.openUseLock(id)
 	if err != nil {

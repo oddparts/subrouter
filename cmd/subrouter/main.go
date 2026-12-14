@@ -13,12 +13,14 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 
+	"oddparts.dev/subrouter/internal/accounting"
 	"oddparts.dev/subrouter/internal/accounts"
 	agentantigravity "oddparts.dev/subrouter/internal/agents/antigravity"
 	agentclaude "oddparts.dev/subrouter/internal/agents/claude"
@@ -160,6 +162,11 @@ func runForProgram(program string, args []string) error {
 	switch args[0] {
 	case "serve":
 		return serve(args[1:])
+	case "accounting-restore":
+		if len(args) != 2 || !filepath.IsAbs(args[1]) {
+			return errors.New("usage: subrouter accounting-restore /absolute/path/to/accounting")
+		}
+		return accounting.RotateJournalEpoch(args[1])
 	case "probe":
 		return probe(args[1:])
 	case "accounts":
@@ -597,6 +604,43 @@ func serve(args []string) error {
 			}
 		}()
 	}
+	metricsToken, err := secretFromEnvironment("SUBROUTER_METRICS_TOKEN", "SUBROUTER_METRICS_TOKEN_FILE")
+	if err != nil {
+		return err
+	}
+	exportToken, err := secretFromEnvironment("SUBROUTER_EXPORT_TOKEN", "SUBROUTER_EXPORT_TOKEN_FILE")
+	if err != nil {
+		return err
+	}
+	correlationKey, err := secretFromEnvironment("SUBROUTER_CORRELATION_KEY", "SUBROUTER_CORRELATION_KEY_FILE")
+	if err != nil {
+		return err
+	}
+	telemetryKeys := []string{metricsToken, exportToken, correlationKey}
+	serviceKeys := []string{localProxyToken, *adminToken, *accountImportToken, *stackTenantKeySecret}
+	for i, secret := range telemetryKeys {
+		if secret == "" {
+			continue
+		}
+		if slices.Contains(serviceKeys, secret) || slices.Contains(telemetryKeys[:i], secret) {
+			return errors.New("telemetry credentials must be distinct from each other and service credentials")
+		}
+	}
+	var recorder *accounting.Recorder
+	if envTrue("SUBROUTER_ACCOUNTING") {
+		journal, openErr := accounting.OpenJournal(filepath.Join(filepath.Dir(*sessionPath), "accounting"), accounting.JournalOptions{})
+		if openErr != nil {
+			slog.Error("accounting journal unavailable", "error", openErr)
+		} else {
+			recorder = accounting.NewRecorder(journal)
+			recorder.SetCorrelationKey([]byte(correlationKey))
+			defer func() {
+				if err := recorder.Close(); err != nil {
+					slog.Error("accounting journal failed to close", "error", err)
+				}
+			}()
+		}
+	}
 	tokenUsage := proxy.NewTokenUsageRecorder(filepath.Join(filepath.Dir(*sessionPath), "token-usage.jsonl"))
 	// Not activeGenerationCtx: a retiring worker still finishes its streams,
 	// and their usage must keep flushing until the process exits.
@@ -612,6 +656,11 @@ func serve(args []string) error {
 		AdmissionLimits:          admissionLimits,
 		StreamDrops:              &proxy.StreamDropStats{},
 		TokenUsage:               tokenUsage,
+		Accounting:               recorder,
+		MetricsToken:             metricsToken,
+		AccountingExportToken:    exportToken,
+		AccountingTenants:        tenantRegistry,
+		AccountingExportPool:     strings.TrimSpace(os.Getenv("SUBROUTER_EXPORT_POOL")),
 		ErrorEvents:              errorEvents,
 		Traffic:                  proxy.NewTrafficStats(time.Now()),
 		ReleaseStatePath:         strings.TrimSpace(*releaseStatePath),

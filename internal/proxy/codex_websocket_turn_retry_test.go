@@ -89,7 +89,7 @@ func TestCodexWebSocketReplayWriteCancels(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- link.sendContext(ctx, []byte("replayed request")) }()
+	go func() { done <- link.sendContext(ctx, []byte("replayed request"), nil) }()
 	select {
 	case <-transport.entered:
 	case <-time.After(time.Second):
@@ -130,7 +130,7 @@ func TestCodexWebSocketCancellationInterruptsForwardedWrite(t *testing.T) {
 			if replay {
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
-				go func() { finished <- link.sendContext(ctx, []byte("replay")) }()
+				go func() { finished <- link.sendContext(ctx, []byte("replay"), nil) }()
 				cancel()
 			} else {
 				go func() { link.close(); finished <- nil }()

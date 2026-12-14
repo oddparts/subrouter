@@ -19,6 +19,15 @@ func (s Server) v2Diagnostics(w http.ResponseWriter, r *http.Request) {
 		piError(w, "", http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed")
 		return
 	}
+	if path == "/diagnostics/metrics" && matchesConfiguredBearerToken(r, s.MetricsToken, "") {
+		if s.Accounting == nil {
+			http.Error(w, "accounting unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		s.Accounting.WritePrometheus(w)
+		return
+	}
 	ids := v2DiagnosticIDs{store: s.v2IDs, accounts: s.accountListContext(r.Context()), byKey: map[string]string{}}
 	switch path {
 	case "/diagnostics/errors":
@@ -373,6 +382,7 @@ func (s Server) v2DiagnosticMetrics(w http.ResponseWriter, r *http.Request, ids 
 	}
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	_, _ = w.Write([]byte(placementPrometheusText(snapshot)))
+	s.Accounting.WritePrometheus(w)
 }
 
 func v2DiagnosticWithin(at, from, to time.Time) bool {

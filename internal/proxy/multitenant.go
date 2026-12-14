@@ -54,13 +54,19 @@ type MultiTenant struct {
 	StackLegacyKeyCutoff time.Time
 	Now                  func() time.Time
 
-	mu       sync.Mutex
-	servers  map[string]*Server
-	handlers map[string]http.Handler
+	mu         sync.Mutex
+	servers    map[string]*Server
+	handlers   map[string]http.Handler
+	usageLoops map[string]tenantTokenUsageLoop
 
 	deletionMu   sync.Mutex
 	deletions    map[string]struct{}
 	resumeDelete sync.Once
+}
+
+type tenantTokenUsageLoop struct {
+	cancel context.CancelFunc
+	done   chan struct{}
 }
 
 // Handler wraps the legacy single-tenant handler with tenant routing and the
@@ -68,7 +74,7 @@ type MultiTenant struct {
 func (m *MultiTenant) Handler(fallback http.Handler) http.Handler {
 	m.resumeDelete.Do(m.resumeTenantDeletions)
 	registry := m.v2RegistryHandler()
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return m.Base.restrictTelemetry(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if v2Path(r.URL.Path) {
 			if retiredLeaseCredential(r) {
 				tenantRequestError(w, r, "session lease credentials have been removed", http.StatusUnauthorized)
@@ -114,7 +120,7 @@ func (m *MultiTenant) Handler(fallback http.Handler) http.Handler {
 			m.reloadTenantAccounts(r.Context())
 		}
 		fallback.ServeHTTP(w, r)
-	})
+	}))
 }
 
 func splitTenantPath(path string) (key, rest string, ok bool) {
@@ -209,6 +215,7 @@ func (m *MultiTenant) serveResolvedTenant(
 		return
 	}
 	ctx := r.Context()
+	ctx = withAccountingScope(ctx, fresh.ID, freshCredential.Reference(fresh.ID))
 	if v2Path(path) || path == claudeCodeMount || strings.HasPrefix(path, claudeCodeMount+"/") {
 		ctx = context.WithValue(ctx, claudeCodeTenantKey{}, freshCredential.Hash)
 	}
@@ -348,7 +355,6 @@ func (m *MultiTenant) handlerFor(ctx context.Context, t tenant.Tenant) (http.Han
 	if err != nil {
 		return nil, err
 	}
-	handler := tenantScopedHandler(*server, t)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if existing, ok := m.handlers[t.ID]; ok {
@@ -358,9 +364,93 @@ func (m *MultiTenant) handlerFor(ctx context.Context, t tenant.Tenant) (http.Han
 		m.servers = map[string]*Server{}
 		m.handlers = map[string]http.Handler{}
 	}
+	handler := tenantScopedHandler(*server, t)
 	m.servers[t.ID] = server
 	m.handlers[t.ID] = handler
+	m.startTenantTokenUsage(t.ID, server.TokenUsage)
 	return handler, nil
+}
+
+func (m *MultiTenant) startTenantTokenUsage(id string, recorder *TokenUsageRecorder) {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	if m.usageLoops == nil {
+		m.usageLoops = map[string]tenantTokenUsageLoop{}
+	}
+	m.usageLoops[id] = tenantTokenUsageLoop{cancel: cancel, done: done}
+	go func() {
+		defer func() {
+			m.mu.Lock()
+			if loop, ok := m.usageLoops[id]; ok && loop.done == done {
+				delete(m.usageLoops, id)
+			}
+			m.mu.Unlock()
+			close(done)
+		}()
+		ticker := time.NewTicker(tokenUsageFlushInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				active, _ := m.flushTenantTokenUsage(id, recorder)
+				if !active {
+					return
+				}
+			}
+		}
+	}()
+}
+
+func (m *MultiTenant) flushTenantTokenUsage(id string, recorder *TokenUsageRecorder) (bool, error) {
+	if m.Registry == nil || recorder == nil {
+		return false, nil
+	}
+	useLock, acquired, err := m.Registry.TryAcquireUse(id)
+	if err != nil {
+		return true, err
+	}
+	if !acquired {
+		return true, nil
+	}
+	defer useLock.Close()
+	tenants, err := m.Registry.List()
+	if err != nil {
+		return true, err
+	}
+	for _, t := range tenants {
+		if t.ID == id {
+			if t.Retired {
+				return false, nil
+			}
+			return true, recorder.Flush()
+		}
+	}
+	return false, nil
+}
+
+func (m *MultiTenant) stopTenantTokenUsage(id string, deleting bool) error {
+	m.mu.Lock()
+	loop, hasLoop := m.usageLoops[id]
+	delete(m.usageLoops, id)
+	var recorder *TokenUsageRecorder
+	if server := m.servers[id]; server != nil {
+		recorder = server.TokenUsage
+	}
+	m.mu.Unlock()
+	if hasLoop {
+		loop.cancel()
+		<-loop.done
+	}
+	if recorder != nil {
+		if deleting {
+			return recorder.Flush()
+		}
+		_, err := m.flushTenantTokenUsage(id, recorder)
+		return err
+	}
+	return nil
 }
 
 // newTenantServer instantiates the existing single-tenant Server machinery
@@ -417,7 +507,10 @@ func (m *MultiTenant) newTenantServer(ctx context.Context, t tenant.Tenant) (*Se
 		GeminiUpstream:      m.Base.GeminiUpstream,
 		GeminiPaidFallback:  m.Base.GeminiPaidFallback,
 		Transport:           m.Base.Transport, Logger: m.Base.Logger,
-		MaxBodyBytes: m.Base.MaxBodyBytes, UsageScoreTTL: m.Base.UsageScoreTTL,
+		Accounting:     m.Base.Accounting,
+		AccountingPool: "tenant/" + t.ID,
+		TokenUsage:     NewTokenUsageRecorder(filepath.Join(dir, "token-usage.jsonl")),
+		MaxBodyBytes:   m.Base.MaxBodyBytes, UsageScoreTTL: m.Base.UsageScoreTTL,
 		AdmissionLimits: append([]AdmissionLimit(nil), m.Base.AdmissionLimits...),
 		ReadyCheck:      m.Base.ReadyCheck, Lifecycle: m.Base.Lifecycle,
 		RefreshAccountFn: m.Base.RefreshAccountFn,
@@ -643,6 +736,9 @@ func (m *MultiTenant) scheduleTenantDeletion(id string) {
 }
 
 func (m *MultiTenant) deleteRetiredTenant(id string) (bool, error) {
+	if err := m.stopTenantTokenUsage(id, true); err != nil {
+		return false, fmt.Errorf("flush tenant token usage: %w", err)
+	}
 	if m.TranscriptDir != "" {
 		// Write out the tenant's buffered transcript events first, so none
 		// land after the directory is removed.
@@ -659,18 +755,25 @@ func (m *MultiTenant) deleteRetiredTenant(id string) (bool, error) {
 	return m.Registry.DeleteRetired(id)
 }
 
-// CloseTranscripts flushes and closes every instantiated tenant's transcript
-// recorder. Shutdown calls it after the HTTP server has drained.
+// CloseTranscripts flushes tenant usage and transcripts after HTTP requests drain.
 func (m *MultiTenant) CloseTranscripts() error {
 	m.mu.Lock()
-	recorders := make([]*transcript.Recorder, 0, len(m.servers))
-	for _, server := range m.servers {
-		recorders = append(recorders, server.Transcripts)
+	ids := make([]string, 0, len(m.servers))
+	for id := range m.servers {
+		ids = append(ids, id)
 	}
 	m.mu.Unlock()
 	var errs []error
-	for _, recorder := range recorders {
-		errs = append(errs, recorder.Close())
+	for _, id := range ids {
+		if err := m.stopTenantTokenUsage(id, false); err != nil {
+			errs = append(errs, fmt.Errorf("flush tenant token usage: %w", err))
+		}
+		m.mu.Lock()
+		server := m.servers[id]
+		m.mu.Unlock()
+		if server != nil && server.Transcripts != nil {
+			errs = append(errs, server.Transcripts.Close())
+		}
 	}
 	return errors.Join(errs...)
 }
@@ -679,6 +782,7 @@ func (m *MultiTenant) forgetTenant(id string) {
 	m.mu.Lock()
 	delete(m.servers, id)
 	delete(m.handlers, id)
+	delete(m.usageLoops, id)
 	m.mu.Unlock()
 }
 

@@ -781,7 +781,9 @@
             "description": "Use cached model and quota observations only. Without pool access this is always enabled.",
             "schema": {
               "type": "string",
-              "enum": ["1"]
+              "enum": [
+                "1"
+              ]
             }
           },
           {
@@ -825,6 +827,88 @@
         "responses": {
           "200": {
             "$ref": "#/components/responses/AccountUsage"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/usage/events": {
+      "get": {
+        "summary": "Replay durable usage accounting events for a single pool",
+        "description": "Requires server administration access or a server-configured export key for the selected pool. Operators can see installation-wide positions and retention times. Exporters resume with the opaque cursor and receive detailed coverage gaps for their pool.\n\nThe first read with `to` freezes the upper position. A tail read returns a cursor even after an empty page. Save the cursor after committing the page to your store. Deduplicate by `source_id`, `pool_id`, and `event_id`. Each response is limited to 1 MiB.",
+        "x-permission": "operator",
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "adminHeader": []
+          },
+          {
+            "accountingExport": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "query",
+            "name": "pool_id",
+            "description": "Omit to use the cursor pool, the exporter credential's pool, or the default pool for an operator bootstrap.",
+            "schema": {
+              "type": "string",
+              "pattern": "^(default|tenant/[a-z0-9._-]{1,128})$"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/From",
+            "description": "Inclusive lower bound on commit time"
+          },
+          {
+            "$ref": "#/components/parameters/To",
+            "description": "Exclusive upper bound on commit time"
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "description": "Authenticated and encrypted continuation bound to the pool, authorization scope, time range, and export epoch. Resume with the same scope. The cursor carries the original time filters.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/Limit"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Accounting events and coverage",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccountingEventPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "410": {
+            "description": "History expired or the export epoch changed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccountingReplayExpired"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/RetryError"
           },
           "default": {
             "$ref": "#/components/responses/Error"
@@ -1647,7 +1731,7 @@
     },
     "/diagnostics/metrics": {
       "get": {
-        "summary": "Prometheus placement counters",
+        "summary": "Prometheus placement and accounting metrics",
         "x-permission": "operator",
         "responses": {
           "200": {
@@ -1656,7 +1740,18 @@
           "default": {
             "$ref": "#/components/responses/Error"
           }
-        }
+        },
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "adminHeader": []
+          },
+          {
+            "metricsScrape": []
+          }
+        ]
       }
     },
     "/diagnostics/transcript-stats": {
@@ -1874,6 +1969,21 @@
       "bearer": {
         "type": "http",
         "scheme": "bearer"
+      },
+      "adminHeader": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-Subrouter-Admin-Token"
+      },
+      "accountingExport": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Read-only accounting export credential for one pool"
+      },
+      "metricsScrape": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Only the bounded accounting metrics on the scrape endpoint"
       }
     },
     "parameters": {
@@ -3605,6 +3715,261 @@
           }
         },
         "additionalProperties": true
+      },
+      "AccountingEvent": {
+        "type": "object",
+        "required": [
+          "schema_version",
+          "event_id",
+          "type",
+          "source_id",
+          "pool_id",
+          "observed_at",
+          "committed_at"
+        ],
+        "properties": {
+          "schema_version": {
+            "const": 1
+          },
+          "event_id": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string"
+          },
+          "source_id": {
+            "type": "string"
+          },
+          "pool_id": {
+            "type": "string"
+          },
+          "observed_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "committed_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "request_id": {
+            "type": "string"
+          },
+          "attempt_id": {
+            "type": "string"
+          },
+          "account_id": {
+            "$ref": "#/components/schemas/AccountID"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "count_rule": {
+            "type": "string"
+          },
+          "bucket_start": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "missing_usage": {
+            "type": "boolean"
+          },
+          "key_id": {
+            "type": "string"
+          },
+          "session_ref": {
+            "type": "string"
+          },
+          "session_source": {
+            "type": "string"
+          },
+          "client_request_ref": {
+            "type": "string"
+          },
+          "provider_request_ref": {
+            "type": "string"
+          },
+          "provider_response_ref": {
+            "type": "string"
+          },
+          "trace_id": {
+            "type": "string"
+          },
+          "parent_span_id": {
+            "type": "string"
+          },
+          "connection_id": {
+            "type": "string"
+          },
+          "requested_model": {
+            "type": "string"
+          },
+          "protocol": {
+            "type": "string"
+          },
+          "outcome": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "attempt": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "status": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "counted_calls": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "duration_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "ttfb_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "complete": {
+            "type": "boolean"
+          },
+          "usage": {
+            "$ref": "#/components/schemas/AccountingUsage"
+          },
+          "cost": {
+            "$ref": "#/components/schemas/AccountingCost"
+          },
+          "quota": {
+            "$ref": "#/components/schemas/AccountingQuota"
+          }
+        },
+        "additionalProperties": true
+      },
+      "AccountingCoverageGap": {
+        "type": "object",
+        "required": [
+          "reason",
+          "dropped"
+        ],
+        "properties": {
+          "reason": {
+            "type": "string"
+          },
+          "from": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Start of an authorized gap interval"
+          },
+          "to": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "dropped": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "last_durable_position": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Last installation-wide position, visible to operators"
+          }
+        }
+      },
+      "AccountingEventPage": {
+        "type": "object",
+        "required": [
+          "data",
+          "next_cursor",
+          "earliest_available_at",
+          "as_of",
+          "complete",
+          "gaps"
+        ],
+        "properties": {
+          "data": {
+            "type": "array",
+            "maxItems": 500,
+            "items": {
+              "$ref": "#/components/schemas/AccountingEvent"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Null after the final page of a read started with to"
+          },
+          "through": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Upper committed position for this read, visible to operators"
+          },
+          "earliest_available_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Earliest retained commit time in the installation, visible to operators"
+          },
+          "as_of": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "complete": {
+            "type": "boolean",
+            "description": "No known gaps in the read range"
+          },
+          "gaps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AccountingCoverageGap"
+            }
+          }
+        }
+      },
+      "AccountingReplayExpired": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Error"
+          },
+          {
+            "type": "object",
+            "required": [
+              "earliest_available_at",
+              "gap_reason"
+            ],
+            "properties": {
+              "earliest_available_position": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "First retained installation-wide position, visible to operators"
+              },
+              "earliest_available_at": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time"
+              },
+              "gap_reason": {
+                "enum": [
+                  "history_expired",
+                  "epoch_replaced"
+                ]
+              }
+            }
+          }
+        ]
       },
       "Health": {
         "type": "object",
@@ -5457,6 +5822,163 @@
             }
           }
         ]
+      },
+      "AccountingUsage": {
+        "type": "object",
+        "properties": {
+          "input_tokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "cached_input_tokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "cache_write_input_tokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "cache_write_5m_input_tokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "cache_write_1h_input_tokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "output_tokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "reasoning_output_tokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          }
+        }
+      },
+      "AccountingCost": {
+        "type": "object",
+        "required": [
+          "kind",
+          "debits"
+        ],
+        "properties": {
+          "kind": {
+            "enum": [
+              "unknown",
+              "measured",
+              "estimated",
+              "no_charge"
+            ]
+          },
+          "debits": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "unit",
+                "source",
+                "amount"
+              ],
+              "properties": {
+                "window_id": {
+                  "type": "string"
+                },
+                "unit": {
+                  "type": "string"
+                },
+                "amount": {
+                  "type": "string"
+                },
+                "source": {
+                  "type": "string"
+                },
+                "rate_revision": {
+                  "type": "string"
+                },
+                "confidence": {
+                  "type": "string"
+                },
+                "samples": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        }
+      },
+      "AccountingQuota": {
+        "type": "object",
+        "properties": {
+          "window_id": {
+            "type": "string"
+          },
+          "unit": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          },
+          "seconds": {
+            "type": "integer"
+          },
+          "used": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "remaining": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "limit": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "remaining_percent": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "reset_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "measured_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
       }
     }
   }

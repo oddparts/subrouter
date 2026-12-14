@@ -14,9 +14,10 @@ import (
 // bodyInspection is everything ExtractID, ExtractModel and ExtractServiceTier
 // derive from a request body. An empty id means the body names no session.
 type bodyInspection struct {
-	id          string
-	model       string
-	serviceTier string
+	rootID, rootModel string
+	id                string
+	model             string
+	serviceTier       string
 	// size is the decoded body's length in bytes; the wire length, a lower
 	// bound, when the body was too large to decode whole or did not decode;
 	// zero when it is unknown.
@@ -162,8 +163,9 @@ func inspectWire(wire []byte, failed bool, wireLimit int64, contentEncoding stri
 	tier := scanJSONServiceTier(decoded)
 	size := int64(len(decoded))
 	if !truncated {
-		if id, model, ok := walkJSONFields(decoded); ok {
-			return bodyInspection{id: id, model: model, serviceTier: tier, size: size}
+		walker := jsonFieldWalker{data: decoded}
+		if id, model, ok := walker.fields(); ok {
+			return bodyInspection{id: id, model: model, rootID: walker.rootID, rootModel: walker.rootModel, serviceTier: tier, size: size}
 		}
 	}
 	return bodyInspection{model: scanJSONModelField(decoded), serviceTier: tier, size: size}
@@ -196,10 +198,14 @@ func scanJSONModelField(body []byte) string {
 // the first in document order, which is one of the answers the old search
 // could give.
 func walkJSONFields(data []byte) (id, model string, ok bool) {
-	if !json.Valid(data) {
+	walker := jsonFieldWalker{data: data}
+	return walker.fields()
+}
+
+func (walker *jsonFieldWalker) fields() (id, model string, ok bool) {
+	if !json.Valid(walker.data) {
 		return "", "", false
 	}
-	walker := jsonFieldWalker{data: data}
 	id, model = walker.value()
 	if walker.unrepresentable {
 		return "", "", false
@@ -215,11 +221,12 @@ func walkJSONFields(data []byte) (id, model string, ok bool) {
 // jsonFieldWalker walks a document that json.Valid has accepted, so it only
 // needs to find token boundaries, not report syntax errors.
 type jsonFieldWalker struct {
-	data            []byte
-	pos             int
-	depth           int
-	null            bool
-	unrepresentable bool
+	rootID, rootModel string
+	data              []byte
+	pos               int
+	depth             int
+	null              bool
+	unrepresentable   bool
 }
 
 type jsonObjectEntry struct {
@@ -352,6 +359,12 @@ func (w *jsonFieldWalker) object() (id, model string) {
 		}
 		if id == "" && entry.directID != "" {
 			id = entry.directID
+		}
+	}
+	if w.depth == 1 {
+		w.rootID = id
+		if modelDecided {
+			w.rootModel = model
 		}
 	}
 	if id == "" {

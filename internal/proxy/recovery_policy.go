@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"oddparts.dev/subrouter/internal/accounting"
 	"oddparts.dev/subrouter/internal/accounts"
 	"oddparts.dev/subrouter/session"
 )
@@ -301,11 +302,21 @@ func (t recoveryPhysicalTransport) RoundTrip(req *http.Request) (*http.Response,
 	if err := beginRecoverySend(req); err != nil {
 		return nil, err
 	}
+	account := t.attempt.current()
 	var calibration *v2CalibrationAttempt
 	if server := t.attempt.server; server != nil && server.v2Calibration != nil && len(server.v2Calibration.exclusive) != 0 {
-		calibration = server.v2Calibration.begin(t.attempt.current(), time.Now())
+		calibration = server.v2Calibration.begin(account, time.Now())
+	}
+	var started time.Time
+	var event accounting.Event
+	if accountingRequestFrom(req.Context()) != nil && req.Context().Err() == nil &&
+		(tokenUsageCountedRequest(req.Method, t.attempt.path) ||
+			tokenUsageCountedRequest(req.Method, req.URL.Path)) {
+		started = time.Now()
+		event = startAccountingAttempt(req.Context(), account, t.attempt.accountingWireModel(req, account))
 	}
 	response, err := t.base.RoundTrip(req)
+	t.attempt.observeAccountingResponse(req, account, event, started, response, err)
 	calibration.wrap(req, response, err)
 	if recoveryState(req.Context()) == nil {
 		return response, err
@@ -316,7 +327,6 @@ func (t recoveryPhysicalTransport) RoundTrip(req *http.Request) (*http.Response,
 		return response, err
 	}
 	a := t.attempt
-	account := a.current()
 	mode := a.currentAuthMode()
 	decision, inspectErr := inspectProviderFailure(account.Provider, mode, a.poolModel, response)
 	if inspectErr != nil {

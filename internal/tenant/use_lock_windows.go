@@ -64,6 +64,30 @@ func (r *Registry) AcquireUse(id string) (*UseLock, error) {
 	return lock, nil
 }
 
+func (r *Registry) TryAcquireUse(id string) (*UseLock, bool, error) {
+	file, err := r.openUseLock(id)
+	if err != nil {
+		return nil, false, err
+	}
+	lock := &UseLock{file: file}
+	result, _, callErr := tenantUseLockFile.Call(
+		file.Fd(),
+		tenantUseFailImmediately,
+		0,
+		uintptr(^uint32(0)),
+		uintptr(^uint32(0)),
+		uintptr(unsafe.Pointer(&lock.overlapped)),
+	)
+	if result == 0 {
+		_ = file.Close()
+		if errors.Is(callErr, tenantUseLockViolation) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("lock tenant use: %w", callErr)
+	}
+	return lock, true, nil
+}
+
 func (r *Registry) TryAcquireExclusiveUse(id string) (*UseLock, bool, error) {
 	file, err := r.openUseLock(id)
 	if err != nil {

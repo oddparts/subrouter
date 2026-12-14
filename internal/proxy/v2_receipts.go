@@ -112,6 +112,11 @@ func (w *v2ReceiptWriter) finish(state string, accounting piAccounting, usage *v
 	if w.ctx.Err() != nil && state != "completed" {
 		state = "cancelled"
 	}
+	if current := accountingRequestFrom(w.ctx); current != nil {
+		current.mu.Lock()
+		current.receiptState = state
+		current.mu.Unlock()
+	}
 	finished := w.store.now().UTC()
 	w.receipt.State, w.receipt.FinishedAt = state, &finished
 	w.receipt.piAccounting = accounting

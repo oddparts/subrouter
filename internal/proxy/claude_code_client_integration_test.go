@@ -23,6 +23,7 @@ import (
 func TestClaudeCodeClientDiscoveryAndCompaction(t *testing.T) {
 	const model, label, window = "fixture-1", "Local Integration Model", 32768
 	const alias = "claude-sr.deepseek." + model
+	const pickerPrompt, pickerReply = "fixture-picker-prompt", "fixture-picker-reply"
 	const gatewayCredential = "test-gateway"
 	const upstreamCredential = "test-deepseek"
 
@@ -75,6 +76,8 @@ func TestClaudeCodeClientDiscoveryAndCompaction(t *testing.T) {
 				w.WriteHeader(http.StatusBadRequest)
 				io.WriteString(w, `{"error":{"code":"context_length_exceeded","message":"Your input exceeds the context window of this model."}}`)
 				return
+			case strings.Contains(latest, pickerPrompt):
+				reply = pickerReply
 			case strings.Contains(latest, "fixture-original"):
 				reply = "fixture-ready MAPLE"
 			default:
@@ -129,26 +132,31 @@ func TestClaudeCodeClientDiscoveryAndCompaction(t *testing.T) {
 			t.Fatal("Claude Code did not fetch the gateway catalog")
 		}
 
-		var screen string
+		const row = label + " · deepseek"
+		entryPattern := regexp.MustCompile(`(?:^|[^0-9])([1-9])\.` +
+			regexp.QuoteMeta(claudecode.VisibleText(row)) + `subrouter[a-z]+·33k\b`)
+		var entry []string
 		// The picker snapshots the catalog, including while the client processes a response.
 		for range 3 {
 			picker.Send("\x1b")
 			picker.WaitFor("❯")
 			openPicker()
-			if visible, ok := picker.WaitForWithin(4*time.Second, "Select model", label); ok {
-				screen = visible
-				break
+			if visible, ok := picker.WaitForWithin(4*time.Second, "Select model", row, "· 33k"); ok {
+				entry = entryPattern.FindStringSubmatch(visible)
+				if entry != nil {
+					break
+				}
 			}
 		}
-		if screen == "" {
-			t.Fatalf("reopened model picker did not show %q", label)
-		}
-		entry := regexp.MustCompile(`(?:^|[^0-9])([1-9])\.` + regexp.QuoteMeta(claudecode.VisibleText(label))).FindStringSubmatch(screen)
 		if entry == nil {
-			t.Fatal("discovered model was missing a selection shortcut")
+			t.Fatalf("reopened model picker did not show a selectable %q with a 33k context window", row)
 		}
 		picker.Send(entry[1])
 		picker.WaitFor("Set model to " + label)
+		picker.Send(pickerPrompt)
+		picker.WaitFor(pickerPrompt)
+		picker.Send("\r")
+		picker.WaitFor(pickerReply)
 	})
 	t.Run("compaction", func(t *testing.T) {
 		stream := client.StartJSON(t, "--model", alias, "--system-prompt", "Fixture instructions")

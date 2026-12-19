@@ -112,10 +112,8 @@ func localDataSocketForStore(store accounts.CodexStore) (string, error) {
 		return validatePrivateLocalDataSocket(override)
 	}
 	if stateDir := strings.TrimSpace(os.Getenv("SUBROUTER_STATE_DIR")); stateDir != "" {
-		// The macOS supervisor's stable default is state-local. Deployments that
-		// override it must export SUBROUTER_LOCAL_DATA_SOCKET to explicit-state
-		// clients because those clients intentionally ignore the default store's
-		// binding for account authority.
+		// Explicit state bypasses saved bindings. Use the socket override
+		// if the server puts its socket outside the state directory.
 		return validatePrivateLocalDataSocket(filepath.Join(stateDir, "local-data.sock"))
 	}
 	binding, found, err := readLocalServingStoreBinding(store)
@@ -126,35 +124,6 @@ func localDataSocketForStore(store accounts.CodexStore) (string, error) {
 		return "", errors.New("local credential-bearing request requires a published private local data socket")
 	}
 	return validatePrivateLocalDataSocket(binding.LocalDataSocket)
-}
-
-func newPrivateLocalDataClient(base *http.Client, socket string, store accounts.CodexStore) (*http.Client, error) {
-	socket, err := validatePrivateLocalDataSocket(socket)
-	if err != nil {
-		return nil, err
-	}
-	if base == nil {
-		base = &http.Client{}
-	}
-	client := *base
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.Proxy = nil
-	transport.ForceAttemptHTTP2 = false
-	transport.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
-		connection, dialErr := dialValidatedLocalDataSocket(ctx, socket)
-		if dialErr != nil {
-			return nil, dialErr
-		}
-		attested, attestErr := attestLocalDataConnection(ctx, connection, "localhost", store)
-		if attestErr != nil {
-			_ = connection.Close()
-			return nil, attestErr
-		}
-		return attested, nil
-	}
-	client.Transport = transport
-	client.CheckRedirect = func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }
-	return &client, nil
 }
 
 func attestLocalDataConnection(ctx context.Context, connection net.Conn, hostHeader string, store accounts.CodexStore) (net.Conn, error) {

@@ -96,12 +96,7 @@ Usage:
                         Re-enroll legacy OAuth accounts without changing local Codex auth
   sr codex enroll-isolated --retiring-state-dir PATH [--device-auth] [--only ACCOUNT]...
                         Enroll all retiring accounts, or repeat --only to select accounts
-  sr daemon bind-state <absolute-state-dir>
-                        Select the private data socket for a local server store
-  sr daemon unbind-state
-                        Remove the loopback serving-store binding
-
-  sr server list        List the local daemon and named servers
+  sr server list        List the local server and named servers
   sr server current     Show the active server
   sr server health      Check reachability
 
@@ -499,8 +494,6 @@ func (r srRunner) run(ctx context.Context, args []string) error {
 	case "help", "-h", "--help":
 		fmt.Fprint(r.out, srHelp)
 		return nil
-	case "daemon":
-		return runDaemonCommand(ctx, args[1:], r.store, r.out)
 	case "claude":
 		return r.claude(ctx, args[1:])
 	default:
@@ -590,7 +583,7 @@ func shouldRouteSRCommand(command string) bool {
 	switch command {
 	case "server", "servers", "remote", "remotes", "tenant", "tenants", "codex", "claude", "sessions", "whoami", "help", "-h", "--help":
 		return false
-	case "daemon", "doctor", "account", "accounts", "storage":
+	case "doctor", "account", "accounts", "storage":
 		return false
 	default:
 		return true

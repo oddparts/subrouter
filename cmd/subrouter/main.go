@@ -237,7 +237,6 @@ var directSRCommands = map[string]struct{}{
 	"attach-project":   {},
 	"breadcrumbs":      {},
 	"claude":           {},
-	"daemon":           {},
 	"doctor":           {},
 	"error":            {},
 	"errors":           {},
@@ -1332,8 +1331,6 @@ Usage:
   %[1]s server health      Check reachability
   %[1]s codex login --server NAME [--device-auth]
   %[1]s codex sync --server NAME [--dry-run]
-
-  %[1]s daemon status      Show local proxy health
 
   %[1]s server             Manage named Subrouter servers
   %[1]s server status      Show server health

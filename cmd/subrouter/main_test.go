@@ -490,7 +490,6 @@ func TestDirectSRCommandNames(t *testing.T) {
 		"attach-project",
 		"breadcrumbs",
 		"claude",
-		"daemon",
 		"doctor",
 		"error",
 		"errors",
@@ -592,7 +591,7 @@ func TestUsageShowsAccountCommandsAtTopLevel(t *testing.T) {
 			t.Fatalf("usage missing %q:\n%s", want, got)
 		}
 	}
-	for _, retired := range []string{"sr switch [email]", "sr gui [email]", "sr setup", "sr cleanup", "sr daemon start"} {
+	for _, retired := range []string{"sr switch [email]", "sr gui [email]", "sr setup", "sr cleanup", "sr daemon "} {
 		if strings.Contains(got, retired) {
 			t.Errorf("usage still lists %q", retired)
 		}
@@ -610,5 +609,14 @@ func TestRetiredCXEntryPoints(t *testing.T) {
 	}
 	if err := runForProgram("subrouter", []string{"cx", "status"}); err == nil {
 		t.Fatal("subrouter cx still accepted")
+	}
+}
+
+func TestDaemonCommandIsRetired(t *testing.T) {
+	for _, program := range []string{"sr", "subrouter"} {
+		err := runForProgram(program, []string{"daemon", "help"})
+		if err == nil || !strings.Contains(err.Error(), `unknown command "daemon"`) {
+			t.Errorf("%s daemon help returned %v, want unknown command", program, err)
+		}
 	}
 }

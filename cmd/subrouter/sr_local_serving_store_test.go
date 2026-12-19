@@ -4,9 +4,6 @@ package main
 
 import (
 	"bytes"
-	"context"
-	"crypto/sha256"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -18,7 +15,6 @@ import (
 	"testing"
 
 	"oddparts.dev/subrouter/internal/accounts"
-	"oddparts.dev/subrouter/internal/proxy"
 )
 
 func TestLocalServingStoreBindingSelectsSeparateDaemonState(t *testing.T) {
@@ -65,18 +61,6 @@ func TestLocalServingStoreExplicitStateWinsOverBinding(t *testing.T) {
 	}
 	if got.Dir != store.Dir {
 		t.Fatalf("explicit serving store = %q, want %q", got.Dir, store.Dir)
-	}
-}
-
-func TestLocalServingStoreBindingCommandsRejectExplicitState(t *testing.T) {
-	home := t.TempDir()
-	store := accounts.CodexStore{Dir: filepath.Join(home, "explicit", "codex", "accounts")}
-	t.Setenv("SUBROUTER_STATE_DIR", filepath.Join(home, "explicit"))
-	if err := bindLocalServingStore(filepath.Join(home, "candidate"), store, io.Discard); err == nil || !strings.Contains(err.Error(), "must run with SUBROUTER_STATE_DIR unset") {
-		t.Fatalf("bind with explicit state error = %v", err)
-	}
-	if err := unbindLocalServingStore(store, io.Discard); err == nil || !strings.Contains(err.Error(), "must run with SUBROUTER_STATE_DIR unset") {
-		t.Fatalf("unbind with explicit state error = %v", err)
 	}
 }
 
@@ -258,220 +242,6 @@ func TestLocalServingStoreRejectsSymlinkBindingAndPublicAuthorityKey(t *testing.
 	}
 	if _, err := localServingStore(store); err == nil {
 		t.Fatal("public serving-store authority key unexpectedly succeeded")
-	}
-}
-
-func TestBindLocalServingStoreProvesDaemonBeforePublishing(t *testing.T) {
-	home := t.TempDir()
-	store := accounts.CodexStore{Dir: filepath.Join(home, ".subrouter", "codex", "accounts")}
-	stateDir := filepath.Join(home, "candidate-state")
-	if err := os.MkdirAll(filepath.Join(stateDir, "codex", "accounts"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	accountsDir, err := filepath.EvalSymlinks(filepath.Join(stateDir, "codex", "accounts"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	servingStore := accounts.CodexStore{Dir: accountsDir}
-	if _, err := accounts.StoreAuthorityProof(servingStore.Dir, strings.Repeat("00", 32)); err != nil {
-		t.Fatal(err)
-	}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
-		if request.URL.Path != "/_subrouter/health" && request.URL.Path != proxy.StoreHandshakePath {
-			http.NotFound(w, request)
-			return
-		}
-		writeLocalStoreAuthorityHealth(t, w, request, servingStore, "enabled")
-	}))
-	defer server.Close()
-	attachPrivateLocalTestListener(t, server)
-	t.Setenv("SUBROUTER_LOCAL_BASE_URL", server.URL+"/v1")
-
-	var out bytes.Buffer
-	if err := bindLocalServingStore(stateDir, store, &out); err != nil {
-		t.Fatal(err)
-	}
-	got, err := localServingStore(store)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.Dir != servingStore.Dir || !strings.Contains(out.String(), stateDir) {
-		t.Fatalf("binding result = %+v output=%q", got, out.String())
-	}
-	if err := unbindLocalServingStore(store, io.Discard); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(localServingStoreBindingPath(store)); !os.IsNotExist(err) {
-		t.Fatalf("binding still exists: %v", err)
-	}
-}
-
-func TestBindLocalServingStoreHonorsCanceledContext(t *testing.T) {
-	home := t.TempDir()
-	store := accounts.CodexStore{Dir: filepath.Join(home, ".subrouter", "codex", "accounts")}
-	stateDir := filepath.Join(home, "candidate-state")
-	if err := os.MkdirAll(filepath.Join(stateDir, "codex", "accounts"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	var requests atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
-		requests.Add(1)
-		http.Error(w, "unexpected request", http.StatusInternalServerError)
-	}))
-	defer server.Close()
-	t.Setenv("SUBROUTER_LOCAL_BASE_URL", server.URL+"/v1")
-
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	err := bindLocalServingStoreIfCurrent(
-		ctx, stateDir, store, io.Discard, localServingStoreExpectation{},
-	)
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("canceled binding error = %v, want context canceled", err)
-	}
-	if requests.Load() != 0 {
-		t.Fatalf("canceled binding sent %d request(s)", requests.Load())
-	}
-}
-
-func TestBindLocalServingStoreRejectsWrongDaemonWithoutPublishing(t *testing.T) {
-	home := t.TempDir()
-	store := accounts.CodexStore{Dir: filepath.Join(home, ".subrouter", "codex", "accounts")}
-	stateDir := filepath.Join(home, "candidate-state")
-	wrongState := filepath.Join(home, "wrong-state")
-	for _, path := range []string{stateDir, wrongState} {
-		if err := os.MkdirAll(filepath.Join(path, "codex", "accounts"), 0o700); err != nil {
-			t.Fatal(err)
-		}
-	}
-	wrongStore := accounts.CodexStore{Dir: filepath.Join(wrongState, "codex", "accounts")}
-	candidateStore := accounts.CodexStore{Dir: filepath.Join(stateDir, "codex", "accounts")}
-	for _, keyed := range []accounts.CodexStore{wrongStore, candidateStore} {
-		if _, err := accounts.StoreAuthorityProof(keyed.Dir, strings.Repeat("00", 32)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	var protected atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
-		if request.URL.Path == "/_subrouter/health" || request.URL.Path == proxy.StoreHandshakePath {
-			writeLocalStoreAuthorityHealth(t, w, request, wrongStore, "enabled")
-			return
-		}
-		protected.Add(1)
-		http.Error(w, "credential sink", http.StatusUnauthorized)
-	}))
-	defer server.Close()
-	attachPrivateLocalTestListener(t, server)
-	t.Setenv("SUBROUTER_LOCAL_BASE_URL", server.URL)
-
-	err := bindLocalServingStore(stateDir, store, io.Discard)
-	if err == nil || !strings.Contains(err.Error(), "handshake failed") {
-		t.Fatalf("wrong-daemon binding error = %v", err)
-	}
-	if protected.Load() != 0 {
-		t.Fatalf("binding sent %d protected request(s)", protected.Load())
-	}
-	if _, statErr := os.Stat(localServingStoreBindingPath(store)); !os.IsNotExist(statErr) {
-		t.Fatalf("wrong-daemon binding was published: %v", statErr)
-	}
-}
-
-func TestBindLocalServingStoreComparesPriorBindingUnderLock(t *testing.T) {
-	home := t.TempDir()
-	store := accounts.CodexStore{Dir: filepath.Join(home, ".subrouter", "codex", "accounts")}
-	priorState := filepath.Join(home, "prior-state")
-	candidateState := filepath.Join(home, "candidate-state")
-	for _, state := range []string{priorState, candidateState} {
-		if err := os.MkdirAll(filepath.Join(state, "codex", "accounts"), 0o700); err != nil {
-			t.Fatal(err)
-		}
-	}
-	writeLocalServingStoreBinding(t, store, priorState)
-	path := localServingStoreBindingPath(store)
-	prior, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	priorHash := sha256.Sum256(prior)
-	candidateStore := accounts.CodexStore{Dir: filepath.Join(candidateState, "codex", "accounts")}
-	if _, err := accounts.StoreAuthorityProof(candidateStore.Dir, strings.Repeat("00", 32)); err != nil {
-		t.Fatal(err)
-	}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
-		writeLocalStoreAuthorityHealth(t, w, request, candidateStore, "enabled")
-	}))
-	defer server.Close()
-	attachPrivateLocalTestListener(t, server)
-	t.Setenv("SUBROUTER_LOCAL_BASE_URL", server.URL)
-
-	wrong := localServingStoreExpectation{SHA256: strings.Repeat("0", 64), Mode: 0o600}
-	if err := bindLocalServingStoreIfCurrent(t.Context(), candidateState, store, io.Discard, wrong); err == nil || !strings.Contains(err.Error(), "content mismatch") {
-		t.Fatalf("wrong prior expectation error = %v", err)
-	}
-	unchanged, err := os.ReadFile(path)
-	if err != nil || !bytes.Equal(unchanged, prior) {
-		t.Fatalf("wrong expectation changed binding: err=%v", err)
-	}
-	correct := localServingStoreExpectation{SHA256: fmt.Sprintf("%x", priorHash), Mode: 0o600}
-	if err := bindLocalServingStoreIfCurrent(t.Context(), candidateState, store, io.Discard, correct); err != nil {
-		t.Fatal(err)
-	}
-	got, err := localServingStore(store)
-	want, canonicalErr := filepath.EvalSymlinks(candidateStore.Dir)
-	if err != nil || canonicalErr != nil || got.Dir != want {
-		t.Fatalf("candidate binding = %+v err=%v", got, err)
-	}
-}
-
-func TestParseLocalServingStoreExpectation(t *testing.T) {
-	absent, err := parseLocalServingStoreExpectation([]string{"--if-current-absent"})
-	if err != nil || !absent.Absent {
-		t.Fatalf("absent expectation = %+v err=%v", absent, err)
-	}
-	digest := strings.Repeat("a", 64)
-	current, err := parseLocalServingStoreExpectation([]string{"--if-current-sha256", digest, "--if-current-mode", "600"})
-	if err != nil || current.SHA256 != digest || current.Mode != 0o600 {
-		t.Fatalf("current expectation = %+v err=%v", current, err)
-	}
-	for _, args := range [][]string{
-		{"--if-current-absent", "--if-current-sha256", digest, "--if-current-mode", "600"},
-		{"--if-current-sha256", "short", "--if-current-mode", "600"},
-		{"--if-current-sha256", digest},
-		{"--if-current-sha256", digest, "--if-current-mode", "644"},
-	} {
-		if _, err := parseLocalServingStoreExpectation(args); err == nil {
-			t.Fatalf("invalid expectation %v unexpectedly succeeded", args)
-		}
-	}
-}
-
-func TestBindLocalServingStoreRejectsUnsafeMutationLock(t *testing.T) {
-	home := t.TempDir()
-	store := accounts.CodexStore{Dir: filepath.Join(home, ".subrouter", "codex", "accounts")}
-	if err := os.MkdirAll(store.StoreDir(), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	lockPath := filepath.Join(store.StoreDir(), ".local-serving-store.lock")
-	if err := os.WriteFile(lockPath, nil, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := unbindLocalServingStore(store, io.Discard); err == nil || !strings.Contains(err.Error(), "private regular file") {
-		t.Fatalf("unsafe serving-store lock error = %v", err)
-	}
-}
-
-func TestUnbindLocalServingStoreRejectsWritableLockDirectory(t *testing.T) {
-	home := t.TempDir()
-	store := accounts.CodexStore{Dir: filepath.Join(home, ".subrouter", "codex", "accounts")}
-	if err := os.MkdirAll(store.StoreDir(), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(store.StoreDir(), 0o777); err != nil {
-		t.Fatal(err)
-	}
-	defer os.Chmod(store.StoreDir(), 0o700)
-	if err := unbindLocalServingStore(store, io.Discard); err == nil || !strings.Contains(err.Error(), "not group/world writable") {
-		t.Fatalf("writable serving-store lock directory error = %v", err)
 	}
 }
 

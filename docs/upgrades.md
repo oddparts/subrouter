@@ -44,3 +44,7 @@ for usage. The flag takes precedence over the environment and saved server.
 Scripts using bare `sr add` must name a provider, even on a selected server.
 The existing `sr add PROVIDER` and `sr add-key --provider PROVIDER` forms
 still work. See [provider commands](provider-adapters.md#choose-a-credential).
+
+Use `sr server health` in place of `sr daemon status`. The CLI no longer
+creates or removes local state bindings. Existing bindings still select
+their saved state directory.

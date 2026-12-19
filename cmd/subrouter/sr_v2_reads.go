@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -187,6 +188,7 @@ func (r srRunner) listV2Accounts(ctx context.Context, client *srV2Client, server
 		return fmt.Errorf("server API v2 returned invalid account inventory")
 	}
 	fmt.Fprintln(r.out, r.serverHeading(server))
+	inventory = slices.DeleteFunc(inventory, func(a srV2Account) bool { return !r.matchesProvider(a.Pool) })
 	if len(inventory) == 0 {
 		fmt.Fprintln(r.out, "No accounts configured on server.")
 		return nil

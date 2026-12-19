@@ -26,3 +26,21 @@ in any existing server command. If `cloud.json` is the only routing config,
 run `sr server use <name>` or `sr server use local` to create current settings.
 Selecting local creates a new proxy key. Update any client that used the
 old local key when switching the server to the new settings.
+
+## Server and account commands
+
+`sr server` and `sr remote` share commands. Both lists now include the
+built-in local server. `sr server current` shows environment overrides.
+`sr server add NAME URL` also accepts `NAME --url URL`. Changing the URL
+of a saved connection requires replacement credentials or explicit
+`--reuse-credentials`. Use that flag only if the new endpoint is trusted
+with every saved credential.
+
+`sr server login NAME` and `sr server sync NAME` still work as
+`sr codex login --server NAME` and `sr codex sync --server NAME`.
+Use `sr server health` for reachability and `sr status --server NAME`
+for usage. The flag takes precedence over the environment and saved server.
+
+Scripts using bare `sr add` must name a provider, even on a selected server.
+The existing `sr add PROVIDER` and `sr add-key --provider PROVIDER` forms
+still work. See [provider commands](provider-adapters.md#choose-a-credential).

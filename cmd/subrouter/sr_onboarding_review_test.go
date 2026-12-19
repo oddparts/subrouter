@@ -7,13 +7,13 @@ import (
 	"testing"
 )
 
-func TestRemoteHelpDocumentsRenameAndLegacyServerForm(t *testing.T) {
-	help := srRemoteHelp("sr remote")
+func TestServerHelpDocumentsRenameAndRemoteAlias(t *testing.T) {
+	help := srServerHelp("sr remote")
 	if !strings.Contains(help, "rename <old> <new>") {
 		t.Fatalf("remote help missing rename:\n%s", help)
 	}
-	if !strings.Contains(srHelp, "legacy") {
-		t.Fatalf("sr help does not identify the legacy server form:\n%s", srHelp)
+	if !strings.Contains(srHelp, "Alias for sr server") {
+		t.Fatalf("sr help does not identify the remote alias:\n%s", srHelp)
 	}
 }
 

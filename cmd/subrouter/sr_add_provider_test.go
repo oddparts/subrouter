@@ -119,10 +119,13 @@ func TestProviderAliasesResolve(t *testing.T) {
 }
 
 func TestProviderFirstAddAliasesNormalizeWithoutChangingArguments(t *testing.T) {
-	for _, provider := range []string{"codex", "claude"} {
-		input := []string{provider, "add", "--device-auth"}
-		got := normalizeProviderAddArgs(input)
-		if strings.Join(got, " ") != "add "+provider+" --device-auth" {
+	for provider, option := range map[string]string{"codex": "--device-auth", "claude": "--setup-token"} {
+		input := []string{provider, "add", option}
+		got, err := (&srRunner{}).providerArgs(input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Join(got, " ") != "add "+provider+" "+option {
 			t.Fatalf("normalized %v", got)
 		}
 		if input[0] != provider {
@@ -256,5 +259,85 @@ func TestAddCodexDeviceAuthPreservesActiveAuthAndCleansTemporaryHome(t *testing.
 				t.Error("missing isolated login provenance")
 			}
 		})
+	}
+}
+
+func TestProviderEnrollmentModes(t *testing.T) {
+	for input, want := range map[string]string{
+		"codex login --device-auth":              "add codex --device-auth",
+		"add openai --oauth":                     "add codex --oauth",
+		"claude login work":                      "add claude --oauth work",
+		"claude add work --setup-token":          "add claude work --setup-token",
+		"kimi add --oauth work":                  "kimi login work",
+		"add moonshot work --oauth":              "kimi login work",
+		"qwen add work --oauth":                  "qwen subscription login work",
+		"qwen login work --oauth":                "qwen subscription login work",
+		"qwen quota login work":                  "qwen login work",
+		"qwen login work":                        "qwen login work",
+		"qwen add-key work --backend token-plan": "add-key --provider qwen work --backend token-plan",
+		"agy add --credential-file grant work":   "antigravity add work --credential-file grant",
+		"grok login":                             "add grok",
+		"openrouter add-key work":                "add-key --provider openrouter work",
+		"codex sync --dry-run --server work":     "server sync work --dry-run",
+	} {
+		var r srRunner
+		got, err := r.providerArgs(strings.Fields(input))
+		if err != nil || strings.Join(got, " ") != want {
+			t.Errorf("%s = %v, %v, want %s", input, got, err, want)
+		}
+	}
+	for _, input := range []string{
+		"codex add --oauth --device-auth",
+		"claude add --device-auth",
+		"claude login work --setup-token",
+		"claude add --oauth --token -",
+		"kimi add work extra",
+		"kimi add --device-auth",
+		"claude remove work extra",
+		"codex remove --server work",
+		"openrouter add-key --provider codex",
+		"codex sync",
+		"grok add work",
+		"codex login --server one --server two",
+	} {
+		if _, err := (&srRunner{}).providerArgs(strings.Fields(input)); err == nil {
+			t.Errorf("accepted %s", input)
+		}
+	}
+}
+
+func TestProviderKeyScope(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("SUBROUTER_STATE_DIR", t.TempDir())
+	var out bytes.Buffer
+	r := srRunner{program: "sr", store: accounts.DefaultCodexStore(), in: strings.NewReader("fixture-key\n"), out: &out, errOut: &out}
+	run := func(line string) error { return r.run(t.Context(), strings.Fields(line)) }
+	if err := run("qwen add-key work --backend token-plan --server local"); err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range []string{"codex remove qwen-token:work", "remove qwen-token:work extra", "remove qwen-token:work --server missing"} {
+		if err := run(line); err == nil {
+			t.Fatalf("accepted %s", line)
+		}
+	}
+	out.Reset()
+	if err := run("codex list --ids"); err != nil || strings.Contains(out.String(), "qwen-token:work") {
+		t.Fatalf("cross-provider list: %v", err)
+	}
+	if err := run("qwen list --ids"); err != nil || !strings.Contains(out.String(), "qwen-token:work") {
+		t.Fatalf("missing plan: %v", err)
+	}
+	if err := run("qwen remove qwen-token:work"); err != nil {
+		t.Fatal(err)
+	}
+	r.in = strings.NewReader("example-only\n")
+	if err := run("kimi add-key team"); err != nil {
+		t.Fatal(err)
+	}
+	if err := run("kimi remove --api-key kimi:team"); err != nil {
+		t.Fatal(err)
+	}
+	if all, err := r.store.ListStored(); err != nil || len(all) != 0 {
+		t.Fatalf("remaining accounts: %d, %v", len(all), err)
 	}
 }

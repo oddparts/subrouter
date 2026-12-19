@@ -376,7 +376,7 @@ func (r srRunner) serverStatusJSONFor(ctx context.Context, server srServerConfig
 		return fmt.Errorf("server %s does not serve /_subrouter/usage-status, so %s status --json has no data; upgrade the server", server.Name, r.programOrSubrouter())
 	}
 	rows := usageRowsFromServerUsageStatuses(usage)
-	return writeSRStatusJSON(r.out, rows, server.Name, time.Now())
+	return writeSRStatusJSON(r.out, r.providerRows(rows), server.Name, time.Now())
 }
 
 func (r srRunner) localStatusJSON(ctx context.Context) error {
@@ -384,5 +384,5 @@ func (r srRunner) localStatusJSON(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return writeSRStatusJSON(r.out, rows, "", time.Now())
+	return writeSRStatusJSON(r.out, r.providerRows(rows), "", time.Now())
 }

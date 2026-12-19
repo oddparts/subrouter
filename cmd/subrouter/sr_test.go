@@ -175,7 +175,7 @@ func TestListHidesStableCodexKeysUnlessRequested(t *testing.T) {
 
 	var out bytes.Buffer
 	runner := srRunner{program: "sr", store: store, out: &out}
-	if err := runner.list(nil); err != nil {
+	if err := runner.list(t.Context(), nil); err != nil {
 		t.Fatal(err)
 	}
 	text := out.String()
@@ -187,7 +187,7 @@ func TestListHidesStableCodexKeysUnlessRequested(t *testing.T) {
 	}
 
 	out.Reset()
-	if err := runner.list([]string{"--ids"}); err != nil {
+	if err := runner.list(t.Context(), []string{"--ids"}); err != nil {
 		t.Fatal(err)
 	}
 	text = out.String()
@@ -200,7 +200,7 @@ func TestAccountListRejectsUnsupportedOptionsInEveryMode(t *testing.T) {
 	runner := srRunner{program: "sr", out: io.Discard}
 	args := []string{"--invalid"}
 	for name, call := range map[string]func() error{
-		"local":  func() error { return runner.list(args) },
+		"local":  func() error { return runner.list(t.Context(), args) },
 		"remote": func() error { return runner.listServerAccounts(t.Context(), srServerConfig{}, args) },
 	} {
 		if err := call(); err == nil || !strings.Contains(err.Error(), "usage: sr list [--ids]") {

@@ -64,6 +64,9 @@ func (r srRunner) uploadStagedClaudeToServer(ctx context.Context, server srServe
 }
 
 func (r srRunner) claudeUploadServer(requireServer bool) (srServerConfig, bool, error) {
+	if r.target != "" && isLocalServerName(r.target) && !requireServer {
+		return srServerConfig{}, false, nil
+	}
 	config, err := loadRoutingConfig()
 	if err != nil {
 		return srServerConfig{}, false, err

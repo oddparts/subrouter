@@ -445,9 +445,12 @@ func TestSRServerAddPreservesExistingAdminTokenWhenUpdatingMetadata(t *testing.T
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if err := runner.run(t.Context(), []string{"remote", "add", "team", "http://100.64.0.2:31415"}); err == nil || !strings.Contains(err.Error(), "--reuse-credentials") {
+		t.Fatalf("URL change without consent: %v", err)
+	}
 	if err := runner.run(context.Background(), []string{
 		"server", "add", "team",
-		"--url", "http://100.64.0.2:31415",
+		"--url", "http://100.64.0.2:31415", "--reuse-credentials",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -1611,7 +1614,10 @@ func TestSRServerLoginPreflightFailureDoesNotStartOAuth(t *testing.T) {
 		client:  serverHTTP.Client(),
 	}
 
-	err := runner.run(context.Background(), []string{"add"})
+	if err := runner.run(t.Context(), []string{"add"}); err == nil || !strings.Contains(err.Error(), "no provider given") {
+		t.Fatalf("bare add on selected server: %v", err)
+	}
+	err := runner.run(context.Background(), []string{"add", "codex"})
 	if err == nil || !strings.Contains(err.Error(), "account-import preflight failed") {
 		t.Fatalf("error = %v, want preflight failure", err)
 	}
@@ -1931,5 +1937,48 @@ func TestParseAPIKeyProviderCoversEveryProvider(t *testing.T) {
 		if _, err := parseAPIKeyProvider(invalid); err == nil {
 			t.Fatalf("invalid declared provider name %q should be rejected", invalid)
 		}
+	}
+}
+
+func TestServerAliasesAndOneCommandTarget(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("SUBROUTER_SERVER", "local")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch req.URL.Path {
+		case "/_subrouter/health":
+			io.WriteString(w, `{"api_v2":true}`)
+		case "/api/v2/capabilities":
+			io.WriteString(w, `{"operations":["GET /accounts","GET /usage"]}`)
+		case "/api/v2/accounts", "/api/v2/usage":
+			io.WriteString(w, `{"as_of":"2026-12-18T00:00:00Z","accounts":[{"id":"k7m4xp2n","pool":"codex","state":"active"},{"id":"k7m4xp2p","pool":"claude","state":"active"}]}`)
+		default:
+			t.Errorf("unexpected endpoint %s", req.URL.Path)
+			http.NotFound(w, req)
+		}
+	}))
+	defer srv.Close()
+	var out bytes.Buffer
+	r := srRunner{store: accounts.DefaultCodexStore(), out: &out, errOut: &out, client: srv.Client()}
+	run := func(line string) string {
+		t.Helper()
+		out.Reset()
+		if err := r.run(t.Context(), strings.Fields(line)); err != nil {
+			t.Fatalf("%s: %v", line, err)
+		}
+		return out.String()
+	}
+	run("server add work " + srv.URL)
+	if got := run("remote -v"); got != run("server list") || !strings.Contains(got, "work") || !strings.Contains(got, "local") {
+		t.Fatal("server list and remote -v disagree")
+	}
+	for _, line := range []string{"codex list --server work", "codex status --server=work --json"} {
+		got := run(line)
+		if !strings.Contains(got, "k7m4xp2n") || strings.Contains(got, "k7m4xp2p") {
+			t.Fatalf("wrong provider for %s", line)
+		}
+	}
+	t.Setenv("SUBROUTER_SERVER", "")
+	if !strings.Contains(run("remote current"), "local") {
+		t.Fatal("one-command target persisted")
 	}
 }

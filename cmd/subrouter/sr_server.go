@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -56,41 +57,24 @@ func (r srRunner) serverCommand() string {
 	return r.program + " server"
 }
 
-func (r srRunner) remoteCommand() string {
-	if r.program == "" {
-		return "sr remote"
-	}
-	return r.program + " remote"
-}
-
 func srServerHelp(command string) string {
 	return fmt.Sprintf(`%[1]s - Manage Subrouter servers
 
 Named servers:
   %[1]s list
-  %[1]s add <name> --url <url> [--default] [--admin-token <token>] [--account-import-token <token>] [--tenant-key srt_<hex>]
+  %[1]s add <name> <url> [--default] [--admin-token <token>] [--account-import-token <token>] [--tenant-key srt_<hex>]
   %[1]s use <name|local>
   %[1]s current
   %[1]s clear-default
   %[1]s rename <old> <new>
   %[1]s remove <name>
-  %[1]s status [name]            Server health or usage for a named server
+  %[1]s health                   Check local and selected server reachability
+  %[1]s status [name] [--refresh]  Health without a name, usage with a name
+  Use --url <url> in place of the positional URL. Only --default selects a new server.
+  Changing a URL requires replacement credentials or --reuse-credentials.
   %[1]s login <name> [--device-auth]
   %[1]s sync <name> [--device-auth] [--all] [--email <email>] [--dry-run] [--yes]
 
-`, command)
-}
-
-func srRemoteHelp(command string) string {
-	return fmt.Sprintf(`%[1]s - Select the local daemon or a named Subrouter server
-
-  %[1]s -v
-  %[1]s current
-  %[1]s use local
-  %[1]s use <name>
-  %[1]s add <name> <url> [--tenant-key srt_<hex>]
-  %[1]s rename <old> <new>
-  %[1]s remove <name>
 `, command)
 }
 
@@ -130,13 +114,24 @@ func (r srRunner) server(ctx context.Context, args []string) error {
 	}
 	command := r.serverCommand()
 	switch args[0] {
-	case "list", "ls":
+	case "list", "ls", "-v":
+		if len(args) != 1 {
+			return fmt.Errorf("usage: %s list", command)
+		}
 		return r.serverList(store)
+	case "health":
+		if len(args) != 1 {
+			return fmt.Errorf("usage: %s health", command)
+		}
+		return runServerHealth(ctx, r.out)
 	case "add":
 		return r.serverAdd(store, args[1:])
 	case "use":
 		return r.serverUse(store, args[1:])
 	case "current", "default":
+		if len(args) != 1 {
+			return fmt.Errorf("usage: %s current", command)
+		}
 		return r.serverCurrent(store)
 	case "clear-default", "unset":
 		return r.serverClearDefault(store, args[1:])
@@ -148,6 +143,9 @@ func (r srRunner) server(ctx context.Context, args []string) error {
 	case "remove", "rm":
 		if len(args) != 2 {
 			return fmt.Errorf("usage: %s remove <name>", command)
+		}
+		if isLocalServerName(args[1]) {
+			return fmt.Errorf("%s is a built-in remote and cannot be removed", args[1])
 		}
 		return r.serverRemove(store, args[1])
 	case "status":
@@ -176,7 +174,7 @@ func (r srRunner) server(ctx context.Context, args []string) error {
 		if len(args) < 2 {
 			return fmt.Errorf("usage: %s diff <name>", command)
 		}
-		syncArgs := append([]string{args[1], "--dry-run"}, args[2:]...)
+		syncArgs := append(slices.Clone(args[1:]), "--dry-run")
 		return r.serverSync(ctx, store, syncArgs)
 	case "help", "-h", "--help":
 		fmt.Fprint(r.out, srServerHelp(command))
@@ -187,59 +185,32 @@ func (r srRunner) server(ctx context.Context, args []string) error {
 }
 
 func (r srRunner) remote(ctx context.Context, args []string) error {
-	store := defaultSRServerStore(r.store)
-	command := r.remoteCommand()
-	if len(args) == 0 || args[0] == "-v" || args[0] == "list" || args[0] == "ls" {
-		return r.remoteList(store)
+	if len(args) == 0 {
+		args = []string{"list"}
 	}
-	switch args[0] {
-	case "use":
-		return r.serverUse(store, args[1:])
-	case "current", "default":
-		return r.serverCurrent(store)
-	case "add":
-		if len(args) >= 3 && !strings.HasPrefix(args[2], "-") {
-			serverArgs := append([]string{args[1], "--url", args[2]}, args[3:]...)
-			return r.serverAdd(store, serverArgs)
-		}
-		return r.serverAdd(store, args[1:])
-	case "remove", "rm":
-		if len(args) != 2 {
-			return fmt.Errorf("usage: %s remove <name>", command)
-		}
-		if isLocalServerName(args[1]) {
-			return fmt.Errorf("%s is a built-in remote and cannot be removed", args[1])
-		}
-		return r.serverRemove(store, args[1])
-	case "rename", "mv":
-		if len(args) != 3 {
-			return fmt.Errorf("usage: %s rename <old> <new>", command)
-		}
-		return r.serverRename(store, args[1], args[2])
-	case "help", "-h", "--help":
-		fmt.Fprint(r.out, srRemoteHelp(command))
-		return nil
-	default:
-		return fmt.Errorf("unknown remote command %q\n%s", args[0], srRemoteHelp(command))
-	}
+	return r.server(ctx, args)
 }
 
-func (r srRunner) remoteList(store srServerStore) error {
+func (r srRunner) serverList(store srServerStore) error {
 	file, err := store.load()
 	if err != nil {
 		return err
 	}
+	active, err := activeServerName(file)
+	if err != nil {
+		return err
+	}
 	localMarker := ""
-	if config, err := loadRoutingConfig(); err == nil && (file.Default == "" || config.EffectiveCredentialSource() == credentialSourceLocal) {
+	if isLocalServerName(active) {
 		localMarker = "\t(default)"
 	}
-	fmt.Fprintf(r.out, "local\thttp://127.0.0.1:31415%s\n", localMarker)
+	fmt.Fprintf(r.out, "local\t%s%s\n", redactedServerURL(strings.TrimSuffix(localBaseURL(), "/v1")), localMarker)
 	for _, server := range file.Servers {
 		if isRetiredServerName(server.Name) {
 			continue
 		}
 		marker := ""
-		if server.Name == file.Default && localMarker == "" {
+		if server.Name == active {
 			marker = "\t(default)"
 		}
 		fmt.Fprintf(r.out, "%s\t%s%s\n", server.Name, redactedServerURL(server.URL), marker)
@@ -356,43 +327,41 @@ func (f srServerFile) find(name string) (srServerConfig, bool) {
 	return srServerConfig{}, false
 }
 
-func (r srRunner) serverList(store srServerStore) error {
-	file, err := store.load()
-	if err != nil {
-		return err
-	}
-	if len(file.Servers) == 0 {
-		fmt.Fprintf(r.out, "No servers configured. Run: %s add team --url <url>\n", r.serverCommand())
-		return nil
-	}
-	for _, server := range file.Servers {
-		suffix := ""
-		if server.Name == file.Default {
-			suffix = "\t(default)"
-		}
-		fmt.Fprintf(r.out, "%s\t%s%s\n", server.Name, redactedServerURL(server.URL), suffix)
-	}
-	return nil
-}
-
 func (r srRunner) serverAdd(store srServerStore, args []string) error {
 	command := r.serverCommand()
-	usage := fmt.Errorf("usage: %s add <name> --url <url> [--default] [--admin-token <token>] [--account-import-token <token>]", command)
+	usage := fmt.Errorf("usage: %s add <name> <url> [--default] [--admin-token <token>] [--account-import-token <token>]", command)
 	if len(args) == 0 {
 		return usage
 	}
 	flags := flag.NewFlagSet(command+" add", flag.ContinueOnError)
 	flags.SetOutput(r.errOut)
-	serverURL := flags.String("url", "", "subrouter base URL, such as https://router.example.com")
+	var serverURL string
+	urlSet := false
+	flags.Func("url", "subrouter base URL", func(value string) error {
+		if urlSet {
+			return errors.New("supply the server URL once")
+		}
+		serverURL, urlSet = value, true
+		return nil
+	})
 	adminToken := flags.String("admin-token", "", "admin token for non-loopback _subrouter endpoints")
 	accountImportToken := flags.String("account-import-token", "", "token limited to protected HTTP account import")
 	tenantKey := flags.String("tenant-key", "", "tenant key (srt_...) scoping this entry to one tenant on a multi-tenant server")
+	reuse := flags.Bool("reuse-credentials", false, "keep saved credentials when changing the server URL")
 	makeDefault := flags.Bool("default", false, "make this the default Subrouter server")
 	flags.Bool("no-codex-config", false, "deprecated compatibility flag")
-	name, err := parseFlagsOneName(flags, args, usage)
+	pos, err := parseFlagsAnywhere(flags, args)
 	if err != nil {
 		return err
 	}
+	if len(pos) == 2 && !urlSet {
+		serverURL = pos[1]
+		pos = pos[:1]
+	}
+	if len(pos) != 1 {
+		return usage
+	}
+	name := pos[0]
 	if isBuiltInRemoteName(name) {
 		return fmt.Errorf("%s is a built-in remote and cannot be added", strings.TrimSpace(name))
 	}
@@ -418,12 +387,12 @@ func (r srRunner) serverAdd(store srServerStore, args []string) error {
 	if strings.TrimSpace(name) == "" {
 		return fmt.Errorf("server name is required")
 	}
-	if _, err := url.ParseRequestURI(*serverURL); err != nil || *serverURL == "" {
+	if _, err := url.ParseRequestURI(serverURL); err != nil || serverURL == "" {
 		return fmt.Errorf("--url must be a valid URL")
 	}
 	next := srServerConfig{
 		Name:               name,
-		URL:                strings.TrimRight(*serverURL, "/"),
+		URL:                strings.TrimRight(serverURL, "/"),
 		AdminToken:         *adminToken,
 		AccountImportToken: strings.TrimSpace(*accountImportToken),
 		TenantKey:          strings.TrimSpace(*tenantKey),
@@ -437,6 +406,7 @@ func (r srRunner) serverAdd(store srServerStore, args []string) error {
 	if err := store.update(func(file *srServerFile) error {
 		for i := range file.Servers {
 			if file.Servers[i].Name == name {
+				old := file.Servers[i]
 				if !adminTokenSet {
 					next.AdminToken = file.Servers[i].AdminToken
 				}
@@ -449,6 +419,10 @@ func (r srRunner) serverAdd(store srServerStore, args []string) error {
 				next.RetiredTailscaleNodeID = file.Servers[i].RetiredTailscaleNodeID
 				if err := validateTenantServerConfig(context.Background(), next); err != nil {
 					return err
+				}
+				inherited := !adminTokenSet && old.AdminToken != "" || !accountImportTokenSet && old.AccountImportToken != "" || !tenantKeySet && old.TenantKey != ""
+				if !*reuse && old.URL != next.URL && inherited {
+					return fmt.Errorf("cannot reuse saved credentials at a different URL, supply new credentials or use --reuse-credentials")
 				}
 				next.RetiredTailscaleNodeID = ""
 				file.Servers[i] = next
@@ -523,27 +497,44 @@ func (r srRunner) serverUse(store srServerStore, args []string) error {
 	return nil
 }
 
-func (r srRunner) serverCurrent(store srServerStore) error {
+func activeServerName(file srServerFile) (string, error) {
+	if target := explicitServerTarget(); target != "" {
+		return target, nil
+	}
 	config, err := loadRoutingConfig()
 	if err != nil {
-		return err
+		return "", err
 	}
+	if config.EffectiveCredentialSource() == credentialSourceLocal {
+		return "local", nil
+	}
+	return file.Default, nil
+}
+
+func (r srRunner) serverCurrent(store srServerStore) error {
 	file, err := store.load()
 	if err != nil {
 		return err
 	}
-	if strings.TrimSpace(file.Default) == "" || config.EffectiveCredentialSource() == credentialSourceLocal {
-		fmt.Fprintln(r.out, "Default Codex server: local")
-		return nil
+	name, err := activeServerName(file)
+	if err != nil {
+		return err
 	}
-	if isRetiredServerName(file.Default) {
+	if isRetiredServerName(name) {
 		return errRetiredTeamRouting
 	}
-	server, ok := file.find(file.Default)
-	if !ok {
-		return fmt.Errorf("default server %q not found", file.Default)
+	if explicitServerTarget() != "" {
+		fmt.Fprint(r.out, "Environment override: ")
 	}
-	fmt.Fprintf(r.out, "Default Codex server: %s\t%s\n", server.Name, redactedServerURL(server.URL))
+	if isLocalServerName(name) {
+		fmt.Fprintln(r.out, "Subrouter server: local")
+		return nil
+	}
+	server, ok := file.find(name)
+	if !ok {
+		return fmt.Errorf("default server %q not found", name)
+	}
+	fmt.Fprintf(r.out, "Subrouter server: %s\t%s\n", server.Name, redactedServerURL(server.URL))
 	return nil
 }
 
@@ -617,9 +608,16 @@ func explicitLocalServerTarget() bool {
 	return target != "" && isLocalServerName(target)
 }
 
+func (r srRunner) serverTarget() string {
+	if r.target != "" {
+		return r.target
+	}
+	return explicitServerTarget()
+}
+
 func (r srRunner) selectedRemoteServer() (srServerConfig, bool, error) {
 	store := defaultSRServerStore(r.store)
-	if serverName := explicitServerTarget(); serverName != "" {
+	if serverName := r.serverTarget(); serverName != "" {
 		if isLocalServerName(serverName) {
 			return srServerConfig{}, false, nil
 		}
@@ -920,17 +918,20 @@ func (r srRunner) serverStatusFor(ctx context.Context, server srServerConfig) er
 	// The trailing sections are independent server reads. Start them now so
 	// they overlap the usage fetch instead
 	// of adding one round trip each after the table prints.
-	sections := r.startServerStatusSections(ctx, server,
-		srRunner.printDeploymentVisibilityStatus,
-		srRunner.printCodexCapacityStatus,
-		srRunner.printTokenUsageStatus,
-	)
+	var sections []*serverStatusSection
+	if r.provider == "" {
+		sections = r.startServerStatusSections(ctx, server,
+			srRunner.printDeploymentVisibilityStatus,
+			srRunner.printCodexCapacityStatus,
+			srRunner.printTokenUsageStatus,
+		)
+	}
 	usage, available, err := r.fetchServerStatusUsage(ctx, server)
 	if err != nil {
 		return err
 	}
 	if available {
-		rows := usageRowsFromServerUsageStatuses(usage)
+		rows := r.providerRows(usageRowsFromServerUsageStatuses(usage))
 		fmt.Fprintln(r.out, r.serverHeading(server))
 		displayUsageRowsPerGroup(r.out, rows)
 		printAccountCountSummary(r.out, rows)
@@ -939,6 +940,9 @@ func (r srRunner) serverStatusFor(ctx context.Context, server srServerConfig) er
 			_, _ = r.out.Write(section.out.Bytes())
 		}
 		return nil
+	}
+	if r.provider != "" {
+		return fmt.Errorf("server does not provide usage by provider")
 	}
 	res, err := r.fetchServerAccountsResponse(ctx, server)
 	if err != nil {
@@ -1014,6 +1018,7 @@ func (r srRunner) listServerAccounts(ctx context.Context, server srServerConfig,
 	if err != nil {
 		return err
 	}
+	remoteAccounts = slices.DeleteFunc(remoteAccounts, func(a remoteServerAccount) bool { return !r.matchesProvider(a.Provider) })
 	fmt.Fprintln(r.out, r.serverHeading(server))
 	if len(remoteAccounts) == 0 {
 		fmt.Fprintln(r.out, "No accounts configured on server.")
@@ -1056,38 +1061,9 @@ func (r srRunner) listServerAccounts(ctx context.Context, server srServerConfig,
 }
 
 func (r srRunner) addKeyToServer(ctx context.Context, server srServerConfig, args []string) error {
-	provider, err := parseAddKeyProviderArgs(r.programOrSubrouter()+" add-key", r.errOut, args)
+	provider, label, key, err := r.readKey(args)
 	if err != nil {
 		return err
-	}
-	reader := bufio.NewReader(r.in)
-	label, err := promptLine(r.out, reader, "Label (e.g. work, personal): ")
-	if err != nil {
-		return err
-	}
-	keyPrompt := "API key"
-	if provider == accounts.ProviderCodex {
-		keyPrompt = "API key (sk-...)"
-	}
-	key, err := promptSecret(
-		r.out,
-		reader,
-		r.in,
-		keyPrompt+": ",
-	)
-	if err != nil {
-		return err
-	}
-	label = strings.TrimSpace(label)
-	key = strings.TrimSpace(key)
-	if label == "" {
-		return fmt.Errorf("label is required")
-	}
-	if key == "" {
-		return fmt.Errorf("API key is required")
-	}
-	if provider == accounts.ProviderCodex && !strings.HasPrefix(key, "sk-") {
-		return fmt.Errorf("invalid API key format, expected sk-...")
 	}
 	emailPrefix := "apikey:"
 	if provider != accounts.ProviderCodex {
@@ -1273,7 +1249,7 @@ func (r srRunner) account(ctx context.Context, args []string) error {
 		if _, err := loadRoutingConfig(); err != nil {
 			return err
 		}
-		return r.list(args[1:])
+		return r.list(ctx, args[1:])
 	}
 	if !ok {
 		return fmt.Errorf("account policy commands require a selected self-hosted server; run %s remote use <name>", r.programOrSubrouter())

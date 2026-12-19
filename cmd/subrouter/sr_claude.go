@@ -27,12 +27,13 @@ import (
 const srClaudeHelp = `sr claude - Manage Claude profiles
 
 Usage:
-  sr add claude <name>          Add a profile from a 1-year Claude setup token
+  sr claude add <name>          Add a profile from a 1-year Claude setup token
+    --setup-token               Default for sr add claude <name>
                                 (runs 'claude setup-token' to mint it)
     --token TOKEN|-             Use an existing setup token or read it from stdin
     --oauth                     Use browser OAuth instead (same as 'sr claude login')
   sr claude login [name]        Add a profile with file-backed browser OAuth (defaults to the account email)
-  sr claude list                List managed profiles and setup-token expiry
+  sr claude list                List Claude accounts on the selected target
   sr claude remove <name>       Remove a local profile
   sr claude push [name]         Upload a profile to the default Subrouter server
   sr claude pick                Show the profile with the most quota left
@@ -118,9 +119,12 @@ func (r claudeRunner) run(ctx context.Context, args []string) error {
 		}
 		return r.addOAuth(ctx, options.name)
 	case "list", "ls", "status":
+		if len(args) != 1 {
+			return fmt.Errorf("usage: sr claude list")
+		}
 		return r.list(ctx, false)
 	case "remove", "rm":
-		if len(args) < 2 {
+		if len(args) != 2 {
 			return fmt.Errorf("usage: sr claude remove <name>")
 		}
 		return r.remove(ctx, args[1])
@@ -164,13 +168,14 @@ type claudeAddOptions struct {
 // never place it on a command line.
 func parseClaudeAddArgs(args []string) (claudeAddOptions, error) {
 	var options claudeAddOptions
+	setup := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		switch {
 		case arg == "--oauth", arg == "--login":
 			options.oauth = true
 		case arg == "--setup-token":
-			options.oauth = false
+			setup = true
 		case arg == "--token":
 			if i+1 >= len(args) {
 				return options, fmt.Errorf("usage: sr add claude <name> --token <token|->")
@@ -191,6 +196,9 @@ func parseClaudeAddArgs(args []string) (claudeAddOptions, error) {
 			}
 			options.name = arg
 		}
+	}
+	if setup && options.oauth {
+		return options, fmt.Errorf("--setup-token and --oauth are mutually exclusive")
 	}
 	if options.oauth && (options.token != "" || options.tokenFromStdin) {
 		return options, fmt.Errorf("--oauth and --token are mutually exclusive")

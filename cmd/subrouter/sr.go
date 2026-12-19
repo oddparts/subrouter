@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -52,14 +53,17 @@ const srHelp = `sr - Manage Subrouter accounts
 
 Usage:
   sr                    Show usage across all configured providers
+  sr <provider> help    Show enrollment methods and account commands
+  sr <provider> status [--server NAME] [--json] [--refresh]
+  sr <provider> add-key [LABEL]   Prompt for an API key
   sr add                Ask whether to add Codex or Claude
-  sr add codex          Add Codex to the selected server or local daemon
-  sr add claude         Add Claude to the selected server or local daemon
-  sr add grok           Add a Grok subscription to the local pool
+  sr codex add [--oauth | --device-auth]    Browser or device login
+  sr claude add NAME [--setup-token | --oauth]    Setup token or browser login
+  sr grok login         Add a Grok subscription to the local pool
   sr add-key            Add an API key account for Codex
   sr add-key --provider <name>
                         Add an API key account for another provider
-                        (kimi, zai, openrouter, deepseek, together, fireworks,
+                        (gemini, kimi, zai, openrouter, deepseek, together, fireworks,
                         opencode-zen, grok, qwen, qwen-token,
                         qwen-anthropic, claude)
   sr key-credit         List Claude API-key credit grants (remaining, expiry, pace)
@@ -74,7 +78,7 @@ Usage:
                         Show the selected server's session assignments (alias: sr whoami)
   sr qwen subscription login <label>
                         Add an isolated Qwen.ai Plus/Pro subscription
-  sr qwen login [--console-account <email-or-label>] <account>
+  sr qwen quota login <account> [--console-account <email-or-label>]
                         Authorize live Lite/Pro and quota status for one Token Plan
   sr kimi login <label> Add an isolated Kimi subscription account
   sr kimi list          List Kimi CLI and managed subscription accounts
@@ -97,11 +101,9 @@ Usage:
   sr daemon unbind-state
                         Remove the loopback serving-store binding
 
-  sr remote -v          List the local daemon and named servers
-  sr remote use local   Select the local server
-  sr remote add <name> <url>
-                        Add a self-hosted Subrouter
-  sr remote use <name>  Select a named server
+  sr server list        List the local daemon and named servers
+  sr server current     Show the active server
+  sr server health      Check reachability
 
 Advanced setup:
   sr storage            Show the active credential source
@@ -133,12 +135,12 @@ Provider accounts:
   sr antigravity        Manage Antigravity accounts
   sr agy add <label> --credential-file <path>  Enroll an Antigravity OAuth account
 
-  sr server             Legacy form of sr remote
-  sr server add <name> --url <url> [--default]
+  sr remote             Alias for sr server
+  sr server add <name> <url> [--default]
   sr server use <name|local>
   sr server rename <old> <new>
-  sr server login <name> [--device-auth]
-  sr server sync <name> [--device-auth] [--yes]
+  sr codex login --server <name> [--device-auth]
+  sr codex sync --server <name> [--device-auth] [--yes]
 
   sr tenant create <name> [--server <name>]
   sr tenant list [--server <name>]
@@ -154,8 +156,11 @@ These account commands also work at top level as subrouter <command> and sr <com
 `
 
 type srRunner struct {
-	program string
-	store   accounts.CodexStore
+	program  string
+	target   string
+	provider accounts.Provider
+	keyOnly  bool
+	store    accounts.CodexStore
 	// useServingAPI is enabled by the real CLI entrypoint. Direct unit runners
 	// leave it false so injected stores remain hermetic and never contact a
 	// developer's live loopback daemon.
@@ -280,16 +285,18 @@ func codexStoreForCommand(args []string) accounts.CodexStore {
 	return accounts.DefaultCodexStore()
 }
 
-func normalizeProviderAddArgs(args []string) []string {
-	if len(args) >= 2 && args[1] == "add" && (args[0] == "codex" || args[0] == "claude") {
-		return append([]string{"add", args[0]}, args[2:]...)
-	}
-	return args
-}
-
 func (r srRunner) run(ctx context.Context, args []string) error {
 	ctx = withSRV2Discovery(ctx)
-	args = normalizeProviderAddArgs(args)
+	if len(args) > 0 {
+		var err error
+		args, err = r.providerArgs(args)
+		if err != nil || len(args) == 0 {
+			return err
+		}
+		if r.target != "" && !isLocalServerName(r.target) && explicitLocalStateAuthority() {
+			return fmt.Errorf("--server conflicts with SUBROUTER_STATE_DIR")
+		}
+	}
 	// Bare sr prints the status table when a server answers, so `sr --json`
 	// is the machine-readable form of that same view.
 	if len(args) == 1 && args[0] == "--json" {
@@ -341,13 +348,7 @@ func (r srRunner) run(ctx context.Context, args []string) error {
 		return r.keyCredit(ctx, args[1:])
 	}
 	var source credentialSource
-	// A named server in the environment is an explicit, one-command target.
-	// Honor it before the persisted credential source so wrappers such as
-	// `SUBROUTER_SERVER=gcp-staging sr add` upload directly to that server
-	// even when this machine normally uses the local daemon. explicitServerTarget
-	// owns the SUBROUTER_SERVER / SUBROUTER_CODEX_SERVER precedence so this
-	// check and selectedRemoteServer can never disagree on the target.
-	if target := explicitServerTarget(); target != "" && shouldRouteSRCommand(args[0]) {
+	if target := r.serverTarget(); target != "" && shouldRouteSRCommand(args[0]) {
 		if isLocalServerName(target) {
 			source = credentialSourceLocal
 		} else if handled, err := r.runSelectedRemoteAccountCommand(ctx, args); handled {
@@ -366,6 +367,7 @@ func (r srRunner) run(ctx context.Context, args []string) error {
 			return err
 		}
 	}
+	localManagement := localOnboardingCommand(args) || r.provider != "" && (args[0] == "remove" || args[0] == "list")
 	if r.useServingAPI && (source == credentialSourceLocal || source == credentialSourceNamedServer) && servingAPIAccountCommand(args[0]) && !explicitLocalStateAuthority() {
 		var server srServerConfig
 		var err error
@@ -380,7 +382,7 @@ func (r srRunner) run(ctx context.Context, args []string) error {
 			// A stock per-user daemon shares the local store but has no protected
 			// import credential. Keep onboarding off an unrelated loopback process;
 			// an explicitly credentialed local daemon remains authoritative below.
-			if localOnboardingCommand(args) {
+			if localManagement {
 				if serverHasAccountImportCredential(server) || localAuthority.accountImportEnabled {
 					// The daemon owns a protected import path (for example through
 					// a scoped token). Keep
@@ -403,7 +405,7 @@ func (r srRunner) run(ctx context.Context, args []string) error {
 				localServingAuthority = true
 			}
 		}
-		if localServingAuthority && source == credentialSourceNamedServer && localOnboardingCommand(args) {
+		if localServingAuthority && source == credentialSourceNamedServer && localManagement {
 			if !serverHasAccountImportCredential(server) && !localAuthority.accountImportEnabled {
 				routeToServingAPI = false
 			}
@@ -422,10 +424,23 @@ func (r srRunner) run(ctx context.Context, args []string) error {
 	case "import":
 		return r.importActive(ctx)
 	case "list", "ls":
-		return r.list(args[1:])
+		if r.provider == accounts.ProviderClaude && len(args) == 1 {
+			if err := r.claude(ctx, args); err != nil {
+				return err
+			}
+		}
+		if r.provider == accounts.ProviderKimi && len(args) == 1 {
+			if err := r.kimiCommand(ctx, args); err != nil {
+				return err
+			}
+		}
+		return r.list(ctx, args[1:])
 	case "remove", "rm":
-		if len(args) < 2 {
+		if len(args) != 2 || strings.HasPrefix(args[1], "-") || strings.TrimSpace(args[1]) == "" {
 			return fmt.Errorf("usage: subrouter remove <account>")
+		}
+		if r.provider == accounts.ProviderClaude && !r.keyOnly {
+			return r.claude(ctx, args)
 		}
 		return r.remove(ctx, args[1])
 	case "status":
@@ -635,7 +650,12 @@ func (r srRunner) runRemoteAccountCommand(ctx context.Context, server srServerCo
 		return r.antigravityRemote(ctx, server, args[1:])
 	case "import":
 		return r.unsupportedRemoteCommand(command, server, "copying a local refresh-token chain to a server is unsafe; use "+r.programOrSubrouter()+" add or "+r.programOrSubrouter()+" server sync "+server.Name)
-	case "remove", "rm", "trace", "breadcrumbs", "why", "add-admin-key", "list-admin-keys", "admin-keys", "remove-admin-key", "attach-project":
+	case "remove", "rm":
+		if !r.keyOnly && r.target != "" && !isLocalServerName(r.target) && (r.provider == accounts.ProviderClaude || r.provider == accounts.ProviderCodex) && len(args) == 2 {
+			return r.accountPolicyCommand(ctx, server, []string{"remove", string(r.provider), args[1]})
+		}
+		return r.unsupportedRemoteCommand(command, server, "use sr account remove <codex|claude> <account-id> for a named server")
+	case "trace", "breadcrumbs", "why", "add-admin-key", "list-admin-keys", "admin-keys", "remove-admin-key", "attach-project":
 		return r.unsupportedRemoteCommand(command, server, "this command has no remote-safe implementation yet")
 	default:
 		if strings.Contains(command, "@") {
@@ -649,11 +669,15 @@ func parseRemoteAddArgs(command string, args []string) (bool, error) {
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	deviceAuth := flags.Bool("device-auth", false, "use codex login --device-auth")
+	oauth := flags.Bool("oauth", false, "use browser OAuth login")
 	if err := flags.Parse(args); err != nil {
 		return false, err
 	}
 	if flags.NArg() != 0 {
-		return false, fmt.Errorf("unexpected arguments: %s", strings.Join(flags.Args(), " "))
+		return false, fmt.Errorf("Codex login does not accept an account name")
+	}
+	if *deviceAuth && *oauth {
+		return false, fmt.Errorf("--device-auth and --oauth cannot be used together")
 	}
 	return *deviceAuth, nil
 }
@@ -694,6 +718,9 @@ func (r srRunner) addProvider(ctx context.Context, args []string) error {
 		}
 		return r.grokSignIn(ctx)
 	case "kimi", "moonshot":
+		if len(args) > 2 {
+			return fmt.Errorf("usage: sr kimi add LABEL")
+		}
 		label := ""
 		if len(args) > 1 {
 			label = args[1]
@@ -740,7 +767,7 @@ func (r srRunner) promptProvider() (string, error) {
 		return "", fmt.Errorf("no provider given; run '%s add codex' or '%s add claude'",
 			r.program, r.program)
 	}
-	fmt.Fprintf(r.out, "Which account do you want to add?\n\n  1) Codex   (ChatGPT subscription or API key)\n  2) Claude  (Anthropic subscription or API key)\n\nChoice [1]: ")
+	fmt.Fprintf(r.out, "Which account do you want to add?\n\n  1) Codex   (ChatGPT login)\n  2) Claude  (browser login)\n\nChoice [1]: ")
 	line, err := bufio.NewReader(r.in).ReadString('\n')
 	if err != nil && strings.TrimSpace(line) == "" {
 		return "", fmt.Errorf("no provider selected")
@@ -785,36 +812,9 @@ func (r srRunner) addCodex(ctx context.Context, deviceAuth bool) error {
 }
 
 func (r srRunner) addKey(ctx context.Context, args []string) error {
-	provider, err := parseAddKeyProviderArgs(r.programOrSubrouter()+" add-key", r.errOut, args)
+	provider, label, key, err := r.readKey(args)
 	if err != nil {
 		return err
-	}
-	reader := bufio.NewReader(r.in)
-	label, err := promptLine(r.out, reader, "Label (e.g. work, personal): ")
-	if err != nil {
-		return err
-	}
-	if label == "" {
-		return errors.New("label is required")
-	}
-	keyPrompt := "API key"
-	if provider == accounts.ProviderCodex {
-		keyPrompt = "API key (sk-...)"
-	}
-	key, err := promptSecret(
-		r.out,
-		reader,
-		r.in,
-		keyPrompt+": ",
-	)
-	if err != nil {
-		return err
-	}
-	if key == "" {
-		return errors.New("API key is required")
-	}
-	if provider == accounts.ProviderCodex && !strings.HasPrefix(key, "sk-") {
-		return errors.New("invalid API key format, expected sk-...")
 	}
 	var account accounts.StoredCodexAccount
 	var existed bool
@@ -834,34 +834,78 @@ func (r srRunner) addKey(ctx context.Context, args []string) error {
 	return nil
 }
 
-func parseAddKeyProviderArgs(command string, errOut io.Writer, args []string) (accounts.Provider, error) {
+func (r srRunner) readKey(args []string) (accounts.Provider, string, string, error) {
+	provider, label, err := parseKeyOptions(r.programOrSubrouter()+" add-key", r.errOut, args)
+	if err != nil {
+		return "", "", "", err
+	}
+	reader := bufio.NewReader(r.in)
+	if label == "" {
+		label, err = promptLine(r.out, reader, "Label (e.g. work, personal): ")
+		if err != nil {
+			return "", "", "", err
+		}
+	}
+	label = strings.TrimSpace(label)
+	if label == "" {
+		return "", "", "", errors.New("label is required")
+	}
+	keyPrompt := "API key"
+	if provider == accounts.ProviderCodex {
+		keyPrompt = "API key (sk-...)"
+	}
+	key, err := promptSecret(
+		r.out,
+		reader,
+		r.in,
+		keyPrompt+": ",
+	)
+	if err != nil {
+		return "", "", "", err
+	}
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return "", "", "", errors.New("API key is required")
+	}
+	if provider == accounts.ProviderCodex && !strings.HasPrefix(key, "sk-") {
+		return "", "", "", errors.New("invalid API key format, expected sk-...")
+	}
+	return provider, label, key, nil
+}
+
+func parseKeyOptions(command string, errOut io.Writer, args []string) (accounts.Provider, string, error) {
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
 	flags.SetOutput(errOut)
 	providerRaw := flags.String("provider", string(accounts.ProviderCodex), "API-key provider: "+proxy.APIKeyProviderList())
 	backend := flags.String("backend", "", "Qwen account backend: token-plan or coding-plan")
-	if err := flags.Parse(args); err != nil {
-		return "", err
+	pos, err := parseFlagsAnywhere(flags, args)
+	if err != nil {
+		return "", "", err
 	}
-	if flags.NArg() != 0 {
-		return "", fmt.Errorf("unexpected arguments: %s", strings.Join(flags.Args(), " "))
+	if len(pos) > 1 {
+		return "", "", fmt.Errorf("usage: %s [LABEL] [--provider NAME] [--backend PLAN]", command)
+	}
+	label := ""
+	if len(pos) == 1 {
+		label = pos[0]
 	}
 	provider, err := parseAPIKeyProvider(*providerRaw)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if *backend != "" {
 		if provider != accounts.ProviderQwen {
-			return "", fmt.Errorf("--backend requires --provider qwen")
+			return "", "", fmt.Errorf("--backend requires --provider qwen")
 		}
 		switch strings.ToLower(strings.TrimSpace(*backend)) {
 		case "token-plan":
 			provider = accounts.ProviderQwenToken
 		case "coding-plan":
 		default:
-			return "", fmt.Errorf("unsupported Qwen backend %q; use token-plan or coding-plan", *backend)
+			return "", "", fmt.Errorf("unsupported Qwen backend %q; use token-plan or coding-plan", *backend)
 		}
 	}
-	return provider, nil
+	return provider, label, nil
 }
 
 func (r srRunner) importActive(ctx context.Context) error {
@@ -918,7 +962,7 @@ func (r srRunner) accountListIDs(args []string) (bool, error) {
 	return false, fmt.Errorf("usage: %s list [--ids]", r.programOrSubrouter())
 }
 
-func (r srRunner) list(args []string) error {
+func (r srRunner) list(ctx context.Context, args []string) error {
 	showIDs, err := r.accountListIDs(args)
 	if err != nil {
 		return err
@@ -927,11 +971,32 @@ func (r srRunner) list(args []string) error {
 	if err != nil {
 		return err
 	}
-	active, err := r.store.DetectActiveAccount()
-	if err != nil {
-		return err
+	if r.provider != "" {
+		all = slices.DeleteFunc(all, func(a accounts.StoredCodexAccount) bool { return !r.matchesProvider(a.ProviderOrDefault()) })
+		if r.provider == accounts.ProviderGrok {
+			subs, err := r.grokStore().ListAccounts(ctx)
+			if err != nil {
+				return err
+			}
+			for _, a := range subs {
+				fmt.Fprintln(r.out, a.ID)
+			}
+			if len(subs) > 0 && len(all) == 0 {
+				return nil
+			}
+		}
+	}
+	active := ""
+	if r.matchesProvider(accounts.ProviderCodex) {
+		active, err = r.store.DetectActiveAccount()
+		if err != nil {
+			return err
+		}
 	}
 	if len(all) == 0 {
+		if r.provider == accounts.ProviderClaude || r.provider == accounts.ProviderKimi {
+			return nil
+		}
 		fmt.Fprintln(r.out, "No accounts configured. Run 'subrouter add' to add one.")
 		return nil
 	}
@@ -960,7 +1025,9 @@ func (r srRunner) list(args []string) error {
 	if needsIDsHint {
 		fmt.Fprintf(r.out, "Some accounts share a display name. Use `%s list --ids` to select one.\n", r.programOrSubrouter())
 	}
-	fmt.Fprintln(r.out, "* = currently active in ~/.codex/auth.json")
+	if r.matchesProvider(accounts.ProviderCodex) {
+		fmt.Fprintln(r.out, "* = currently active in ~/.codex/auth.json")
+	}
 	return nil
 }
 
@@ -1083,6 +1150,9 @@ func (r srRunner) status(ctx context.Context, opts srStatusOptions) error {
 		serverStatus = r.serverStatusJSONFor
 	}
 	source := config.EffectiveCredentialSource()
+	if target := r.serverTarget(); target != "" && isLocalServerName(target) {
+		source = credentialSourceLocal
+	}
 	switch source {
 	case credentialSourceNamedServer:
 		if explicitLocalStateAuthority() {
@@ -1114,14 +1184,16 @@ func (r srRunner) status(ctx context.Context, opts srStatusOptions) error {
 	if opts.json {
 		return r.localStatusJSON(ctx)
 	}
-	if err := printCodexIsolationStatus(r.out, r.store); err != nil {
-		return err
+	if r.matchesProvider(accounts.ProviderCodex) {
+		if err := printCodexIsolationStatus(r.out, r.store); err != nil {
+			return err
+		}
 	}
 	rows, err := r.fetchUsageRows(ctx)
 	if err != nil {
 		return err
 	}
-	displayUsageRows(r.out, rows, false)
+	displayUsageRows(r.out, r.providerRows(rows), false)
 	return nil
 }
 
@@ -1190,8 +1262,8 @@ func (r srRunner) fetchUsageRows(ctx context.Context) ([]srUsageRow, error) {
 
 func (r srRunner) remove(ctx context.Context, selector string) error {
 	selector = strings.TrimSpace(selector)
-	removeGrok := selector == "grok-subscription"
-	if !removeGrok {
+	removeGrok := !r.keyOnly && r.matchesProvider(accounts.ProviderGrok) && selector == "grok-subscription"
+	if !r.keyOnly && !removeGrok && r.matchesProvider(accounts.ProviderGrok) {
 		grokAccounts, listErr := r.grokStore().ListAccounts(ctx)
 		if listErr == nil {
 			for _, candidate := range grokAccounts {
@@ -1228,7 +1300,7 @@ func (r srRunner) remove(ctx context.Context, selector string) error {
 		fmt.Fprintf(r.out, "Removed account: %s\n", removed.ID)
 		return nil
 	}
-	if strings.HasPrefix(selector, "kimi-subscription:") {
+	if r.provider == "" && strings.HasPrefix(selector, "kimi-subscription:") {
 		var removed baseaccount.Account
 		var ok bool
 		err := proxy.PublishAccountDiskMutation(ctx, r.store.StoreDir(), func() (bool, error) {
@@ -1252,6 +1324,12 @@ func (r srRunner) remove(ctx context.Context, selector string) error {
 	if !ok {
 		return fmt.Errorf("no account found matching %q", selector)
 	}
+	if r.keyOnly && !account.IsAPIKey() {
+		return fmt.Errorf("expected an API-key account")
+	}
+	if !r.matchesProvider(account.ProviderOrDefault()) {
+		return fmt.Errorf("account does not belong to %s", r.provider)
+	}
 	accountID := account.Email
 	isQwenToken := account.ProviderOrDefault() == accounts.ProviderQwenToken
 	err = proxy.PublishAccountDiskMutation(ctx, r.store.StoreDir(), func() (bool, error) {
@@ -1259,12 +1337,12 @@ func (r srRunner) remove(ctx context.Context, selector string) error {
 			root := agentqwen.ConsoleRootForStore(r.store)
 			account, ok, err = removeQwenStoredAccount(
 				func() error { return agentqwen.RemoveConsoleCredentialIn(root, accountID) },
-				func() (accounts.StoredCodexAccount, bool, error) { return r.store.RemoveStored(accountID) },
+				func() (accounts.StoredCodexAccount, bool, error) { return r.store.RemoveStoredExact(account) },
 			)
 			return ok, err
 		}
 		var removeErr error
-		account, ok, removeErr = r.store.RemoveStored(accountID)
+		account, ok, removeErr = r.store.RemoveStoredExact(account)
 		if removeErr != nil {
 			return false, removeErr
 		}

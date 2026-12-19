@@ -129,7 +129,6 @@ func runForProgram(program string, args []string) error {
 	if program == "cx" || program == "cx.exe" {
 		return errors.New("cx has been retired; use sr or subrouter")
 	}
-	args = normalizeProviderAddArgs(args)
 	if len(args) == 0 {
 		if program == "sr" {
 			return srForProgram(program, nil)
@@ -147,7 +146,7 @@ func runForProgram(program string, args []string) error {
 	case "rollback":
 		return runRollbackCommand(program, args[1:])
 	}
-	if isCodexAccountCommand(args) {
+	if commandProvider(args[0]) != "" {
 		return srForProgram(program, args)
 	}
 	if program == "sr" &&
@@ -1299,7 +1298,10 @@ Usage:
   %[1]s                    Show usage across all configured providers
   %[1]s add                Add an account; asks whether it is Codex or Claude
   %[1]s add codex          Add a Codex account (opens OAuth login)
-  %[1]s add claude         Add a Claude account (opens OAuth login)
+  %[1]s add claude         Enroll a Claude setup token
+  %[1]s <provider> help    Show provider login, key and account options
+  %[1]s server help        Manage server connections (alias: remote)
+  %[1]s status --server NAME   Show usage without switching servers
   %[1]s add-key            Add an API key account
   %[1]s import             Import current ~/.codex/auth.json account
   %[1]s list [--ids]       List accounts; --ids adds exact identifiers
@@ -1325,17 +1327,17 @@ Usage:
                            Enroll the full isolated candidate by default; repeat --only for
                            validation-only accounts (partial candidates cannot activate)
 
-  %[1]s remote -v          List local and named Subrouter servers
-  %[1]s remote use local   Select the local server
-  %[1]s remote add <name> <url>
-                           Add a self-hosted Subrouter
-  %[1]s remote use <name>  Select a named server
+  %[1]s server list        List local and named Subrouter servers
+  %[1]s server current     Show the active server
+  %[1]s server health      Check reachability
+  %[1]s codex login --server NAME [--device-auth]
+  %[1]s codex sync --server NAME [--dry-run]
 
   %[1]s daemon status      Show local proxy health
 
   %[1]s server             Manage named Subrouter servers
   %[1]s server status      Show server health
-  %[1]s server add <name> --url <url> [--default]
+  %[1]s server add <name> <url> [--default]
   %[1]s server use <name|local>
   %[1]s server rename <old> <new>
   %[1]s server login <name> [--device-auth]

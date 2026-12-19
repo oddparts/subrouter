@@ -37,13 +37,13 @@ func TestQwenBackendEnrollmentFlags(t *testing.T) {
 		args []string
 		want accounts.Provider
 	}{{[]string{"--provider", "qwen", "--backend", "token-plan"}, accounts.ProviderQwenToken}, {[]string{"--provider", "qwen", "--backend", "coding-plan"}, accounts.ProviderQwen}, {[]string{"--provider", "qwen-token"}, accounts.ProviderQwenToken}} {
-		got, err := parseAddKeyProviderArgs("test", io.Discard, tt.args)
+		got, _, err := parseKeyOptions("test", io.Discard, tt.args)
 		if err != nil || got != tt.want {
 			t.Fatalf("args=%v got=%s err=%v", tt.args, got, err)
 		}
 	}
 	for _, args := range [][]string{{"--provider", "codex", "--backend", "token-plan"}, {"--provider", "qwen", "--backend", "unknown"}} {
-		if _, err := parseAddKeyProviderArgs("test", io.Discard, args); err == nil {
+		if _, _, err := parseKeyOptions("test", io.Discard, args); err == nil {
 			t.Fatalf("accepted invalid backend: %v", args)
 		}
 	}

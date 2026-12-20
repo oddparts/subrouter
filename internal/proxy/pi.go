@@ -276,12 +276,19 @@ func (s Server) v2Discovery(w http.ResponseWriter, r *http.Request, usageOnly bo
 		return
 	}
 	id := s.v2Names.resolve(requestedID)
+	var metadata map[string]metadataShard
+	if s.ModelMetadata != nil {
+		metadata = s.ModelMetadata.snapshot(now)
+	}
 	rows := make([]piModel, 0, len(models))
 	for _, m := range models {
 		if requestedID != "" && id != m.ID {
 			continue
 		}
 		m.Quota = m.quota(usage)
+		if len(metadata) > 0 {
+			m.applyPublishedMetadata(metadata)
+		}
 		if requestedID != "" {
 			v2Snapshot(w, r, m, time.Time{})
 			return

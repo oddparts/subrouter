@@ -42,6 +42,7 @@ type piEligibility map[string]piBinding
 
 type piBinding struct {
 	provider   accounts.Provider
+	auth       accounts.AuthMode
 	owner      *AccountRef
 	generation uint64
 	credential string
@@ -91,10 +92,16 @@ type piModel struct {
 	Created    *string        `json:"created_at"`
 	Aliases    []string       `json:"aliases"`
 	Quota      []piQuota      `json:"quota"`
-	observedAt time.Time
-	allowed    piEligibility
-	route      claudeCodeRoute
-	wireModel  string
+
+	Profile *piModelProfile `json:"profile,omitempty"`
+	Pricing []piModelPrice  `json:"pricing,omitempty"`
+	Effort  *piModelEffort  `json:"effort,omitempty"`
+
+	observedAt   time.Time
+	allowed      piEligibility
+	route        claudeCodeRoute
+	wireModel    string
+	nameFallback bool
 }
 
 func (m piModel) MarshalJSON() ([]byte, error) {
@@ -193,8 +200,9 @@ func piMetadata(row map[string]any, route claudeCodeRoute, id string) piModel {
 	n := func(key string) int { v, _ := row[key].(float64); return max(0, int(v)) }
 	family, version, _, _ := ccFamily(id)
 	base, path, _ := piOperationPaths(route.API)
+	name := stringField(row, "display_name")
 	m := piModel{
-		ID: id, Name: cmp.Or(stringField(row, "display_name"), id), API: route.API,
+		ID: id, Name: cmp.Or(name, id), API: route.API, nameFallback: name == "",
 		BasePath: base, Path: path, Operations: piOperations(route),
 		Context: piKnownLimit(facts.Window, cmp.Or(n("context_window"), n("max_context_window"), n("max_input_tokens"), n("context_length"))),
 		Output:  piKnownLimit(cmp.Or(n("max_output_tokens"), n("max_tokens")), 0),
@@ -211,6 +219,7 @@ func piMetadata(row map[string]any, route claudeCodeRoute, id string) piModel {
 		m.Output = piKnownLimit(m.Output, 64000)
 	case accounts.ProviderCodex:
 		if route.AuthMode == accounts.AuthModeOAuth {
+			m.Thinking = slices.DeleteFunc(m.Thinking, func(level string) bool { return !piCodexEffortSupported(level) })
 			m.Context = piKnownLimit(n("max_context_window"), m.Context)
 			m.Images = true
 			m.Output = piKnownLimit(m.Output, 128000)
@@ -236,6 +245,9 @@ func piMetadata(row map[string]any, route claudeCodeRoute, id string) piModel {
 }
 
 func (m *piModel) merge(other piModel) {
+	if m.nameFallback && !other.nameFallback {
+		m.Name, m.nameFallback = other.Name, false
+	}
 	m.Context = piMinKnown(m.Context, other.Context)
 	m.Output = piMinKnown(m.Output, other.Output)
 	m.Images = m.Images && other.Images
@@ -467,7 +479,7 @@ func (s Server) piCatalogRequest(r *http.Request, requestedID string) ([]piModel
 			if scoped && !providerScope.allows(a) {
 				continue
 			}
-			src := &source{route: route, account: a, binding: piBinding{provider: a.Provider, credential: usageStatusCredentialKey(a)}}
+			src := &source{route: route, account: a, binding: piBinding{provider: a.Provider, auth: a.AuthMode, credential: usageStatusCredentialKey(a)}}
 			if index >= len(s.Accounts) {
 				src.binding.owner = s.AccountRef
 				src.binding.generation = generation
@@ -582,6 +594,9 @@ func (s Server) piCatalogRequest(r *http.Request, requestedID string) ([]piModel
 		}
 		candidate.binding.model = candidate.wireID
 		m.allowed[piAccountIdentity(src.account)] = candidate.binding
+		if s.ModelMetadata != nil {
+			s.ModelMetadata.observe(piMetadataRoute(candidate.binding.provider, candidate.binding.auth))
+		}
 	}
 	if !scoped {
 		models = googleSourceModels(models, snapshot, s.GeminiPaidFallback)

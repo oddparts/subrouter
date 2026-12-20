@@ -678,6 +678,7 @@ func serve(args []string) error {
 		LegacyStoreAttestation:   strings.TrimSpace(*localDataSocket) == "" && !envTrue("SUBROUTER_PRIVATE_DATA_ROUTER"),
 		Accounts:                 nil,
 		AccountRef:               accountRef,
+		ModelMetadata:            proxy.NewModelMetadata(),
 		Sessions:                 store,
 		SchedulerRef:             schedulerRef,
 		UsageScoreTTL:            usageScoreTTLForServe(*fetchUsage, *usageScoreTTL),
@@ -767,6 +768,7 @@ func serve(args []string) error {
 	// busy pools rarely hand a stale-score refresh to a request. The loop ends
 	// when this worker retires or shuts down (activeGenerationCtx) or drains.
 	go server.RunUsageScoreRefresher(activeGenerationCtx)
+	go server.RunModelMetadata(activeGenerationCtx)
 
 	// Find reset credits worth spending now (see proxy.planResetCreditSpends)
 	// and, per --reset-credit-autospend, log them (warn, the default) or

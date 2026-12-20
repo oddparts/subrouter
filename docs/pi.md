@@ -54,6 +54,12 @@ Use the catalog's compatibility settings on each model. Set the system role
 when developer messages are unsupported. Qwen uses `enable_thinking`. Apply
 `settings.body` to native requests. Null limits mean unknown.
 
+When present, `profile.summary` has a source and verification date. Compare
+models using the `api_reference` rates per million uncached input and output
+tokens. They are USD API list prices, including on subscription routes, not
+what the selected account pays. Match the input-token band when comparing
+long prompts. Subscription quota is separate; missing pricing means unknown.
+
 For Codex, `context_window` is the smallest maximum advertised by any
 eligible account. If an account omits `max_context_window`, its default
 window counts as its limit.

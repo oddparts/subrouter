@@ -203,6 +203,7 @@ type Server struct {
 	claudeCode            *claudeCodeState
 	v2IDs                 *v2Identities
 	v2Names               *v2ModelNames
+	ModelMetadata         *ModelMetadata
 	v2Events              *v2EventHub
 	v2Receipts            *v2ReceiptStore
 	v2Calibration         *v2CalibrationStore

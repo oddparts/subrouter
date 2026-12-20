@@ -508,6 +508,7 @@ func (m *MultiTenant) newTenantServer(ctx context.Context, t tenant.Tenant) (*Se
 		GeminiPaidFallback:  m.Base.GeminiPaidFallback,
 		Transport:           m.Base.Transport, Logger: m.Base.Logger,
 		Accounting:     m.Base.Accounting,
+		ModelMetadata:  m.Base.ModelMetadata,
 		AccountingPool: "tenant/" + t.ID,
 		TokenUsage:     NewTokenUsageRecorder(filepath.Join(dir, "token-usage.jsonl")),
 		MaxBodyBytes:   m.Base.MaxBodyBytes, UsageScoreTTL: m.Base.UsageScoreTTL,

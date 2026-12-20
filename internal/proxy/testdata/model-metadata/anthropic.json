@@ -1,0 +1,79 @@
+{
+  "id": "anthropic",
+  "models": {
+    "claude-haiku-5-5": {
+      "id": "claude-haiku-5-5",
+      "name": "Claude Haiku 5.5",
+      "description": "Fast Claude model for responsive assistance, classification, and lightweight agents",
+      "cost": {
+        "text": {
+          "input": {
+            "price": 0.1,
+            "cache": {
+              "read": 0.01,
+              "write": {
+                "5m": 0.125,
+                "1h": 0.2
+              }
+            },
+            "overrides": [
+              {
+                "when": {
+                  "context": {
+                    "gt": 100000
+                  }
+                },
+                "price": 0.5,
+                "cache": {
+                  "read": 0.05,
+                  "write": {
+                    "5m": 0.625,
+                    "1h": 1
+                  }
+                }
+              }
+            ]
+          },
+          "output": {
+            "price": 0.5,
+            "overrides": [
+              {
+                "when": {
+                  "context": {
+                    "gt": 100000
+                  }
+                },
+                "price": 2.5
+              }
+            ]
+          }
+        },
+        "web_search": {
+          "price": 10
+        },
+        "multipliers": [
+          {
+            "when": {
+              "region": {
+                "equals": "us"
+              }
+            },
+            "factor": {
+              "text": 1.1
+            }
+          },
+          {
+            "when": {
+              "batch": {
+                "equals": true
+              }
+            },
+            "factor": {
+              "text": 0.5
+            }
+          }
+        ]
+      }
+    }
+  }
+}

@@ -3162,6 +3162,63 @@
           "created_at": {
             "$ref": "#/components/schemas/OptionalDate"
           },
+          "profile": {
+            "type": "object",
+            "required": ["summary", "source", "verified_at"],
+            "properties": {
+              "summary": {"type": "string", "minLength": 1},
+              "source": {"type": "string", "format": "uri", "pattern": "^https://"},
+              "verified_at": {"type": "string", "format": "date"}
+            }
+          },
+          "pricing": {
+            "type": "array",
+            "description": "Sourced rates per million tokens. An API reference is not the selected route's rate.",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "required": ["kind", "unit", "input_per_million", "output_per_million", "pool", "source", "verified_at"],
+              "properties": {
+                "kind": {"enum": ["api", "api_reference", "subscription_overage", "subscription_allowance"]},
+                "unit": {"enum": ["USD", "credit"]},
+                "input_per_million": {"type": "number", "minimum": 0},
+                "output_per_million": {"type": "number", "minimum": 0},
+                "input_tokens": {
+                  "type": "object",
+                  "minProperties": 1,
+                  "properties": {
+                    "min_inclusive": {"type": "integer", "minimum": 0},
+                    "max_inclusive": {"type": "integer", "minimum": 0}
+                  }
+                },
+                "pool": {"type": "string", "minLength": 1, "description": "Provider catalog route ID."},
+                "source": {"type": "string", "format": "uri", "pattern": "^https://"},
+                "verified_at": {"type": "string", "format": "date"},
+                "applicability": {"type": "string", "minLength": 1},
+                "terms_source": {"type": "string", "format": "uri", "pattern": "^https://"}
+              }
+            }
+          },
+          "effort": {
+            "type": "object",
+            "required": ["source", "verified_at"],
+            "properties": {
+              "default_level": {"type": "string"},
+              "levels": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["id", "description"],
+                  "properties": {
+                    "id": {"type": "string"},
+                    "description": {"type": "string"}
+                  }
+                }
+              },
+              "source": {"type": "string", "format": "uri", "pattern": "^https://"},
+              "verified_at": {"type": "string", "format": "date"}
+            }
+          },
           "quota": {
             "type": "array",
             "items": {

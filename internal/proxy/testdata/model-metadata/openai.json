@@ -1,0 +1,116 @@
+{
+  "id": "openai",
+  "models": {
+    "gpt-6.2-sol": {
+      "id": "gpt-6.2-sol",
+      "description": "An efficient reasoning model for everyday work, multistep agentic workflows, and coding.",
+      "cost": {
+        "text": {
+          "input": {
+            "price": 2,
+            "cache": {
+              "read": 0.1,
+              "write": {
+                "30m": 2.5,
+                "12h": 5
+              }
+            },
+            "overrides": [
+              {
+                "when": {
+                  "context": {
+                    "gt": 272000
+                  }
+                },
+                "price": 4,
+                "cache": {
+                  "read": 0.2,
+                  "write": {
+                    "30m": 5,
+                    "12h": 10
+                  }
+                }
+              }
+            ]
+          },
+          "output": {
+            "price": 10,
+            "overrides": [
+              {
+                "when": {
+                  "context": {
+                    "gt": 272000
+                  }
+                },
+                "price": 15
+              }
+            ]
+          }
+        },
+        "web_search": {
+          "price": 10
+        },
+        "multipliers": [
+          {
+            "when": {
+              "service_tier": {
+                "equals": "priority"
+              }
+            },
+            "factor": {
+              "text": 2
+            }
+          },
+          {
+            "when": {
+              "service_tier": {
+                "equals": "ultrafast"
+              },
+              "date": {
+                "lt": "2027-03-01"
+              }
+            },
+            "factor": {
+              "text": 3
+            }
+          },
+          {
+            "when": {
+              "service_tier": {
+                "equals": "ultrafast"
+              },
+              "date": {
+                "gte": "2027-03-01"
+              }
+            },
+            "factor": {
+              "text": 6
+            }
+          },
+          {
+            "when": {
+              "not": {
+                "region": {
+                  "equals": "global"
+                }
+              }
+            },
+            "factor": {
+              "text": 1.1
+            }
+          },
+          {
+            "when": {
+              "batch": {
+                "equals": true
+              }
+            },
+            "factor": {
+              "text": 0.5
+            }
+          }
+        ]
+      }
+    }
+  }
+}

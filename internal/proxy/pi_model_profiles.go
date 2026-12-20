@@ -102,6 +102,10 @@ type feedModel struct {
 	Cost struct {
 		Text struct{ Input, Output feedRate }
 	} `json:"cost"`
+	Limit struct {
+		Context int `json:"context"`
+		Output  int `json:"output"`
+	} `json:"limit"`
 	verifiedAt string
 }
 
@@ -316,6 +320,10 @@ func (m *piModel) applyPublishedMetadata(shards map[string]metadataShard) {
 		route := piMetadataRoute(b.provider, b.auth)
 		profile := shards[route.profile]
 		if row := profile.models[b.model]; row.ID == b.model {
+			// Token Plan's /models omits context_window; fill it from the sourced profile unless the provider gave one.
+			if m.Context <= 0 && row.Limit.Context > 0 {
+				m.Context = row.Limit.Context
+			}
 			if m.nameFallback {
 				name := cleanMetadataText(row.DisplayName)
 				if name == "" {

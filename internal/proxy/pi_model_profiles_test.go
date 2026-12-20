@@ -120,6 +120,32 @@ func TestPiModelMetadataKeepsNativeDisplayName(t *testing.T) {
 	}
 }
 
+func TestPiModelMetadataFillsMissingContextWindow(t *testing.T) {
+	feed := []byte(`{"id":"alibaba-token-plan","models":{"qwen4-max":{"id":"qwen4-max","name":"Qwen4 Max","description":"Flagship Qwen model","limit":{"context":1000000,"output":262144}}}}`)
+	models := parseModelFeed("alibaba-token-plan", feed)
+	if models == nil || models["qwen4-max"].Limit.Context != 1000000 || models["qwen4-max"].Limit.Output != 262144 {
+		t.Fatalf("limit not parsed: %#v", models)
+	}
+	route := piMetadataRoute(accounts.ProviderQwenToken, accounts.AuthModeAPIKey)
+	shards := map[string]metadataShard{route.profile: {models: models}}
+
+	// Token Plan's /models omits context_window; the sourced profile fills it.
+	missing := piMetadata(map[string]any{"id": "qwen4-max"}, claudeCodeRoute{AccountProvider: accounts.ProviderQwen, API: claudeCodeAPIChat}, "qwen4-max")
+	missing.allowed["qw1"] = piBinding{provider: accounts.ProviderQwenToken, auth: accounts.AuthModeAPIKey, model: "qwen4-max"}
+	missing.applyPublishedMetadata(shards)
+	if missing.Context != 1000000 {
+		t.Fatalf("missing context_window not filled from profile: %d", missing.Context)
+	}
+
+	// A window the provider itself reported wins over the public profile.
+	reported := piMetadata(map[string]any{"id": "qwen4-max", "context_window": float64(262144)}, claudeCodeRoute{AccountProvider: accounts.ProviderQwen, API: claudeCodeAPIChat}, "qwen4-max")
+	reported.allowed["qw1"] = piBinding{provider: accounts.ProviderQwenToken, auth: accounts.AuthModeAPIKey, model: "qwen4-max"}
+	reported.applyPublishedMetadata(shards)
+	if reported.Context != 262144 {
+		t.Fatalf("provider-reported context_window overwritten: %d", reported.Context)
+	}
+}
+
 func TestPiModelMetadataFixture(t *testing.T) {
 	inputs := metadataInputs(t)
 	feeds := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

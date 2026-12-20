@@ -62,7 +62,11 @@ long prompts. Subscription quota is separate; missing pricing means unknown.
 
 For Codex, `context_window` is the smallest maximum advertised by any
 eligible account. If an account omits `max_context_window`, its default
-window counts as its limit.
+window counts as its limit. When a provider's model list omits
+`context_window` (as Alibaba's Token Plan does for Qwen, DeepSeek, and GLM),
+Subrouter fills it from `limit.context` on the matched models.dev profile
+row. A window the provider reports itself always wins; `null` still means
+unknown.
 
 Subrouter checks each credential's catalog, caches complete results for 30
 seconds and retries partial discovery after three seconds. A missing model

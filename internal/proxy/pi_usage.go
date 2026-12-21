@@ -63,6 +63,9 @@ type piAccountInfo struct {
 	State      string            `json:"state"`
 	Models     []string          `json:"models"`
 	ModelsAsOf *time.Time        `json:"models_as_of"`
+
+	Subscription            *accounts.SubscriptionInfo `json:"subscription,omitempty"`
+	SubscriptionObservation *accounts.ObservationMeta  `json:"subscription_observation,omitempty"`
 }
 
 type piAccount struct {
@@ -243,11 +246,24 @@ func (s Server) piUsageSnapshot() (map[string]AccountUsageStatus, map[piWindowKe
 func (s Server) piUsage(items []accounts.AccountWithPolicy, models []piModel, asOf time.Time) ([]piAccount, error) {
 	out := make([]piAccount, 0, len(items))
 	rows, history := s.piUsageSnapshot()
+	metadataRows := make([]AccountUsageStatus, len(items))
+	for i, item := range items {
+		account := item.Account
+		pool := accountProviderOrCodex(account)
+		if row, ok := rows[selectacct.ScoreKey(pool, account.ID)]; ok {
+			metadataRows[i] = row
+		} else {
+			metadataRows[i] = AccountUsageStatus{AccountStatus: AccountStatus{ID: account.ID, Provider: pool, AuthMode: account.AuthMode}}
+		}
+	}
+	if s.AccountRef != nil {
+		metadataRows = s.AccountRef.withSubscriptionMetadata(metadataRows)
+	}
 	for _, item := range items {
 		a := item.Account
 		pool := accountProviderOrCodex(a)
 		key := selectacct.ScoreKey(pool, a.ID)
-		row := rows[key]
+		row := metadataRows[len(out)]
 		id, err := s.v2IDs.id(a)
 		if err != nil {
 			return nil, err
@@ -257,6 +273,8 @@ func (s Server) piUsage(items []accounts.AccountWithPolicy, models []piModel, as
 			key:           key,
 			partial:       !row.UsageFresh || row.UsageFetchedAt.IsZero() || asOf.Sub(row.UsageFetchedAt) >= usageWindowsTTL,
 		}
+		u.Subscription = row.Subscription
+		u.SubscriptionObservation = row.SubscriptionObservation
 		if pool == accounts.ProviderClaude && a.AuthMode == accounts.AuthModeOAuth && row.ExtraUsage != nil {
 			u.PrepaidBalanceCents = piQuantity(row.ExtraUsage.CreditsBalance)
 		}

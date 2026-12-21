@@ -87,7 +87,7 @@ func TestSRV2StatusUsesAdvertisedSnapshotAndKeepsLegacyPrivilege(t *testing.T) {
 		case "/api/v2/capabilities":
 			fmt.Fprint(w, `{"operations":["GET /usage"]}`)
 		case "/api/v2/usage":
-			fmt.Fprint(w, `{"as_of":"2026-12-12T01:10:00Z","partial":true,"accounts":[{"id":"k7m4xp2n","pool":"codex","plan":"pro","state":"login_required","windows":[{"id":"weekly","seconds":604800,"models":[],"unit":"percentage_point","used":0,"observed_at":"2026-12-12T01:00:00Z"},{"id":"short","unit":"percentage_point","used":null}]}]}`)
+			fmt.Fprint(w, `{"as_of":"2026-12-12T01:10:00Z","partial":true,"accounts":[{"id":"k7m4xp2n","pool":"codex","plan":"pro","state":"login_required","subscription":{"source":"accounts_check","observed_at":"2026-12-12T01:00:00Z","renews_at":"2027-01-12T01:00:00Z","billing_period":"monthly","currency":"USD"},"subscription_observation":{"state":"fresh","source":"accounts_check","observed_at":"2026-12-12T01:00:00Z"},"windows":[{"id":"weekly","seconds":604800,"models":[],"unit":"percentage_point","used":0,"observed_at":"2026-12-12T01:00:00Z"},{"id":"short","unit":"percentage_point","used":null}]}]}`)
 		case "/_subrouter/usage-status":
 			fmt.Fprint(w, `[{"id":"legacy","email":"visible@example.com","provider":"codex"}]`)
 		default:
@@ -106,6 +106,9 @@ func TestSRV2StatusUsesAdvertisedSnapshotAndKeepsLegacyPrivilege(t *testing.T) {
 	if status.ID != "k7m4xp2n" || status.Error != "login required" || status.UsageObservation.State != accounts.ObservationStale ||
 		len(status.Windows) != 1 || status.Windows[0].UsedPercent != 0 {
 		t.Fatalf("translated snapshot = %+v", status)
+	}
+	if status.Subscription == nil || status.Subscription.BillingPeriod != "monthly" || status.SubscriptionObservation == nil || status.SubscriptionObservation.State != accounts.ObservationFresh {
+		t.Fatalf("subscription metadata was not translated: %+v", status)
 	}
 	config.AdminToken = "fixture-admin"
 	statuses, ok, err = runner.fetchServerStatusUsage(t.Context(), config)

@@ -598,6 +598,27 @@ func (r *AccountRef) qwenRoot() string {
 	return agentqwen.DefaultConsoleRoot()
 }
 
+func (r *AccountRef) qwenSubscriptionCredentialKey(accountID string) string {
+	const maxConfigSize = 64 << 10
+	path := agentqwen.ConsoleConfigPathIn(r.qwenRoot(), accountID)
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > maxConfigSize {
+		return ""
+	}
+	// Read the atomic config without waiting on the console renewal lock.
+	file, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer file.Close()
+	body, err := io.ReadAll(io.LimitReader(file, maxConfigSize+1))
+	if err != nil || len(body) > maxConfigSize || !json.Valid(body) {
+		return ""
+	}
+	digest := sha256.Sum256(body)
+	return hex.EncodeToString(digest[:])
+}
+
 // configureAPIKeyUpstreams binds status probes to the same effective
 // endpoints as inference routing. It is called while Handler is assembled,
 // before requests can observe the AccountRef.
@@ -1420,6 +1441,10 @@ type AccountUsageStatus struct {
 	// CapacityMarks is a Codex account's live capacity marks, one per
 	// (model, tier) pool; omitted when it has none.
 	CapacityMarks []AccountCapacityMark `json:"capacity_marks,omitempty"`
+
+	Subscription              *accounts.SubscriptionInfo `json:"subscription,omitempty"`
+	SubscriptionObservation   *accounts.ObservationMeta  `json:"subscription_observation,omitempty"`
+	subscriptionCredentialKey string
 }
 
 // withWeeklyCooked fills each status's WeeklyCooked verdict from its windows,
@@ -2370,7 +2395,19 @@ func (r *AccountRef) keyedAPIUsageStatusLive(ctx context.Context, stored account
 		usageStarted := time.Now().UTC()
 		usage, usageErr := agentqwen.FetchUsageIn(ctx, r.client, r.qwenRoot(), stored.Email)
 		usageObserved := time.Now().UTC()
+		credentialKey := r.qwenSubscriptionCredentialKey(stored.Email)
 		subscription, subscriptionErr := agentqwen.FetchSubscriptionIn(ctx, r.client, r.qwenRoot(), stored.Email)
+		if subscriptionErr == nil && credentialKey != "" && credentialKey == r.qwenSubscriptionCredentialKey(stored.Email) {
+			status.Subscription = &accounts.SubscriptionInfo{
+				Source: "qwen_console", ObservedAt: r.collectionClock().UTC(),
+				StartsAt: subscription.StartsAt, ExpiresAt: subscription.ExpiresAt,
+			}
+			switch subscription.Status {
+			case "valid", "expired":
+				status.Subscription.Status = subscription.Status
+			}
+			status.subscriptionCredentialKey = credentialKey
+		}
 		extraCredits, extraErr := agentqwen.FetchExtraCreditsIn(ctx, r.client, r.qwenRoot(), stored.Email)
 		status.Credits = extraCredits
 		if subscriptionErr == nil {
@@ -3795,6 +3832,9 @@ func (s Server) handleUsageStatus(w http.ResponseWriter, r *http.Request) {
 					statuses[i].Active = false
 				}
 			}
+		}
+		if s.AccountRef != nil {
+			statuses = s.AccountRef.withSubscriptionMetadata(statuses)
 		}
 		promoteUsableClaudeStatus(statuses)
 		writeJSON(w, statuses)

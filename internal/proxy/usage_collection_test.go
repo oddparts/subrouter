@@ -237,6 +237,7 @@ func TestMessagesRetryAfterFencesReplacementClaims(t *testing.T) {
 			if !replace {
 				want.Meta.NextAttemptAt = claim.providerRetryAt.UTC()
 				want.Meta.RetrySource = "provider_header"
+				want.ProviderRetryAt = claim.providerRetryAt.UTC()
 			}
 			if got := read(); !reflect.DeepEqual(got, want) {
 				t.Fatalf("deadline=%s source=%q, want %s %q with other observation fields preserved",

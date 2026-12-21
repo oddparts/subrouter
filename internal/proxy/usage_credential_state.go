@@ -70,4 +70,5 @@ func (r *AccountRef) migrateUsageCredentialState(previous, current accounts.Acco
 			return nil
 		})
 	}
+	r.migrateSubscriptionCredentialState(previous, current)
 }

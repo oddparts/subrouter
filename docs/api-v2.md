@@ -444,6 +444,19 @@ collection, then use the latest available readings. Provider collection
 limits still apply. Use `GET /usage?snapshot=1` to skip both lookups.
 Callers without pool access always get a cache-only read.
 
+Each account can include `subscription` and `subscription_observation`.
+The server collects these with enrolled provider grants, independently of
+status requests and quota polling. OAuth billing reads run hourly with jitter
+and provider backoff. Cached dates retain their original `observed_at` and
+disappear after 24 hours. Check the observation state before using them.
+
+Codex can report renewal, expiration, automatic renewal, billing period and
+currency for the selected workspace. Claude OAuth profiles can report status,
+subscription start, billing type and trial end. They do not expose the paid
+plan's renewal date. Kimi Code grants may lack billing permission. Antigravity
+billing is unsupported. Qwen dates come from its existing console collector.
+Missing fields stay unknown. Token expiry and quota resets are separate clocks.
+
 A null `models` field means support is unknown. Accounts that need login or
 are disabled do not make the catalog partial. A failed discovery on a
 serving account does. An exhausted account keeps its advertised models.

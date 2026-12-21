@@ -83,6 +83,9 @@ type srStatusAccountJSON struct {
 	// CreditsExhaustedUntil is when a Claude API key held out for a spent
 	// credit balance will be probed again.
 	CreditsExhaustedUntil *string `json:"credits_exhausted_until,omitempty"`
+
+	Subscription            *accounts.SubscriptionInfo `json:"subscription,omitempty"`
+	SubscriptionObservation *accounts.ObservationMeta  `json:"subscription_observation,omitempty"`
 }
 
 // All reported windows remain available independently, including calendar
@@ -325,6 +328,9 @@ func srStatusAccountFromRow(row srUsageRow, now time.Time) srStatusAccountJSON {
 		ServingHolds:          row.servingHolds,
 		LimitResets:           row.limitResets,
 		CreditsExhaustedUntil: creditsExhaustedUntil,
+
+		Subscription:            row.subscription,
+		SubscriptionObservation: row.subscriptionObservation,
 	}
 }
 

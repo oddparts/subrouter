@@ -23,15 +23,27 @@ import (
 const claudeUsageCollectionInterval = 10 * time.Minute
 
 type usageCollectionRecord struct {
-	CredentialKey      string                     `json:"credential_key"`
-	ClaimCredentialKey string                     `json:"claim_credential_key,omitempty"`
-	Meta               accounts.ObservationMeta   `json:"observation"`
-	Windows            []accounts.UsageWindow     `json:"windows,omitempty"`
-	Resets             *accounts.LimitResetStatus `json:"limit_resets,omitempty"`
-	Identity           string                     `json:"identity,omitempty"`
-	PlanType           string                     `json:"plan_type,omitempty"`
-	Status             *AccountUsageStatus        `json:"status,omitempty"`
-	Failures           int                        `json:"failures,omitempty"`
+	SubscriptionCredentialKey string                     `json:"subscription_credential_key,omitempty"`
+	CredentialKey             string                     `json:"credential_key"`
+	ClaimCredentialKey        string                     `json:"claim_credential_key,omitempty"`
+	Meta                      accounts.ObservationMeta   `json:"observation"`
+	ProviderRetryAt           time.Time                  `json:"provider_retry_at,omitzero"`
+	Windows                   []accounts.UsageWindow     `json:"windows,omitempty"`
+	Resets                    *accounts.LimitResetStatus `json:"limit_resets,omitempty"`
+	Identity                  string                     `json:"identity,omitempty"`
+	PlanType                  string                     `json:"plan_type,omitempty"`
+	Status                    *AccountUsageStatus        `json:"status,omitempty"`
+	Failures                  int                        `json:"failures,omitempty"`
+}
+
+func (r usageCollectionRecord) providerRetryDeadline() time.Time {
+	if !r.ProviderRetryAt.IsZero() {
+		return r.ProviderRetryAt
+	}
+	if r.Meta.RetrySource == "retry_after" || r.Meta.RetrySource == "provider_header" {
+		return r.Meta.NextAttemptAt
+	}
+	return time.Time{}
 }
 
 type usageCollectionClaim struct {
@@ -121,7 +133,7 @@ func (r *AccountRef) claimUsageCollection(account accounts.Account, resources ..
 	if len(resources) > 0 {
 		resource = resources[0]
 	}
-	credentialKey := usageWindowsCredentialKey(account)
+	credentialKey := collectionCredentialKey(account, resource)
 	var exhaustedAt time.Time
 	if resource == "usage" || resource == "messages_probe" {
 		exhaustedAt = r.exhaustedUsageObservedAt(account)
@@ -129,6 +141,9 @@ func (r *AccountRef) claimUsageCollection(account accounts.Account, resources ..
 	now := r.collectionClock()
 	claim := &usageCollectionClaim{path: usageCollectionPath(r.store, account, resource), started: now, resource: resource}
 	err := withUsageCollectionRecord(claim.path, func(record *usageCollectionRecord) error {
+		if resource == "subscription" && !r.subscriptionCanonicalOwnerCurrent(account) {
+			return errors.New("subscription credential changed")
+		}
 		if record.CredentialKey == credentialKey && record.Meta.State == accounts.ObservationFresh &&
 			record.Meta.Failure == nil && record.Meta.RetrySource == "cadence" &&
 			!record.Meta.ObservedAt.IsZero() && !record.Meta.ObservedAt.Before(record.Meta.AttemptedAt) &&
@@ -142,7 +157,14 @@ func (r *AccountRef) claimUsageCollection(account accounts.Account, resources ..
 		// to the exact credential that produced them.
 		oldMessagesAuthFailure := resource == "messages_probe" && record.CredentialKey != credentialKey &&
 			record.Meta.Failure != nil && record.Meta.Failure.Kind == "authentication"
-		if !oldMessagesAuthFailure && !decideUsageCollection(now, *record) {
+		oldSubscriptionGrant := resource == "subscription" && record.CredentialKey != credentialKey
+		if retryAt := record.providerRetryDeadline(); oldSubscriptionGrant && retryAt.After(now) {
+			return &usageCollectionDeferred{meta: accounts.ObservationMeta{
+				State: accounts.ObservationCooldown, Source: string(account.Provider) + "_subscription",
+				NextAttemptAt: retryAt, RetrySource: "retry_after",
+			}}
+		}
+		if !oldMessagesAuthFailure && !oldSubscriptionGrant && !decideUsageCollection(now, *record) {
 			meta := record.Meta
 			if record.CredentialKey != credentialKey {
 				meta = accounts.ObservationMeta{State: accounts.ObservationUnknown, Source: meta.Source, NextAttemptAt: meta.NextAttemptAt, RetrySource: meta.RetrySource}
@@ -160,7 +182,7 @@ func (r *AccountRef) claimUsageCollection(account accounts.Account, resources ..
 			}
 		}
 		record.Meta.AttemptedAt = now
-		record.Meta.NextAttemptAt = now.Add(usageCollectionDelay(account, nil))
+		record.Meta.NextAttemptAt = now.Add(collectionDelay(account, nil, resource))
 		record.Meta.RetrySource = "cadence"
 		record.Meta.Source = string(account.Provider) + "_" + resource
 		claim.record = *record
@@ -172,6 +194,7 @@ func (r *AccountRef) claimUsageCollection(account accounts.Account, resources ..
 func (r *AccountRef) completeUsageCollection(claim *usageCollectionClaim, account accounts.Account, windows []accounts.UsageWindow, resultErr error) accounts.ObservationMeta {
 	now := r.collectionClock()
 	meta := claim.record.Meta
+	providerRetryAt := claim.providerRetryAt
 	meta.Source = string(account.Provider) + "_" + claim.resource
 	if resultErr == nil {
 		meta.State = accounts.ObservationFresh
@@ -202,10 +225,18 @@ func (r *AccountRef) completeUsageCollection(claim *usageCollectionClaim, accoun
 			}
 			meta.Failure = &accounts.ObservationFailure{HTTPStatus: 429, Kind: "rate_limit"}
 			var codexThrottle *accounts.CodexUsageThrottleError
-			if errors.As(resultErr, &codexThrottle) && until.Equal(meta.NextAttemptAt) && codexThrottle.RetryAt.Equal(until) {
-				meta.RetrySource = "retry_after"
+			if errors.As(resultErr, &codexThrottle) {
+				if codexThrottle.RetryAt.After(providerRetryAt) {
+					providerRetryAt = codexThrottle.RetryAt
+				}
+				if until.Equal(meta.NextAttemptAt) && codexThrottle.RetryAt.Equal(until) {
+					meta.RetrySource = "retry_after"
+				}
 			}
 			if errors.As(resultErr, &throttle) {
+				if throttle.RetrySource == "provider_header" && throttle.RetryAt.After(providerRetryAt) {
+					providerRetryAt = throttle.RetryAt
+				}
 				meta.Failure = throttle.Failure
 				if meta.Failure == nil {
 					meta.Failure = &accounts.ObservationFailure{HTTPStatus: 429, Kind: "rate_limit"}
@@ -215,12 +246,21 @@ func (r *AccountRef) completeUsageCollection(claim *usageCollectionClaim, accoun
 				}
 			}
 		}
+		var subscriptionErr *accounts.SubscriptionHTTPError
+		if errors.As(resultErr, &subscriptionErr) {
+			meta.Failure = &accounts.ObservationFailure{HTTPStatus: subscriptionErr.StatusCode, Kind: "provider_error"}
+			if subscriptionErr.Challenge {
+				meta.Failure.Kind = "upstream_challenge"
+			} else if subscriptionErr.StatusCode == http.StatusUnauthorized || subscriptionErr.StatusCode == http.StatusForbidden {
+				meta.State, meta.Failure.Kind = accounts.ObservationPermission, "billing_access"
+			}
+		}
 	}
 	if claim.providerRetryAt.After(meta.NextAttemptAt) {
 		meta.NextAttemptAt = claim.providerRetryAt
 		meta.RetrySource = "provider_header"
 	}
-	credentialKey := usageWindowsCredentialKey(account)
+	credentialKey := collectionCredentialKey(account, claim.resource)
 	_ = withUsageCollectionRecord(claim.path, func(record *usageCollectionRecord) error {
 		if !record.Meta.AttemptedAt.Equal(claim.started) {
 			return &usageCollectionDeferred{meta: record.Meta}
@@ -228,22 +268,36 @@ func (r *AccountRef) completeUsageCollection(claim *usageCollectionClaim, accoun
 		if record.CredentialKey != claim.record.CredentialKey && record.CredentialKey != credentialKey {
 			// A rotated claim can inherit its original probe's deadline only.
 			if claim.resource == "messages_probe" && record.ClaimCredentialKey == claim.record.CredentialKey &&
-				claim.providerRetryAt.After(record.Meta.NextAttemptAt) {
-				record.Meta.NextAttemptAt = claim.providerRetryAt
-				record.Meta.RetrySource = "provider_header"
+				providerRetryAt.After(now) {
+				if providerRetryAt.After(record.ProviderRetryAt) {
+					record.ProviderRetryAt = providerRetryAt
+				}
+				if claim.providerRetryAt.After(record.Meta.NextAttemptAt) {
+					record.Meta.NextAttemptAt = claim.providerRetryAt
+					record.Meta.RetrySource = "provider_header"
+				}
 				return nil
 			}
 			return &usageCollectionDeferred{meta: record.Meta}
 		}
+		if providerRetryAt.After(now) && providerRetryAt.After(record.ProviderRetryAt) {
+			record.ProviderRetryAt = providerRetryAt
+		}
 		if resultErr == nil {
 			record.Failures = 0
 			record.Windows = append([]accounts.UsageWindow(nil), windows...)
+			if claim.resource == "subscription" {
+				record.Status = claim.record.Status
+				if record.Status != nil && record.Status.Subscription != nil {
+					record.Status.Subscription.ObservedAt = now
+				}
+			}
 			if account.Provider == accounts.ProviderClaude && claim.resource == "usage" {
 				record.Resets = r.claudeLimitResetStatus(account)
 			}
 		} else {
 			record.Failures++
-			backoff := usageCollectionInterval(account.Provider) * time.Duration(1<<min(record.Failures-1, 3))
+			backoff := collectionInterval(account.Provider, claim.resource) * time.Duration(1<<min(record.Failures-1, 3))
 			if until := now.Add(backoff); until.After(meta.NextAttemptAt) {
 				meta.NextAttemptAt = until
 				meta.RetrySource = "local_backoff"
@@ -421,7 +475,7 @@ func (r *AccountRef) acquireUsageCollectionSlot(ctx context.Context, provider ac
 }
 
 func (r *AccountRef) clearUsageCollectionState(account accounts.Account) {
-	for _, resource := range []string{"usage", "messages_probe"} {
+	for _, resource := range []string{"usage", "messages_probe", "subscription"} {
 		path := usageCollectionPath(r.store, account, resource)
 		if path == "" {
 			continue
@@ -429,8 +483,12 @@ func (r *AccountRef) clearUsageCollectionState(account accounts.Account) {
 		_ = withUsageCollectionRecord(path, func(record *usageCollectionRecord) error {
 			// Cleanup from a retiring snapshot cannot revoke a newer worker's
 			// replacement grant or its already-published provider deadline.
-			if record.CredentialKey == "" || record.CredentialKey == usageWindowsCredentialKey(account) {
+			if record.CredentialKey == "" || record.CredentialKey == collectionCredentialKey(account, resource) {
+				retryAt := record.providerRetryDeadline()
 				*record = usageCollectionRecord{}
+				if resource == "subscription" && retryAt.After(r.collectionClock()) {
+					record.ProviderRetryAt = retryAt
+				}
 			}
 			return nil
 		})

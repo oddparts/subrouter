@@ -1213,6 +1213,51 @@ func subscriptionDateSummary(endsAt, renewsAt time.Time) string {
 	return strings.Join(dates, "; ")
 }
 
+func subscriptionMetadataSummary(info *accounts.SubscriptionInfo, observation *accounts.ObservationMeta) string {
+	var parts []string
+	if info != nil {
+		if status := strings.ToLower(info.Status); subscriptionMetadataStatus(status) {
+			parts = append(parts, "status "+status)
+		}
+		for _, date := range []struct {
+			label string
+			value time.Time
+		}{{"started", info.StartsAt}, {"renews", info.RenewsAt}, {"expires", info.ExpiresAt}, {"trial ends", info.TrialEndsAt}} {
+			if !date.value.IsZero() {
+				parts = append(parts, date.label+" "+date.value.UTC().Format(time.RFC3339))
+			}
+		}
+		if info.RenewsAt.IsZero() && info.RenewsOn != "" {
+			parts = append(parts, "renews "+info.RenewsOn)
+		}
+		if info.ExpiresAt.IsZero() && info.ExpiresOn != "" {
+			parts = append(parts, "expires "+info.ExpiresOn)
+		}
+		if info.BillingPeriod != "" {
+			parts = append(parts, info.BillingPeriod)
+		}
+		if info.Currency != "" {
+			parts = append(parts, info.Currency)
+		}
+		if info.BillingType != "" {
+			parts = append(parts, info.BillingType)
+		}
+	}
+	if observation != nil && observation.State != "" && observation.State != accounts.ObservationFresh {
+		parts = append(parts, "metadata "+strings.ReplaceAll(observation.State, "_", " "))
+	}
+	return strings.Join(parts, ", ")
+}
+
+func subscriptionMetadataStatus(status string) bool {
+	switch status {
+	case "active", "inactive", "trialing", "canceled", "cancelled", "past_due", "unpaid", "paused":
+		return true
+	default:
+		return false
+	}
+}
+
 func subscriptionEnded(endsAt time.Time, enabled, available *bool, now time.Time) bool {
 	if endsAt.IsZero() {
 		return false
@@ -1476,6 +1521,9 @@ type remoteServerUsageStatus struct {
 	Credit                *proxy.ClaudeCreditStatus `json:"credit,omitempty"`
 	RevokedSince          time.Time                 `json:"revoked_since,omitzero"`
 	RevokedKind           string                    `json:"revoked_kind,omitempty"`
+
+	Subscription            *accounts.SubscriptionInfo `json:"subscription,omitempty"`
+	SubscriptionObservation *accounts.ObservationMeta  `json:"subscription_observation,omitempty"`
 }
 
 func (r srRunner) fetchServerAccountsResponse(ctx context.Context, server srServerConfig) (*http.Response, error) {
@@ -1692,6 +1740,9 @@ func usageRowsFromServerUsageStatuses(statuses []remoteServerUsageStatus) []srUs
 			keyFingerprint:        status.KeyFingerprint,
 			assignedSessions:      status.AssignedSessions,
 			sessionsKnown:         status.SessionsKnown,
+
+			subscription:            status.Subscription,
+			subscriptionObservation: status.SubscriptionObservation,
 		}
 		if status.ProviderModels != nil {
 			row.providerModels = *status.ProviderModels

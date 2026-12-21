@@ -251,6 +251,9 @@ type srUsageRow struct {
 	tempCookedReason string
 	authMode         accounts.AuthMode
 	provider         accounts.Provider
+
+	subscription            *accounts.SubscriptionInfo
+	subscriptionObservation *accounts.ObservationMeta
 }
 
 func srForProgram(program string, args []string) error {
@@ -2156,6 +2159,11 @@ func displayUsageRowsGrid(out io.Writer, rows []srUsageRow, numbered, perGroupNu
 		groupRowIndex++
 	}
 	fmt.Fprintln(out)
+	for _, row := range rows {
+		if details := subscriptionMetadataSummary(row.subscription, row.subscriptionObservation); details != "" {
+			fmt.Fprintf(out, "  %s: subscription %s\n", displayUsageAccountName(row), details)
+		}
+	}
 	for _, row := range rows {
 		if dates := subscriptionDateSummary(row.endsAt, row.renewsAt); dates != "" {
 			fmt.Fprintf(out, "  %s: %s\n", displayUsageAccountName(row), dates)

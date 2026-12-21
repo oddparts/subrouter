@@ -108,6 +108,42 @@ func TestSRSubscriptionLifecycleDisplay(t *testing.T) {
 	}
 }
 
+func TestSRSubscriptionMetadataProjection(t *testing.T) {
+	observed := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	started := observed.AddDate(0, -1, 0)
+	renews := observed.AddDate(0, 1, 0)
+	info := &accounts.SubscriptionInfo{Source: "provider_profile", ObservedAt: observed, Status: "active", StartsAt: started, RenewsAt: renews, ExpiresOn: "2027-01-20", BillingPeriod: "monthly", Currency: "USD", BillingType: "subscription"}
+	meta := &accounts.ObservationMeta{State: accounts.ObservationFresh, Source: "provider_profile", ObservedAt: observed}
+	rows := usageRowsFromServerUsageStatuses([]remoteServerUsageStatus{{ID: "account", Provider: accounts.ProviderClaude, Subscription: info, SubscriptionObservation: meta}})
+	if len(rows) != 1 || rows[0].subscription != info || rows[0].subscriptionObservation != meta {
+		t.Fatalf("subscription metadata mapping = %+v", rows)
+	}
+	var out bytes.Buffer
+	displayUsageRowsPerGroup(&out, rows)
+	for _, want := range []string{"subscription status active", "started " + started.Format(time.RFC3339), "renews " + renews.Format(time.RFC3339), "expires 2027-01-20", "monthly", "USD", "subscription"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("text missing %q: %s", want, out.String())
+		}
+	}
+	status := buildSRStatusJSON(rows, "team", observed)
+	account := status.Providers["claude"].Accounts[0]
+	if account.Subscription == nil || !account.Subscription.RenewsAt.Equal(renews) || account.SubscriptionObservation == nil || account.SubscriptionObservation.State != accounts.ObservationFresh {
+		t.Fatalf("JSON subscription metadata = %+v", account)
+	}
+	permission := usageRowsFromServerUsageStatuses([]remoteServerUsageStatus{{
+		ID: "permission", Provider: accounts.ProviderClaude,
+		SubscriptionObservation: &accounts.ObservationMeta{State: accounts.ObservationPermission},
+	}})[0]
+	var unavailable bytes.Buffer
+	displayUsageRowsPerGroup(&unavailable, []srUsageRow{permission})
+	if !strings.Contains(unavailable.String(), "metadata permission required") || permission.quotaStatus != "" || len(permission.windows) != 0 {
+		t.Fatalf("subscription permission state changed quota view: text=%s quota=%+v", unavailable.String(), permission)
+	}
+	if strings.Contains(subscriptionMetadataSummary(&accounts.SubscriptionInfo{Status: "account@example.com"}, nil), "account@example.com") {
+		t.Fatal("unrecognized provider status was shown")
+	}
+}
+
 func TestSRSubscriptionExpiryUsesServingClock(t *testing.T) {
 	now := time.Now()
 	yes, no := true, false

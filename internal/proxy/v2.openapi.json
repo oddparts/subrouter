@@ -3022,6 +3022,46 @@
         "type": "string",
         "format": "date-time"
       },
+      "SubscriptionInfo": {
+        "type": "object",
+        "required": ["source", "observed_at"],
+        "properties": {
+          "source": { "type": "string" },
+          "observed_at": { "$ref": "#/components/schemas/Date" },
+          "status": { "type": "string" },
+          "starts_at": { "$ref": "#/components/schemas/OptionalDate" },
+          "renews_at": { "$ref": "#/components/schemas/OptionalDate" },
+          "expires_at": { "$ref": "#/components/schemas/OptionalDate" },
+          "trial_ends_at": { "$ref": "#/components/schemas/OptionalDate" },
+          "renews_on": { "type": "string" },
+          "expires_on": { "type": "string" },
+          "auto_renews": { "type": "boolean" },
+          "billing_period": { "type": "string" },
+          "currency": { "type": "string" },
+          "billing_type": { "type": "string" }
+        }
+      },
+      "SubscriptionObservation": {
+        "type": "object",
+        "required": ["state"],
+        "properties": {
+          "state": { "type": "string" },
+          "source": { "type": "string" },
+          "observed_at": { "$ref": "#/components/schemas/OptionalDate" },
+          "attempted_at": { "$ref": "#/components/schemas/OptionalDate" },
+          "next_attempt_at": { "$ref": "#/components/schemas/OptionalDate" },
+          "retry_source": { "type": "string" },
+          "failure": {
+            "type": "object",
+            "properties": {
+              "http_status": { "type": "integer" },
+              "kind": { "type": "string" },
+              "code": { "type": "string" },
+              "request_id": { "type": "string" }
+            }
+          }
+        }
+      },
       "OptionalDate": {
         "type": [
           "string",
@@ -3396,7 +3436,9 @@
           },
           "models_as_of": {
             "$ref": "#/components/schemas/OptionalDate"
-          }
+          },
+          "subscription": { "$ref": "#/components/schemas/SubscriptionInfo" },
+          "subscription_observation": { "$ref": "#/components/schemas/SubscriptionObservation" }
         }
       },
       "Usage": {

@@ -462,31 +462,11 @@ func (m *MultiTenant) newTenantServer(ctx context.Context, t tenant.Tenant) (*Se
 	if err := os.MkdirAll(filepath.Join(dir, "codex", "accounts"), 0o700); err != nil {
 		return nil, err
 	}
-	// Tenant handlers are serving paths, not interactive account managers. A
-	// token refresh may update the tenant's stored credential, but it must not
-	// replace the daemon user's ~/.codex/auth.json even when the emails match.
-	codexStore := accounts.CodexStore{
-		Dir:                   filepath.Join(dir, "codex", "accounts"),
-		DisableActiveAuthSync: true,
-		RequireIsolatedOAuth:  true,
-	}
-	claudeStore := agentclaude.Store{Dir: filepath.Join(dir, "codex")}
 	sessions, err := session.NewStore(filepath.Join(dir, "sessions.json"))
 	if err != nil {
 		return nil, err
 	}
-	client := &http.Client{Timeout: 15 * time.Second, Transport: m.Base.Transport}
-	kimiDir := filepath.Join(dir, "kimi")
-	kimiStore := agentkimi.Store{
-		// Tenant pools contain only explicitly imported managed profiles. Point
-		// the singleton CLI slot at an unused tenant-local path so it can never
-		// inherit the host user's global Kimi login.
-		Path:       filepath.Join(kimiDir, "cli-disabled.json"),
-		KimiHome:   kimiDir,
-		ManagedDir: kimiDir,
-	}
-	agyStore := &agentantigravity.Store{ManagedDir: filepath.Join(dir, "antigravity")}
-	ref, err := OpenAccountRefWithSources(ctx, codexStore, claudeStore, client, []OAuthAccountSource{kimiStore, agyStore, qwensubscription.Store{Dir: filepath.Join(dir, "qwen-subscription")}})
+	ref, err := m.openTenantAccountRef(ctx, dir)
 	if err != nil {
 		return nil, err
 	}
@@ -540,6 +520,26 @@ func (m *MultiTenant) newTenantServer(ctx context.Context, t tenant.Tenant) (*Se
 		server.Transcripts = transcript.NewRecorder(filepath.Join(m.TranscriptDir, "tenants", t.ID))
 	}
 	return &server, nil
+}
+
+func (m *MultiTenant) openTenantAccountRef(ctx context.Context, dir string) (*AccountRef, error) {
+	// Tenant token refreshes must stay in the tenant's own account store.
+	codexStore := accounts.CodexStore{
+		Dir:                   filepath.Join(dir, "codex", "accounts"),
+		DisableActiveAuthSync: true,
+		RequireIsolatedOAuth:  true,
+	}
+	claudeStore := agentclaude.Store{Dir: filepath.Join(dir, "codex")}
+	client := &http.Client{Timeout: 15 * time.Second, Transport: m.Base.Transport}
+	kimiDir := filepath.Join(dir, "kimi")
+	kimiStore := agentkimi.Store{
+		// Use an unused tenant-local CLI slot to exclude the host's Kimi login.
+		Path:       filepath.Join(kimiDir, "cli-disabled.json"),
+		KimiHome:   kimiDir,
+		ManagedDir: kimiDir,
+	}
+	agyStore := &agentantigravity.Store{ManagedDir: filepath.Join(dir, "antigravity")}
+	return OpenAccountRefWithSources(ctx, codexStore, claudeStore, client, []OAuthAccountSource{kimiStore, agyStore, qwensubscription.Store{Dir: filepath.Join(dir, "qwen-subscription")}})
 }
 
 func tenantFallbackScores(available []accounts.Account) []selectacct.Score {

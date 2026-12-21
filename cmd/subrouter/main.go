@@ -800,6 +800,11 @@ func serve(args []string) error {
 		// Limit idle connections without interrupting accepted requests.
 		IdleTimeout: workerIdleTimeout,
 	}
+	subscriptionDone := make(chan struct{})
+	go func() {
+		defer close(subscriptionDone)
+		multiTenantHandler.RunSubscriptionMetadataRefresher(activeGenerationCtx)
+	}()
 
 	if upstream != nil {
 		slog.Info("subrouter listening", "addr", *addr, "upstream", upstream.String(), "codex_accounts", len(codexAccounts), "claude_accounts", len(claudeAccounts), "transcripts", *transcriptDir)
@@ -807,6 +812,8 @@ func serve(args []string) error {
 		slog.Info("subrouter listening", "addr", *addr, "codex_upstream", codexUpstream.String(), "api_upstream", apiUpstream.String(), "claude_upstream", claudeUpstream.String(), "codex_accounts", len(codexAccounts), "claude_accounts", len(claudeAccounts), "transcripts", *transcriptDir)
 	}
 	serveErr := listenAndServeWithSignalsAndLocalSocket(httpServer, *localDataSocket, server.Lifecycle, *shutdownTimeout, slog.Default(), stopActiveGenerationTasks)
+	stopActiveGenerationTasks()
+	<-subscriptionDone
 	if err := tokenUsage.Flush(); err != nil {
 		slog.Warn("token usage flush at shutdown failed", "error", err)
 	}

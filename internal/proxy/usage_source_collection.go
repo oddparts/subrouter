@@ -62,6 +62,8 @@ func (r *AccountRef) collectProviderUsage(ctx context.Context, account accounts.
 		status.UsageFresh = false
 		status.QuotaUsageKnown = false
 		status.Error = ""
+		status.Subscription = nil
+		status.subscriptionCredentialKey = ""
 		status.UsageObservation = &accounts.ObservationMeta{State: accounts.ObservationUnknown}
 		return status, false
 	}
@@ -77,13 +79,24 @@ func (r *AccountRef) collectProviderUsage(ctx context.Context, account accounts.
 		status.UsageFetchedAt = meta.ObservedAt
 	}
 	_ = withUsageCollectionRecord(claim.path, func(record *usageCollectionRecord) error {
-		if record.Meta.AttemptedAt.Equal(claim.started) && record.CredentialKey == usageWindowsCredentialKey(account) {
-			if fetchErr == nil || record.Status == nil || status.AuthChecked && !status.AuthValid {
-				copy := status
-				copy.Error = ""
-				record.Status = &copy
-			}
+		if !record.Meta.AttemptedAt.Equal(claim.started) || record.CredentialKey != usageWindowsCredentialKey(account) {
+			return nil
 		}
+		next := status
+		if fetchErr != nil && record.Status != nil && (!status.AuthChecked || status.AuthValid) {
+			if status.subscriptionCredentialKey == "" {
+				return nil
+			}
+			next = *record.Status
+		}
+		next.Error = ""
+		if status.subscriptionCredentialKey != "" {
+			next.Subscription = status.Subscription
+			record.SubscriptionCredentialKey = status.subscriptionCredentialKey
+		} else if record.SubscriptionCredentialKey != "" && record.Status != nil {
+			next.Subscription = record.Status.Subscription
+		}
+		record.Status = &next
 		return nil
 	})
 	r.rememberUsageObservation(account, meta, true)

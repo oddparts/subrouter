@@ -28,6 +28,9 @@ type srV2Account struct {
 	State               string            `json:"state"`
 	Models              []string          `json:"models"`
 	Windows             []srV2Window      `json:"windows"`
+
+	Subscription            *accounts.SubscriptionInfo `json:"subscription"`
+	SubscriptionObservation *accounts.ObservationMeta  `json:"subscription_observation"`
 }
 
 type srV2Window struct {
@@ -47,6 +50,8 @@ func (a srV2Account) usageStatus(asOf time.Time) remoteServerUsageStatus {
 	status := remoteServerUsageStatus{
 		ID: a.ID, Provider: a.Pool, AuthMode: a.AuthMode, PlanType: a.Plan, Enabled: &enabled,
 	}
+	status.Subscription = a.Subscription
+	status.SubscriptionObservation = a.SubscriptionObservation
 	if a.Models != nil {
 		count := len(a.Models)
 		status.ProviderModels = &count

@@ -2,7 +2,9 @@ package proxy
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -203,6 +205,49 @@ func TestV2PrepaidBalanceWithoutQuotaWindow(t *testing.T) {
 	rows, err := s.piUsage(decorateAccountsWithDefaultPolicy(s.Accounts), nil, time.Now())
 	if err != nil || len(rows) != 1 || rows[0].PrepaidBalanceCents == nil || *rows[0].PrepaidBalanceCents != 365 || len(rows[0].Windows) != 0 {
 		t.Fatal("prepaid balance lost or synthesized a quota")
+	}
+}
+
+func TestV2UsageProjectsSubscriptionMetadata(t *testing.T) {
+	a := accounts.Account{ID: "subscription", Provider: accounts.ProviderCodex, AuthMode: accounts.AuthModeOAuth, Token: "fixture-token", AccountID: "workspace"}
+	observed := time.Now().UTC().Truncate(time.Second)
+	renews := time.Date(2027, 1, 20, 12, 0, 0, 0, time.UTC)
+	info := &accounts.SubscriptionInfo{Source: "accounts_check", ObservedAt: observed, RenewsAt: renews, BillingPeriod: "monthly", Currency: "USD"}
+	meta := &accounts.ObservationMeta{State: accounts.ObservationFresh, Source: "accounts_check", ObservedAt: observed}
+	store := accounts.CodexStore{Dir: filepath.Join(t.TempDir(), "accounts")}
+	record := usageCollectionRecord{
+		CredentialKey: collectionCredentialKey(a, "subscription"), Meta: *meta,
+		Status: &AccountUsageStatus{Subscription: info},
+	}
+	path := usageCollectionPath(store, a, "subscription")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var requests atomic.Int32
+	client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		requests.Add(1)
+		return nil, errors.New("unexpected provider request")
+	})}
+	ref := NewAccountRef(store, []accounts.Account{a}, client)
+	ref.collectionNow = func() time.Time { return observed }
+	s := Server{
+		Accounts: []accounts.Account{a}, v2IDs: newV2Identities(""),
+		AccountRef: ref,
+	}
+	rows, err := s.piUsage(decorateAccountsWithDefaultPolicy(s.Accounts), nil, time.Now())
+	if err != nil || len(rows) != 1 || rows[0].Subscription == nil || !rows[0].Subscription.RenewsAt.Equal(renews) || rows[0].SubscriptionObservation == nil || rows[0].SubscriptionObservation.State != accounts.ObservationFresh || requests.Load() != 0 {
+		t.Fatalf("subscription projection = %+v, error = %v", rows, err)
+	}
+	wire, err := json.Marshal(rows[0])
+	if err != nil || !strings.Contains(string(wire), `"subscription"`) || !strings.Contains(string(wire), `"subscription_observation"`) {
+		t.Fatalf("subscription JSON = %s, error = %v", wire, err)
 	}
 }
 

@@ -123,7 +123,7 @@ func (r *AccountRef) claimUsageCollection(account accounts.Account, resources ..
 	}
 	credentialKey := usageWindowsCredentialKey(account)
 	var exhaustedAt time.Time
-	if resource == "usage" {
+	if resource == "usage" || resource == "messages_probe" {
 		exhaustedAt = r.exhaustedUsageObservedAt(account)
 	}
 	now := r.collectionClock()

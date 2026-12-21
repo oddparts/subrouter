@@ -418,7 +418,7 @@ func TestClaudeUsageRefreshKeepsSupplementalMessagesCadence(t *testing.T) {
 	}
 }
 
-func TestDeferredClaudeMessagesProbeKeepsNewerPassiveExhaustion(t *testing.T) {
+func TestDueClaudeMessagesProbeRechecksPassiveExhaustion(t *testing.T) {
 	transport := &supplementalProbeCounter{includeSupplemental: true, primaryUsed: 10}
 	ref := claudeCollectionTestRef(t)
 	client := &http.Client{Transport: transport}
@@ -447,9 +447,9 @@ func TestDeferredClaudeMessagesProbeKeepsNewerPassiveExhaustion(t *testing.T) {
 	transport.primaryUsed = 15
 	windows, fresh, err = ref.FetchUsageWindowsCached(t.Context(), client, account)
 	fable, ok = fableUsageWindow(windows)
-	if err != nil || fresh || (ok && fable.UsedPercent < 100) || len(windows) == 0 || windows[0].UsedPercent != 15 ||
-		transport.usageCalls != 2 || transport.probeCalls != 1 {
-		t.Fatalf("deferred probe overrode passive exhaustion: windows=%+v fresh=%t usage calls=%d probe calls=%d err=%v",
+	if err != nil || !fresh || !ok || fable.UsedPercent != 30 || len(windows) == 0 || windows[0].UsedPercent != 15 ||
+		transport.usageCalls != 2 || transport.probeCalls != 2 {
+		t.Fatalf("due Messages probe did not refresh passive exhaustion: windows=%+v fresh=%t usage calls=%d probe calls=%d err=%v",
 			windows, fresh, transport.usageCalls, transport.probeCalls, err)
 	}
 }

@@ -160,6 +160,40 @@ func TestUsageCollectionRecordPreservesProviderDeadline(t *testing.T) {
 	}
 }
 
+func TestPassiveExhaustionExpeditesOnlyQuotaCollections(t *testing.T) {
+	for _, resource := range []string{"usage", "messages_probe", "subscription"} {
+		t.Run(resource, func(t *testing.T) {
+			ref := usageCollectionTestRef(t)
+			clock := time.Now()
+			ref.collectionNow = func() time.Time { return clock }
+			account := accounts.Account{ID: "reset@example.com", Provider: accounts.ProviderClaude, AuthMode: accounts.AuthModeOAuth, Token: "fixture"}
+			ref.accounts = []accounts.Account{account}
+			claim, err := ref.claimUsageCollection(account, resource)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ref.completeUsageCollection(claim, account, nil, nil)
+
+			clock = clock.Add(time.Minute)
+			header := passiveClaudeHeader("5h", "1")
+			header.Set("Anthropic-Ratelimit-Unified-5h-Status", "rejected")
+			if _, ok, _, _ := ref.observeClaudeQuotaHeaders(account, header, clock); !ok {
+				t.Fatal("passive response did not record exhausted quota")
+			}
+
+			_, err = ref.claimUsageCollection(account, resource)
+			var deferred *usageCollectionDeferred
+			if resource == "subscription" {
+				if !errors.As(err, &deferred) {
+					t.Fatalf("optional collection was expedited: %v", err)
+				}
+			} else if err != nil {
+				t.Fatalf("quota collection was not expedited: %v", err)
+			}
+		})
+	}
+}
+
 func TestMessagesRetryAfterFencesReplacementClaims(t *testing.T) {
 	for _, replace := range []bool{false, true} {
 		name := "routine refresh"
